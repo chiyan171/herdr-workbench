@@ -582,8 +582,9 @@ test("SC21: a schedule of a wrong shape is refused with a reason, and none, what
   }
   assert.ok(bad > 500, String(bad));
   for (const schedule of [null, undefined, 0, "09:00", [], ["09:00"], true]) assert.match(validateSchedule(schedule), /调度规则/);
-  assert.match(validateSchedule({ mode: "times", times: ["25:00"], daysOfWeek: [1] }), /无效时刻：25:00/);
+  assert.match(validateSchedule({ mode: "times", times: ["25:00"], daysOfWeek: [1] }), /无效时刻："25:00"/);
   assert.match(validateSchedule({ mode: "times", times: ["09:00"], daysOfWeek: [7] }), /无效星期：7.*0 是周日/);
+  assert.match(validateSchedule({ mode: "times", times: ["09:00"], daysOfWeek: ["1"] }), /无效星期："1"，要写成 \[1, 3, 5\]/, "that it is a text is the fault");
 });
 
 test("SC22: a prompt reaches each CLI as the prompt, however it begins, and nothing in a task is taken for another option", () => {

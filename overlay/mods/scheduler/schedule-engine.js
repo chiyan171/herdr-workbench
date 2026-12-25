@@ -219,7 +219,7 @@ const show = (v) => typeof v === "string" ? v : JSON.stringify(v) ?? "";
 function badList(list, what, example, fits) {
   if (!Array.isArray(list ?? [])) return `${what}要写成列表，如 ${example}`;
   const at = (list ?? []).findIndex((x) => !fits(x));
-  return at < 0 ? null : `无效${what}：${show(list[at])}，要写成 ${example} 这样`;
+  return at < 0 ? null : `无效${what}：${JSON.stringify(list[at])}，要写成 ${example} 这样`;
 }
 const badTimes = (list, what) => badList(list, what, '["09:00"]', (t) => typeof t === "string" && parseTimeHM(t) !== null);
 const badWeekdays = (list) => badList(list, "星期", "[1, 3, 5]（0 到 6，0 是周日）", (d) => Number.isInteger(d) && d >= 0 && d <= 6);
