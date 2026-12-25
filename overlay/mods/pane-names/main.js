@@ -301,7 +301,6 @@ export default class Pane extends View {
     if (!agent) return null;
 
     const exactSid = extractSessionIdFromArgv(fgArgv)
-      || this._exactSessionIdForTerminal(addr)
       || resolveLiveSessionId(term);
     if (!exactSid && requestedMode !== "fresh") return null;
 
@@ -402,17 +401,6 @@ export default class Pane extends View {
       newTerminal: newTerminal || null,
       reason: reason || "",
     });
-  }
-
-  _exactSessionIdForTerminal(addr) {
-    try {
-      const liveInfo = shared("session-manager.live");
-      const pinned = liveInfo?.pinnedLinks;
-      if (pinned && typeof pinned === "object" && typeof pinned[addr] === "string") {
-        return pinned[addr];
-      }
-    } catch {}
-    return "";
   }
 
   _paneCopyInfo(paneObj, spaceObj) {
@@ -774,14 +762,13 @@ export default class Pane extends View {
       let releaseReason = "";
       let handedOver = false;
       try {
-        // Stage 1: in-memory QuickJS preflight plus one screen read when exactSessionId/fresh/shell-reset is confirmed,
+        // Stage 1: in-memory QuickJS preflight plus one screen read when fresh/shell-reset is confirmed,
         // otherwise warm session-daemon `preflight` (what it would cut short or lose).
         const pre = await this._askAboutDraft(this._inMemoryRestartPreflight(paneObj, spaceObj, requestedMode, machineConnected), cx)
           ?? await this._runRestartWorker("preflight", {
             address: addr,
             machineConnected,
             requestedMode,
-            exactSessionId: this._exactSessionIdForTerminal(addr),
             cwd: paneObj.cwd || spaceObj?.folder || "",
           }, isRemote ? 25000 : 10000, cx);
 

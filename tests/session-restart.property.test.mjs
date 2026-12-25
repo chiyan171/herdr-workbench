@@ -777,7 +777,7 @@ test("SR10: a brand-new empty agent (even with shell turn > 0) restarts in one c
 
   // Sidebar restart stability wiring in mark-agents-unread/main.js
   const agentsMain = fs.readFileSync(path.resolve("overlay/mods/mark-agents-unread/main.js"), "utf8");
-  assert.match(agentsMain, /pane-names\.restarting/);
+  assert.match(agentsMain, /shared\("session-manager\.restarting"\)/);
   assert.match(agentsMain, /_agentSnapshots/);
   assert.match(agentsMain, /_suppressScrollUntil/);
 });
