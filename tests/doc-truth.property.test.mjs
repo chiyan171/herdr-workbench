@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { citedInvariantIds, missingInvariantIds, PROTECTED_INVARIANT_IDS } from "../scripts/lint-invariants.mjs";
 import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
@@ -67,22 +67,28 @@ test("DOC3: the lint fails on a doc citing a missing check, a wrong mod count, o
   }
 });
 
-test("DOC4: whatever number or check a doc claims, wherever and next to whatever, the lint names it when it is not so, and nothing else", (t) => {
-  const SEED = 0xd4, rnd = makeRng(SEED), int = (n) => Math.floor(rnd() * n), tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-doc4-")));
+test("DOC4: whatever number or check a doc claims, wherever and next to whatever, the lint names it when it is not so, and nothing else", async (t) => {
+  const SEED = 0xd4, rnd = makeRng(SEED), int = (n) => Math.floor(rnd() * n), tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-doc4-"))), seen = {};
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  // The lint of a repository whose mods are empty: each file it lacks reads as an empty one, which other rules may say what they like about.
   fs.cpSync(path.join(ROOT, "scripts"), path.join(tmp, "scripts"), { recursive: true });
-  for (const dir of ["overlay", "tests"]) fs.symlinkSync(path.join(ROOT, dir), path.join(tmp, dir), "dir");
-  const mods = fs.readdirSync(path.join(ROOT, "overlay/mods"), { withFileTypes: true }).filter((e) => e.isDirectory()).length, prose = () => Array.from({ length: int(6) }, () => ["Text.", "", "# 标题", "- 1 个", "see FW2 later"][int(5)]);
-  for (let i = 0; i < 4; i++) {
-    const claims = i === 0 ? mods : mods + (rnd() < 0.5 ? 1 + int(50) : -1 - int(mods - 1)), count = i === 1 || i === 3 ? 1 + int(900) : 0, ghosts = Array.from({ length: i && int(4) }, () => `LINT-GHOST-${1 + int(99)}`), doc = ["AGENTS.md", "README.md"][int(2)];
+  fs.mkdirSync(path.join(tmp, "overlay/mods"), { recursive: true });
+  const { runLint } = await import(pathToFileURL(path.join(tmp, "scripts/lint-invariants.mjs"))), read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (file, ...how) => { try { return read(file, ...how); } catch (e) { if (e.code === "ENOENT" && String(file).startsWith(tmp)) return ""; throw e; } });
+  const prose = () => Array.from({ length: int(6) }, () => ["Text.", "", "# 标题", "- 1 个", "see FW2 later"][int(5)]);
+  for (let i = 0; i < 25; i++) {
+    const mods = 1 + int(40), claims = rnd() < 0.5 ? mods : int(60), count = rnd() < 0.4 ? 1 + int(900) : 0, ghosts = Array.from({ length: rnd() < 0.5 ? 0 : 1 + int(3) }, () => `LINT-GHOST-${1 + int(99)}`), doc = ["AGENTS.md", "README.md"][int(2)];
+    fs.rmSync(path.join(tmp, "overlay"), { recursive: true, force: true });
+    for (let n = 0; n < mods; n++) fs.mkdirSync(path.join(tmp, `overlay/mods/m${n}`), { recursive: true });
     const lines = { "README.md": [...prose(), `共 ${claims} 个 Mod。`, ...prose(), ...(count ? [`全部 ${count} 项通过`] : []), ...prose()], "AGENTS.md": [...prose(), "Never regress LINT-PERF-1..5.", ...prose()] };
     lines[doc].splice(int(lines[doc].length), 0, ...ghosts.map((g) => `It holds by ${g}.`));
     for (const [name, text] of Object.entries(lines)) fs.writeFileSync(path.join(tmp, name), text.join("\n"));
-    let said = ""; try { execFileSync(process.execPath, [path.join(tmp, "scripts/lint-invariants.mjs")], { stdio: "pipe" }); } catch (e) { said = String(e.stderr); }
-    const found = said.split("\n").filter((l) => l.includes("LINT-DOC-2")), what = `seed ${SEED}, case ${i}: ${JSON.stringify(lines)}\n${found.join("\n")}`;
+    const found = runLint().violations.filter((l) => /^(AGENTS|README)\.md.*LINT-DOC-2/.test(l)), what = `seed ${SEED}, case ${i}, ${mods} mods: ${JSON.stringify(lines)}\n${found.join("\n")}`;
     assert.equal(found.length, new Set(ghosts).size + (claims !== mods) + (count > 0), what);
     for (const g of ghosts) assert.ok(found.some((l) => l.includes(`${doc} cites ${g},`)), `${what}\n${g}`);
     if (claims !== mods) assert.ok(found.some((l) => l.includes(`README says ${claims} mods`)), what);
     if (count) assert.ok(found.some((l) => l.includes("hardcodes a test count")), what);
+    for (const [k, x] of Object.entries({ true: !found.length, ghost: ghosts.length, claims: claims !== mods, count })) if (x) seen[k] = (seen[k] ?? 0) + 1;
   }
+  for (const k of ["true", "ghost", "claims", "count"]) assert.ok(seen[k] > 1, `${k}: ${JSON.stringify(seen)}`);
 });
