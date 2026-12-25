@@ -1,4 +1,4 @@
-// SE1-SE8: the names, pins, archive and trash of sessions, and the transcripts themselves, on this computer and on an SSH
+// SE1-SE11: the names, pins, archive and trash of sessions, and the transcripts themselves, on this computer and on an SSH
 // machine: what a person did stays, at any moment, with any failure, and only the session that was meant is erased.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { buildSessionRows } from "../overlay/mods/session-manager/core.js";
 import { applySessionOp, pruneTrashDir } from "../overlay/mods/session-manager/session-ops.mjs";
 import { collectSessions } from "../overlay/mods/session-manager/session-index.mjs";
-import { runBatchDelete, runDelete } from "../overlay/mods/session-manager/space-sessions.mjs";
+import { runBatchDelete, runClose, runDelete } from "../overlay/mods/session-manager/space-sessions.mjs";
 import { runSaveStateAction } from "../overlay/mods/session-manager/session-suspend.mjs";
 import { AGENTS, NAMES, makeDesk, noTime } from "./agent-desk.mjs";
 import { dice } from "./fuzz-rng.mjs";
@@ -152,7 +152,8 @@ function store(h, agent, id) {
 const rows = (s, id) => { if (!s.db) return 0; const c = new DatabaseSync(s.db, { readOnly: true }); try { return c.prepare(`SELECT count(*) AS n FROM ${s.table[0]} WHERE ${s.table[1]} = ?`).get(id).n; } finally { c.close(); } };
 
 for (const side of SIDES) test(`SE4: (${side}) a session is erased whole, or it says why and can be erased later; the others stay`, posix, async () => {
-  for (let i = 0; i < (side === "here" ? 6 : 5); i++) {
+  // At once: a database that is in use is waited for, for seconds.
+  await Promise.all(Array.from({ length: side === "here" ? 6 : 5 }, async (_, i) => {
     const seed = 20274300 + i, d = dice(seed), h = home(d), m = h[side], agent = NAMES[i % NAMES.length], id = d.uuid(), other = d.uuid(), s = store(h, agent, id), o = store(h, agent, other);
     const why = !s.dir || i === 1 ? "busy" : "folder", trashed = agent === "claude" && (i > 0 || side === "ssh"), told = `seed ${seed}: ${agent}, ${why}${trashed ? ", in the trash" : ""}`;
     if (trashed) await m.op("delete", claude([id]));
@@ -170,7 +171,7 @@ for (const side of SIDES) test(`SE4: (${side}) a session is erased whole, or it 
     assert.equal(good.ok, true, `${told}: ${JSON.stringify(good)}`);
     assert.equal(left(), 0, told);
     assert.equal(o.files.filter((f) => fs.existsSync(f)).length + rows(o, other), o.files.length + (o.db ? 1 : 0), `${told}: the other one`);
-  }
+  }));
 });
 
 test("SE5: deleting an open session erases what the agent says it had open, and nothing when that is another one or unknown", posix, async () => {
@@ -232,4 +233,52 @@ test("SE8: a power cut right after any change leaves the records whole", async (
       assert.ok(!lost.includes("suspended.json"), `seed ${seed}`);
     }
   } finally { Object.assign(fs, { writeFileSync, renameSync }); }
+});
+
+test("SE9: each program does the same through folders that are links as by its real path", posix, async () => {
+  const names = fs.readdirSync(SM).filter((n) => n.endsWith(".mjs") && /process\.argv\[1\]/.test(fs.readFileSync(path.join(SM, n), "utf8")) && n !== "session-daemon.mjs");
+  assert.ok(names.length >= 6, names.join());
+  await Promise.all(names.map(async (name, i) => {
+    const seed = 20274700 + i, d = dice(seed), h = home(d, 1), links = path.join(ROOT, `links${i}`), top = path.join(links, d.hex(4));
+    fs.mkdirSync(links);
+    // A link to the folder itself, to one above it, or a link to a link.
+    const up = d.pick(["", "..", "../.."]), rest = path.relative(path.join(SM, up), SM);
+    fs.symlinkSync(path.join(SM, up), top);
+    const by = d.chance(0.5) ? `${top}-2` : top;
+    if (by !== top) fs.symlinkSync(top, by);
+    const args = name === "session-index.mjs" ? ["out.json", "50"] : d.pick([["a"], ["a", "b", "c"], ["a", "list", "{}", "{}"]]);
+    const does = async (program, k) => {
+      const cwd = path.join(links, `cwd${k}`);
+      fs.mkdirSync(cwd);
+      const r = await new Promise((done) => execFile(process.execPath, [program, ...args], { cwd, env: { PATH: process.env.PATH, HOME: h.at }, timeout: 60000 }, (e, stdout, stderr) => done({ code: e?.code ?? 0, stdout, stderr })));
+      return { ...r, stdout: r.stdout.replace(/\d+/g, "0"), files: tree(cwd).map(([f]) => path.basename(f)) };
+    };
+    const real = await does(path.join(SM, name), 1), linked = await does(path.join(by, rest, name), 2), told = `seed ${seed}: ${name} ${args} through ${path.join(path.relative(links, by), rest)}`;
+    assert.ok(real.code || real.stdout + real.stderr + real.files.join(""), `${told}: it says or does something`);
+    assert.deepEqual(linked, real, told);
+  }));
+});
+
+test("SE10: the queues of machines that are suspended at the same moment are all kept", posix, async () => {
+  const d = dice(20274750), h = home(d), file = path.join(h.data, "suspended.json"), on = ["", ...Array.from({ length: 7 }, (_, k) => `box${k}`)];
+  await Promise.all(on.map((machine, k) => {
+    const id = d.uuid(), req = path.join(h.data, `req${k}.json`);
+    fs.writeFileSync(req, JSON.stringify({ machine, snapshot: { suspendedAt: 1, entries: [{ sessionId: id, agent: "claude", address: `t${k}`, resumeCommand: `claude --resume ${id}`, resumeArgv: ["claude", "--resume", id] }] } }));
+    return run(process.execPath, [path.join(SM, "session-suspend.mjs"), file, "save-state", req], { HOME: h.at });
+  }));
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).byMachine).sort(), [...on].sort());
+});
+
+test("SE11: a session that is closed is remembered in its space as the conversation that was on the screen, also after /clear", async () => {
+  await noTime(() => Promise.all(Array.from({ length: 60 }, async (_, i) => {
+    const seed = 20274850 + i, d = dice(seed), h = home(d), agent = d.pick(NAMES), a = AGENTS[agent], machine = d.pick(["", "box"]), at = machine ? "box/t1" : "t1", [now, old] = [d.uuid(), d.uuid()], launch = d.pick(["", old, now]);
+    const desk = makeDesk(), t = desk.add({ address: at, agent, argv: [a.bin, ...(launch ? a.resume(launch) : [])], id: now, above: d.chance(0.3) ? a.exit(d.uuid()) : [] });
+    // The sidebar knows it by its start, or not at all; an agent sent back to its shell is asked to quit, one closed for good is ended at once.
+    const key = (id) => `${machine ? `${machine}:` : ""}${agent}:${id}`, given = launch && d.chance(0.7) ? key(launch) : "", keepShell = d.chance(0.6), told = `seed ${seed}: ${agent} started as ${launch === now ? "this one" : launch ? "the one before" : "new"}, ${keepShell ? "to its shell" : "closed"}`;
+    const r = await runClose({ dataDir: h.data, homeDir: h.at, runner: desk.runner, killFn: desk.kill, payload: { address: at, machine, key: given, space: "s1", force: true, keepShell, title: "Talk" } });
+    assert.equal(r.ok, true, `${told}: ${JSON.stringify(r)}`);
+    assert.equal(t.fg, null, told);
+    const homes = JSON.parse(fs.readFileSync(path.join(h.data, "space-homes.json"), "utf8")).homes;
+    assert.deepEqual([Object.keys(homes), r.key], [[key(now)], key(now)], told);
+  })));
 });
