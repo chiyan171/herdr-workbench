@@ -1,6 +1,7 @@
 // The dev servers of a space: which ports its terminals listen on, and an SSH machine's port in the browser through a tunnel.
 // The commands, the processes and the ports are real. Herdr is faked, `hc` runs the terminals as child processes, and an
 // `ssh` of our own carries the bytes.
+import { mulberry32 } from "./fuzz-rng.mjs";
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -295,6 +296,26 @@ test("a tunnel ends with Herdr, says when it drops, and why it never came up", {
   await assert.rejects(openTunnel({ on: "fly", host: "localhost", port }), /不是直接用 ssh/);
   await assert.rejects(openTunnel({ on: "gone", host: "localhost", port }), /没有「gone」/);
   for (const bad of [{ host: "-oProxyCommand=x" }, { host: "a b" }, { host: "localhost:1" }, { port: 0 }, { port: 70000 }, { port: NaN }]) await assert.rejects(openTunnel({ on: "box", host: "localhost", port, ...bad }), /看不懂/, JSON.stringify(bad));
+});
+
+test("whatever ssh says while it connects, a program of this computer on that port never passes for the tunnel", { skip: unix, timeout: 60000 }, async () => {
+  const taker = http.createServer((q, r) => r.end("not that machine")).listen(0, "127.0.0.1");
+  await new Promise((r) => taker.once("listening", r));
+  const says = ["OpenSSH_10.0p2, LibreSSL 3.3.6", "debug1: Reading configuration data", "debug1: Local forwarding listening on 127.0.0.1 port 1.", "Authenticated to box ([192.0.2.7]:22) using \"publickey\".", "debug2: channel 0: new", "Warning: Permanently added 'box' to the list of known hosts.", "banner: entering interactive session"], up = "debug1: Entering interactive session.";
+  try {
+    await Promise.all(Array.from({ length: 10 }, async (_, seed) => {
+      const rnd = mulberry32(seed), lines = ["debug1: Connecting to box", ...Array.from({ length: Math.floor(rnd() * 6) }, () => says[Math.floor(rnd() * says.length)])], comes = seed % 2 === 1;
+      if (comes) lines.splice(1 + Math.floor(rnd() * lines.length), 0, up);
+      const spec = { command: "/bin/sh", args: ["-c", `for l in "$@"; do echo "$l" >&2; sleep 0.0${Math.floor(rnd() * 9)}; done; exec sleep 20`, "ssh", ...lines], to: "box:1", app: process.pid, local: taker.address().port };
+      const c = start(process.execPath, [path.join(W.app, "mods/web-viewer/tunnel.mjs"), JSON.stringify(spec)], { stdio: ["ignore", "pipe", "ignore"] });
+      let text = "";
+      c.stdout.on("data", (d) => { text += d; });
+      if (comes) await until(`seed ${seed}: the tunnel after ${JSON.stringify(lines)}`, () => text.includes("隧道已通"));
+      else await new Promise((r) => setTimeout(r, 1500));
+      assert.equal(text.split("隧道已通").length - 1, comes ? 1 : 0, `seed ${seed}: said to be up after ${JSON.stringify(lines)}`);
+      c.kill();
+    }));
+  } finally { taker.close(); }
 });
 
 test("a machine that asks for a password shows its terminal, and the tunnel comes up after the answer", { skip: unix, timeout: 60000 }, async () => {

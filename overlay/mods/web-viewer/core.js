@@ -19,14 +19,15 @@ export function normalizeWebInput(raw, cwd = "") {
     }
   }
   if (
-    /^localhost(?::\d+)?(?:\/|$)/i.test(s)
-    || /^127\.0\.0\.1(?::\d+)?(?:\/|$)/.test(s)
-    || /^0\.0\.0\.0(?::\d+)?(?:\/|$)/.test(s)
-    || /^192\.168\.\d{1,3}\.\d{1,3}(?::\d+)?(?:\/|$)/.test(s)
-    || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d+)?(?:\/|$)/.test(s)
-    || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?::\d+)?(?:\/|$)/.test(s)
-    || /^[a-z0-9-]+\.local(?::\d+)?(?:\/|$)/i.test(s)
-    || /^:\d+(?:\/|$)/.test(s)
+    /^localhost(?::\d+)?(?:[/?#]|$)/i.test(s)
+    || /^\[::1\](?::\d+)?(?:[/?#]|$)/.test(s)
+    || /^127\.0\.0\.1(?::\d+)?(?:[/?#]|$)/.test(s)
+    || /^0\.0\.0\.0(?::\d+)?(?:[/?#]|$)/.test(s)
+    || /^192\.168\.\d{1,3}\.\d{1,3}(?::\d+)?(?:[/?#]|$)/.test(s)
+    || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d+)?(?:[/?#]|$)/.test(s)
+    || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?::\d+)?(?:[/?#]|$)/.test(s)
+    || /^[a-z0-9-]+\.local(?::\d+)?(?:[/?#]|$)/i.test(s)
+    || /^:\d+(?:[/?#]|$)/.test(s)
   ) {
     const clean = s.startsWith(":") ? `localhost${s}` : s;
     return { kind: "url", url: `http://${clean}`, file: "" };
@@ -72,6 +73,13 @@ function findLayoutNode(node, id) {
 }
 
 // Deterministic Frame-0 estimator (used before the first pointer move provides exact GPUI e.bounds).
+/** Where the stage begins, right of the sidebar. */
+export function stageLeft(layoutTree, z) {
+  const sidebarNode = findLayoutNode(layoutTree, "sidebar"), leftMarginNode = findLayoutNode(layoutTree, "sheet-left-margin");
+  return (sidebarNode?.hidden ? 0 : (Number(sidebarNode?.size?.px) || 268) * z)
+    + (leftMarginNode?.hidden ? 0 : (Number(leftMarginNode?.size?.px) || 0) * z) + Math.round(z);
+}
+
 export function estimateStageRect({
   exactBounds = null,
   stageSize = null,
@@ -110,15 +118,10 @@ export function estimateStageRect({
   if (!Number.isFinite(sw) || !Number.isFinite(sh) || sw <= 20 || sh <= 20) return null;
 
   const z = Number.isFinite(Number(uiZoom)) && Number(uiZoom) > 0 ? Number(uiZoom) : 1;
-  const sidebarNode = findLayoutNode(layoutTree, "sidebar");
-  const sidebarHidden = Boolean(sidebarNode?.hidden);
-  const sidebarW = sidebarHidden ? 0 : (Number(sidebarNode?.size?.px) || 268) * z;
-  const leftMarginNode = findLayoutNode(layoutTree, "sheet-left-margin");
-  const leftMargin = leftMarginNode?.hidden ? 0 : (Number(leftMarginNode?.size?.px) || 0) * z;
   const statusNode = findLayoutNode(layoutTree, "status-row");
   const statusH = statusNode?.hidden ? 0 : (Number(statusNode?.size?.px) || 28) * z;
 
-  const estX = Math.max(0, Math.min(vpW - sw, sidebarW + leftMargin + Math.round(z)));
+  const estX = Math.max(0, Math.min(vpW - sw, stageLeft(layoutTree, z)));
   // Bottom of stage sits directly above zoomed status-row (never shifts up into wv-bar)
   const estY = Math.max(0, Math.min(vpH - sh, vpH - statusH - sh));
   return {
