@@ -944,6 +944,17 @@ test("One task for several agents: the comparison has what nobody has committed,
   assert.deepEqual(W.runs, []);
 });
 
+test("An agent's start on Windows: its arguments arrive as the person wrote them", { skip: !PWSH && "no pwsh here" }, async () => {
+  const { buildLaunchArgv } = await import("../overlay/mods/agent-orchestrator/profiles-core.js");
+  const show = path.join(fs.mkdtempSync(path.join(root, "show-")), "show args.cjs"), args = ['{"a": "b c"}', 'say "hi" to it\'s', 'model="high"', 'C:\\x\\"q', "plain"];
+  fs.writeFileSync(show, "console.log(JSON.stringify(process.argv.slice(2)))");
+  const [cmd, ...ps] = buildLaunchArgv({ id: "a", name: "A", command: process.execPath, args: [show, ...args], env: { A: "1" } }, { platform: "windows" });
+  assert.equal(cmd, "powershell.exe");
+  // PowerShell 7 can still hand arguments on as Windows PowerShell does.
+  const r = spawnSync("pwsh", [...ps.slice(0, -1), `$PSNativeCommandArgumentPassing='Legacy'; ${ps.at(-1)}`], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(r.stdout), args, r.stderr);
+});
+
 test("Snapshot on Windows: PowerShell reads the same, and leaves the index alone", { skip: !PWSH && "no pwsh here" }, async () => {
   const { snapshot } = await import("../overlay/mods/agent-orchestrator/snapshot.js");
   const r = await repo(), { exec } = W;

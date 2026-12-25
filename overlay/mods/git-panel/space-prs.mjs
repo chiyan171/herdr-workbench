@@ -3,15 +3,15 @@
 // All repositories of one server and account go into one request.
 // usage: node space-prs.mjs <app home> <job>
 //   job:    { places: [{ id, on: SSH machine or null, cwd, branches: ["feat"] }], wait: { "<server and account>": <time> } }
-//   prints: { places: { id: { feat: { ref: "#12", state: "open" | "merged" | "closed", draft, ci: "pass" | "fail" | "pending" | "", url } } },
+//   prints: { places: { id: { feat: { ref: "#12", state: "open" | "merged" | "closed", draft, ci: "pass" | "fail" | "part" | "pending" | "", url } } },
 //             wait: whom not to ask before when, failed: whether somebody else did not answer }
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { accountEnv, readForgeConfig } from "./account-env.mjs";
+import { envFor, readForgeConfig } from "./account-env.mjs";
 import { accountHosts, accountOf } from "./forge-account.js";
-import { classifyForgeError, detectRemotes, parseRemoteUrl, repoMatchesConfiguredHost } from "./forge-core.js";
+import { classifyForgeError, detectRemotes, parseRemoteUrl } from "./forge-core.js";
 import { findToolBin } from "./platform-runtime.js";
 
 const HOME = os.homedir(), MIN = 60000;
@@ -74,29 +74,20 @@ function wantsOf(branch, { all, byName, at }, hosts) {
     .filter((want) => want.from.length);
 }
 
-// Nobody chose to ask these servers: a repository names them. A token of the surroundings that gh or glab would send to any
-// server goes only to the one that is named with it. (gh keeps GH_TOKEN for github.com by itself.)
-const LOOSE = {
-  github: { tokens: ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"], server: process.env.GH_HOST },
-  gitlab: { tokens: ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"], server: process.env.GITLAB_HOST || process.env.GITLAB_URI || process.env.GL_HOST },
-};
-function envFor(config, provider, repo) {
-  const env = { ...process.env }, { tokens, server } = LOOSE[provider];
-  if (!repoMatchesConfiguredHost(repo, server, provider)) for (const name of tokens) delete env[name];
-  return Object.assign(env, accountEnv(config, provider, repo));
-}
-
 const q = JSON.stringify; // a string of GraphQL is one of JSON
 const PR = `fragment pr on PullRequest { number url state isDraft updatedAt headRefName headRefOid headRepository { nameWithOwner }
   last: commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } commits(last: 10) { nodes { commit { oid } } } }`;
-const MR = "fragment mr on MergeRequest { iid webUrl state draft updatedAt sourceBranch diffHeadSha sourceProject { fullPath } headPipeline { status } }";
+const MR = "fragment mr on MergeRequest { iid webUrl state draft updatedAt sourceBranch diffHeadSha sourceProject { fullPath } headPipeline { status detailedStatus { group } } }";
+// shortcut: that many of the newest with a branch's name are looked at, and a name like patch-1 can have more of them in a busy
+// repository. Ask for the pull request by its number when a mark is missed there.
+const NEWEST = 10;
 const FORGE = {
   github: {
     cli: "gh",
     query: (repos) => `query { rateLimit { remaining resetAt } ${repos.map(({ path: at, heads, numbers }, i) => {
       const cut = at.indexOf("/");
       return `r${i}: repository(owner: ${q(at.slice(0, cut))}, name: ${q(at.slice(cut + 1))}) { ${[
-        ...heads.map((h, n) => `h${n}: pullRequests(headRefName: ${q(h)}, first: 3, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ...pr } }`),
+        ...heads.map((h, n) => `h${n}: pullRequests(headRefName: ${q(h)}, first: ${NEWEST}, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ...pr } }`),
         ...numbers.map((n) => `n${n}: pullRequest(number: ${n}) { ...pr }`),
       ].join(" ")} }`;
     }).join(" ")} } ${PR}`,
@@ -115,7 +106,7 @@ const FORGE = {
     all: (repo) => Object.values(repo ?? {}).flatMap((x) => x?.nodes ?? []).map((p) => ({
       ref: `!${p.iid}`, number: Number(p.iid), url: p.webUrl, state: { merged: "merged", closed: "closed" }[p.state] ?? "open", draft: p.draft, at: p.updatedAt, head: p.sourceBranch, from: p.sourceProject?.fullPath,
       commits: [p.diffHeadSha],
-      ci: { SUCCESS: "pass", FAILED: "fail", CANCELED: "", CANCELING: "", SKIPPED: "", MANUAL: "" }[p.headPipeline?.status] ?? (p.headPipeline ? "pending" : ""),
+      ci: p.headPipeline?.detailedStatus?.group === "success-with-warnings" ? "part" : { SUCCESS: "pass", FAILED: "fail", CANCELED: "", CANCELING: "", SKIPPED: "", MANUAL: "" }[p.headPipeline?.status] ?? (p.headPipeline ? "pending" : ""),
     })),
   },
 };

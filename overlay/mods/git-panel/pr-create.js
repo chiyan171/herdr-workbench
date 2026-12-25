@@ -4,7 +4,7 @@ import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui
 import { exec, shared, setShared } from "herdr";
 import { resolveVerifiedRemoteEntry, shortRepoName } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
-import { READ } from "./git.js";
+import { isShared, READ } from "./git.js";
 import { perform, remoteTip } from "./ops.js";
 import { card } from "./pr-card.js";
 import * as write from "./write.js";
@@ -302,7 +302,7 @@ export class CreateForm {
   lastStep(t, view, ctx, { actBtn }) {
     const { at, sent } = this.step, line = (text) => div().text_color(t.foreground).child(text), owner = sameRepo(at.head, at.to) ? "" : `${shortRepoName(at.head)}:`;
     const steps = [
-      at.push && `推送 ${ctx.branch}（${at.push.fresh ? "新分支" : `${at.push.count} 个提交`}）到 ${at.remote}：${at.spec} 的 ${at.branch}。不会强制推送`,
+      at.push && `推送 ${ctx.branch}（${at.push.fresh ? "新分支" : `${at.push.count} 个提交`}）到 ${at.remote}：${at.spec} 的 ${at.branch}。不会强制推送${isShared(at.branch) ? "。这是大家共用的分支，别人马上会拿到这些提交" : ""}`,
       `在 ${at.to} 建一个${sent.draft ? " Draft " : " "}${this.kind}：${owner}${at.branch} → ${at.base}${at.commits ? `，${at.commits} 个提交` : ""}`,
       sent.reviewers.length && `请 ${sent.reviewers.map((r) => `@${r}`).join("、")} 评审`,
     ].filter(Boolean);

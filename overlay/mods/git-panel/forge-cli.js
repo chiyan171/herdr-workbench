@@ -4,15 +4,17 @@ import { appHome, exec, home } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
 import { askHelper } from "./pr-store.js";
+import { splitRepo } from "./review-core.js";
 const app = () => herdr.window?.();
-import { accountFor, accountHosts, accountOf, bindAccount, withFound } from "./forge-account.js";
+import { accountFor, accountHosts, accountOf, bindAccount, serverOf, withFound } from "./forge-account.js";
 import {
   buildForgeEnvPairs, classifyForgeError, detectRemotes,
+  hostTrouble,
   extractForgeImportSources, isCliMissingError,
   normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
   normalizeGitlabMr, normalizeGitlabRepo, recordSyncDirectory,
   repoMatchesConfiguredHost, resolveRepoCloneUrl, resolveVerifiedRemoteEntry,
-  selectForgeProfile,
+  selectForgeProfile, tokenGoesTo,
 } from "./forge-core.js";
 import { buildPureGitCheckoutSpec, stripLocalProxyEnv } from "./remote-batch.js";
 
@@ -159,17 +161,15 @@ export async function detectForgeImportSources(provider = "github", { force = fa
   if (key === "gitlab") {
     if (entry.cli.host && !entry.cli.token) {
       const glBin = await findBin("glab", null);
-      const glPromise = isWinPlatform(app()?.platform)
-        ? exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `$env:GLAB_CHECK_UPDATE='0'; $env:GLAB_SEND_TELEMETRY='false'; & ${psQuote(glBin)} auth status --hostname ${psQuote(entry.cli.host)} --show-token`], { cwd: h, timeout: 5000 })
-        : exec("env", ["GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false", glBin, "auth", "status", "--hostname", entry.cli.host, "--show-token"], { cwd: h, timeout: 5000 });
-      const r = await glPromise.catch(() => null);
+      const r = await runSecretEnvExec({ env: ["GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false"], provider: "gitlab", server: entry.cli.host },
+        glBin, ["auth", "status", "--hostname", entry.cli.host, "--show-token"], { cwd: h, timeout: 5000 }).catch(() => null);
       const comb = `${r?.stdout ?? ""}\n${r?.stderr ?? ""}`;
       const m = /keyring:\s*(\S+)/i.exec(comb) || /Token[^\n:]*:\s*(\S+)/i.exec(comb);
       if (m?.[1]) { entry.cli.token = m[1].trim(); entry.cli.source = "glab-keyring"; entry.cli.available = true; }
     }
   } else if (!entry.cli.token) {
     const ghBin = await findBin("gh", null);
-    const r = await exec(ghBin, ["auth", "token"], { cwd: h, timeout: 4000 }).catch(() => null);
+    const r = await exec(ghBin, ["auth", "token", "--hostname", entry.cli.host || "github.com"], { cwd: h, timeout: 4000 }).catch(() => null);
     if (r?.code === 0 && r.stdout?.trim()) {
       entry.cli.token = r.stdout.trim();
       entry.cli.source = entry.cli.source || "gh-keyring";
@@ -264,23 +264,13 @@ export async function findBin(name, on) {
   return binCache[name];
 }
 
-function runWinEnvExec(envPairs, bin, args, { cwd, timeout }) {
-  const assigns = [];
-  for (const pair of envPairs) {
-    const eq = pair.indexOf("=");
-    if (eq > 0) assigns.push(`$env:${pair.slice(0, eq)}=${psQuote(pair.slice(eq + 1))}`);
-  }
-  const cmd = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${assigns.join("; ")}${assigns.length ? "; " : ""}& ${[bin, ...args].map(psQuote).join(" ")}`;
-  return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { cwd, timeout });
-}
-
-// For variables with a token or a proxy's password in them: see env-run.mjs.
-async function runSecretEnvExec(env, bin, args, { cwd, on, timeout }) {
+// Through env-run.mjs: `job` is what its file says besides how to run it.
+async function runSecretEnvExec(job, bin, args, { cwd, on, timeout }) {
   const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
   const [node, hc] = await Promise.all([findNodeBin(at), on && findToolBin("hc", at)]);
   const file = privateFile("env");
   try {
-    await writePrivate(file, JSON.stringify({ env, ms: timeout - 500, on, cwd: cwd ?? "", hc: hc || "hc" }));
+    await writePrivate(file, JSON.stringify({ ...job, ms: timeout - 500, on, cwd: cwd ?? "", hc: hc || "hc" }));
     return await exec(node || "node", [`${appHome()}/mods/git-panel/env-run.mjs`, file, bin, ...args], { cwd: on ? home() : cwd, timeout });
   } finally {
     await unlink(file).catch(() => {});
@@ -292,11 +282,11 @@ export async function accountExec(provider, { on = null, cfg = null, repo = "" }
   // Never leak configured instance A's host/token into CLI calls targeting a different instance B!
   // Uses explicit structured `repo` parameter (never argv parsing) so `--body "--repo=..."` can never spoof host matching.
   const account = cfg ?? accountFor((await loadForgeConfig())[provider], provider, repo);
-  const envPairs = stripLocalProxyEnv(buildForgeEnvPairs(provider, account), Boolean(on));
-  if (account.token || account.proxy) return (bin, args, opts) => runSecretEnvExec(envPairs, bin, args, { ...opts, on });
-  return !on && isWinPlatform(app()?.platform)
-    ? (bin, args, opts) => runWinEnvExec(envPairs, bin, args, opts)
-    : (bin, args, opts) => exec("env", [...envPairs, bin, ...args], opts);
+  const env = stripLocalProxyEnv(buildForgeEnvPairs(provider, account), Boolean(on)), server = serverOf(provider, repo) || account.host || "";
+  // The shortest way, for a call with no secret in `env` and to github.com: gh gives that server no token of another one.
+  const plain = !account.token && !account.proxy && (on || !isWinPlatform(app()?.platform) && provider === "github" && /^(github\.com)?$/i.test(server));
+  return plain ? (bin, args, opts) => exec("env", [...env, bin, ...args], opts)
+    : (bin, args, opts) => runSecretEnvExec({ env, provider, server }, bin, args, { ...opts, on });
 }
 
 export async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, localOnly = true, repo = "" } = {}) {
@@ -311,13 +301,16 @@ export async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg =
     throw Object.assign(new Error(String(e?.message ?? e)), { kind: "transport-error", code: -1, cliMissing: false });
   }
   if (r.code !== 0) {
-    const err = classifyForgeError(r.stderr || r.stdout, r.code, provider);
+    const err = classifyForgeError(r.stderr || r.stdout, r.code, provider), server = serverOf(provider, repo);
+    // Its projects can't be told from groups in groups.
+    if (err.kind === "not-configured" && provider === "gitlab" && server && server !== "gitlab.com" && repo.split("/").length > 3) err.message += `。如果 ${server} 的 GitLab 装在子路径下，面板还不支持它，请在网页上操作`;
     throw Object.assign(new Error(err.message), { kind: err.kind, code: r.code, cliMissing: Boolean(err.cliMissing) });
   }
   return r.stdout || "";
 }
 
 export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
+  if (hostTrouble(cfg?.host)) return { ok: false, user: "", detail: hostTrouble(cfg.host) };
   try {
     if (cfg?.token && !cfg.proxy) {
       try {
@@ -327,7 +320,7 @@ export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
           return { ok: true, user: login, detail: `已连接 GitHub (${cfg.host || "github.com"}) · 账号 @${login}` };
         }
         if (cfg.host) {
-          const u = await fetchJson(`https://${cfg.host}/api/v4/user`, { "PRIVATE-TOKEN": cfg.token });
+          const u = await fetchJson(`https://${cfg.host}/api/v4/user`, gitlabHeaders(cfg.token));
           const user = String(u?.username || u?.name || "ok");
           return { ok: true, user, detail: `已连接 GitLab (${cfg.host}) · 账号 @${user}` };
         }
@@ -340,7 +333,7 @@ export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
     const raw = await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 10000, cfg });
     const u = JSON.parse(raw || "{}");
     const user = String(u.username || u.name || "ok");
-    return { ok: true, user, detail: `已连接 GitLab (${cfg?.host || "default"}) · 账号 @${user}` };
+    return { ok: true, user, detail: `已连接 GitLab (${cfg?.host || (cfg?.token ? "gitlab.com" : "default")}) · 账号 @${user}` };
   } catch (e) {
     return { ok: false, user: "", detail: String(e?.message ?? e) };
   }
@@ -434,6 +427,8 @@ const githubHeaders = (token, accept = "application/vnd.github+json") => ({
   Accept: accept,
   "User-Agent": "herdr-git-panel",
 });
+// Not PRIVATE-TOKEN: only this header is dropped when a server sends the request on to another one.
+const gitlabHeaders = (token) => ({ Authorization: `Bearer ${token}` });
 const stripHostPrefix = (repo, host) => {
   const s = String(repo ?? "").trim();
   const h = String(host ?? "").trim();
@@ -518,7 +513,7 @@ export async function readMe(provider, { cwd, on, repo = "", force = false } = {
           const u = await fetchJson(`${apiHost}/user`, { Authorization: `Bearer ${fullCfg.token}`, Accept: "application/vnd.github+json", "User-Agent": "herdr-git-panel" });
           user = String(u?.login || "");
         } else if (fullCfg.host) {
-          const u = await fetchJson(`https://${fullCfg.host}/api/v4/user`, { "PRIVATE-TOKEN": fullCfg.token });
+          const u = await fetchJson(`https://${fullCfg.host}/api/v4/user`, gitlabHeaders(fullCfg.token));
           user = String(u?.username || u?.name || "");
         }
       } catch {}
@@ -580,7 +575,7 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
           } else {
             url = `https://${fullCfg.host}/api/v4/merge_requests?scope=all&state=${glState}&per_page=25`;
           }
-          const raw = await fetchJson(url, { "PRIVATE-TOKEN": fullCfg.token });
+          const raw = await fetchJson(url, gitlabHeaders(fullCfg.token));
           if (!Array.isArray(raw)) throw restStrictError("GitLab REST returned non-array MR list");
           return raw.map(normalizeGitlabMr);
         }
@@ -691,7 +686,7 @@ export async function listRepos(provider, { cwd, on, force = false } = {}) {
           return dedupe(raw.map(normalizeGithubRepo));
         }
         if (provider === "gitlab" && fullCfg.host) {
-          const hdrs = { "PRIVATE-TOKEN": fullCfg.token };
+          const hdrs = gitlabHeaders(fullCfg.token);
           const p1 = await fetchJson(`https://${fullCfg.host}/api/v4/projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100&page=1`, hdrs);
           if (!Array.isArray(p1)) throw restStrictError("GitLab REST projects page 1 non-array");
           let raw = p1;
@@ -810,7 +805,7 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
           return norm;
         }
         if (provider === "gitlab" && fullCfg.host) {
-          const hdrs = { "PRIVATE-TOKEN": fullCfg.token };
+          const hdrs = gitlabHeaders(fullCfg.token);
           const proj = encodeURIComponent(stripHostPrefix(repo, fullCfg.host));
           const base = `https://${fullCfg.host}/api/v4/projects/${proj}/merge_requests/${number}`;
           const [mr, ch, notes, commits, pipes] = await Promise.all([
@@ -865,7 +860,7 @@ export async function readItemDiff(provider, number, { cwd, on, repo = "" } = {}
       }
       if (provider === "gitlab" && fullCfg.host) {
         const proj = encodeURIComponent(stripHostPrefix(repo, fullCfg.host));
-        const ch = await fetchJson(`https://${fullCfg.host}/api/v4/projects/${proj}/merge_requests/${number}/changes`, { "PRIVATE-TOKEN": fullCfg.token });
+        const ch = await fetchJson(`https://${fullCfg.host}/api/v4/projects/${proj}/merge_requests/${number}/changes`, gitlabHeaders(fullCfg.token));
         if (Array.isArray(ch?.changes)) {
           return ch.changes.map((c) => `--- a/${c.old_path || c.new_path}\n+++ b/${c.new_path || c.old_path}\n${c.diff || ""}`).join("\n");
         }
@@ -987,24 +982,21 @@ export async function commentItem(provider, number, body, { cwd, on, repo = "" }
   return out;
 }
 
-// { noteError } when the review is in and its text is not.
-export async function reviewItem(provider, number, { action = "approve", body = "" } = {}, { cwd, on, repo = "" } = {}) {
-  if (provider === "github") {
-    const args = ["pr", "review", String(number)];
-    if (action === "approve") args.push("--approve");
-    else if (action === "request-changes") args.push("--request-changes");
-    else args.push("--comment");
-    if (body.trim()) args.push("--body", body.trim());
-    if (repo) args.push("--repo", repo);
-    await runCli("github", args, { cwd, on, repo });
-    clearForgeCache("list:github:"); clearForgeCache("view:github:");
-    return null;
-  }
-  const sub = action === "revoke" ? "revoke" : "approve";
-  const args = ["mr", sub, String(number)];
-  if (repo) args.push("-R", repo);
-  await runCli("gitlab", args, { cwd, on, repo });
-  clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
+// `sha`: the commit the person saw, which is what gets the verdict. { noteError } when the review is in and its text is not.
+export async function reviewItem(provider, number, { action = "approve", body = "", sha } = {}, { cwd, on, repo }) {
+  if (!sha) throw new Error("还没有读到它的提交。先刷新，看过再评审");
+  const moved = (now) => new Error(`没有提交：你看过的是 ${sha.slice(0, 7)}${now ? `，现在是 ${now.slice(0, 7)}` : ""}，有新的提交。刷新看过再评审`);
+  try {
+    if (provider === "github") {
+      // `gh pr review` takes whatever commit is the newest and has no way to name one.
+      const at = splitRepo(provider, repo), api = (...args) => runCli("github", ["api", "--hostname", at.host, ...args], { cwd, on, repo }), item = `repos/${at.path}/pulls/${number}`;
+      const now = (await api(item, "--jq", ".head.sha")).trim();
+      if (now !== sha) throw moved(now);
+      await api("--method", "POST", `${item}/reviews`, "-f", `event=${action === "approve" ? "APPROVE" : "REQUEST_CHANGES"}`, "-f", `commit_id=${sha}`, "-f", `body=${body.trim()}`);
+      return null;
+    }
+    await runCli("gitlab", ["mr", "approve", String(number), "--sha", sha, "-R", repo], { cwd, on, repo }).catch((e) => { throw /\b409\b|does not match/i.test(e.message) ? moved() : e; });
+  } finally { clearForgeCache(`list:${provider}:`); clearForgeCache(`view:${provider}:`); }
   if (!body.trim()) return null;
   // glab approves without a text, so the text goes as a comment. By now the approval is through, whatever happens to it.
   return commentItem("gitlab", number, body, { cwd, on, repo }).then(() => null, (e) => ({ noteError: String(e?.message ?? e) }));
@@ -1084,7 +1076,9 @@ function safeAttachName(name, ext) {
 }
 
 export async function downloadForgeAttachment(provider, attachment, { repo = "" } = {}) {
-  const url = String(attachment?.url ?? "").trim();
+  let url;
+  // curl gets the address as it was read here: the two may not agree on whose it is.
+  try { url = new URL(String(attachment?.url ?? "").trim()).href; } catch { url = ""; }
   if (!/^https?:\/\//i.test(url)) throw new Error("无效的附件地址");
   const fullCfg = accountOf((await loadForgeConfig())[provider], provider, repo);
   const dir = `${appHome()}/data/git-panel/attachments`;
@@ -1097,12 +1091,9 @@ export async function downloadForgeAttachment(provider, attachment, { repo = "" 
   if (exists) return { localPath, relPath };
 
   await mkdir(dir, { recursive: true }).catch(() => {});
-  const urlHost = (/^https?:\/\/([^/:]+)/i.exec(url)?.[1] ?? "").toLowerCase();
-  const cfgHost = String(fullCfg.host || (provider === "github" ? "github.com" : "")).toLowerCase();
-  const sameHost = Boolean(urlHost && cfgHost && (urlHost === cfgHost || (provider === "github" && (urlHost === "github.com" || urlHost === "api.github.com" || urlHost === "raw.githubusercontent.com"))));
-  const args = ["-fsSL", "--max-time", "30", "-o", `${localPath}.tmp`];
+  const args = ["-fsSL", "--globoff", "--max-time", "30", "-o", `${localPath}.tmp`];
   // Both servers take this header, and it is the one that curl drops when it is sent on to another server.
-  const secrets = [sameHost && fullCfg.token && `header = ${JSON.stringify(`Authorization: Bearer ${fullCfg.token}`)}`, fullCfg.proxy && `proxy = ${JSON.stringify(fullCfg.proxy)}`].filter(Boolean);
+  const secrets = [fullCfg.token && tokenGoesTo(url, provider, fullCfg.host) && `header = ${JSON.stringify(`Authorization: Bearer ${fullCfg.token}`)}`, fullCfg.proxy && `proxy = ${JSON.stringify(fullCfg.proxy)}`].filter(Boolean);
   const secretFile = secrets.length ? privateFile("curl") : "";
   if (secretFile) {
     await writePrivate(secretFile, secrets.join("\n"));

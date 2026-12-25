@@ -12,6 +12,7 @@
 // anybody hears of it: nothing here is done twice.
 import fs from "node:fs";
 import { connect, readJson, sleep, Trouble } from "./forge-api.mjs";
+import { isOwnPlace } from "./git.js";
 import { splitRepo } from "./review-core.js";
 
 const job = readJson(process.argv[2]);
@@ -70,8 +71,7 @@ async function look() {
   if (base !== to.defaultBranch) {
     await api("GET", `${project(to.path)}/${gitlab ? "repository/" : ""}branches/${q(base)}`, null, spec(to.path)).catch((e) => { throw e.status === 404 ? new Trouble("refused", `${spec(to.path)} 没有分支 ${base}，改一下目标分支`) : e; });
   }
-  // A branch that was made from origin/main follows it. That is where it began, not where it goes.
-  const goes = upstream && upstream !== base && upstream !== from.defaultBranch ? upstream : branch;
+  const goes = upstream && upstream !== base && upstream !== from.defaultBranch && isOwnPlace(branch, upstream) ? upstream : branch;
   const there = await openOne({ from: from.path, branch: goes, to: to.path, base });
   return { head: spec(from.path), parent: from.parent && spec(from.parent), to: spec(to.path), base, defaultBranch: to.defaultBranch, branch: goes, people: to.people, existing: there && shown(there, to.path) };
 }
@@ -306,13 +306,14 @@ async function revertGitlab(s) {
   const find = () => openOne({ from: here, branch, to: here, base: s.to }), before = await find();
   if (before) return { ...shown(before, here), existed: true };
   const tip = () => api("GET", `${at_}/branches/${name}`).catch((e) => { if (e.status === 404) return null; throw e; });
+  // Whether the branch has anything that its target has not. What its last commit is called says nothing: the target can end in a revert too.
+  const done = async () => (await api("GET", `${at_}/compare?from=${q(s.to)}&to=${name}`)).commits.length > 0;
   // A try that broke off can have left it.
-  let there = await tip();
-  if (!there) there = await api("POST", `${at_}/branches?branch=${name}&ref=${q(s.to)}`).catch(async (e) => (e.kind === "unknown" && await tip()) || Promise.reject(e));
-  const done = (b) => /^Revert "/.test(b?.commit?.message ?? "");
-  if (!done(there)) {
+  const left = await tip();
+  if (!left) await api("POST", `${at_}/branches?branch=${name}&ref=${q(s.to)}`).catch(async (e) => (e.kind === "unknown" && await tip()) || Promise.reject(e));
+  if (!left || !await done()) {
     try { await api("POST", `${at_}/commits/${sha}/revert`, { branch }); } catch (e) {
-      if (e.kind !== "unknown" || !done(await tip())) {
+      if (e.kind !== "unknown" || !await done()) {
         if (e.kind !== "unknown") await api("DELETE", `${at_}/branches/${name}`).catch(() => {});
         if (e.status === 404) throw new Trouble("refused", "这个 GitLab 没有撤回的接口。去网页上撤回，或在本地用 git revert");
         if (e.kind === "refused" && ![401, 403].includes(e.status)) throw new Trouble("refused", `不能自动撤回：${s.to} 后来改过同样的地方，或已经撤回过了。（${e.message}）`);

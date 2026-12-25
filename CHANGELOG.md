@@ -42,6 +42,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **更新后定时后台换成新版本**: The scheduler no longer runs the old code until the next restart. Uninstalling or rolling back ends it and its macOS login item; tasks and history stay.
 - **定时任务不会重复执行**: Without an answer a task is neither run nor created a second time. The panel waits for a scheduler that starts slowly, a task that finished while the computer slept is not reported as out of time, and `多时刻` can always be chosen.
 - **令牌不再出现在进程参数里**: Tokens of Git accounts are no longer visible in the list of processes, and cloning from another server never takes a token along that belongs to a different one.
+- **令牌只发给它自己的服务器**: A picture in a pull request's text could make the panel send the account's token to a stranger's server. A token now goes only over https to the server and port of its account, and no redirect takes it along.
+- **环境里的 GITLAB_TOKEN 不再发给别的服务器**: It goes to the server in `GITLAB_HOST`, or to gitlab.com without one, and `GH_ENTERPRISE_TOKEN` to the one in `GH_HOST`. A GitLab token saved without a server is for gitlab.com, and not for the server in glab's own settings.
+- **Windows 上评论里的引号不再丢失**: A comment or review with quotes lost them, was cut off, or became an option of `gh` or `glab`. The arguments of an Agent profile arrive as you wrote them, too.
+- **推送不会落到 develop 上**: A branch made from `origin/develop` or another shared branch was pushed onto that branch. The panel now says so and pushes to a branch of its own name.
+- **批准只针对你看过的提交**: `Approve` and `Request Changes` took whatever commit was the newest. They now name the commit you saw, and stop when there is a newer one.
+- **Git 自己的设置不再弄乱显示**: With `diff.suppressBlankEmpty` the Diff view left out empty lines and gave wrong line numbers. Other settings of yours could garble commit messages or keep a solved conflict from being staged.
 - **发给 Agent 时不会选错**: Agents with the same name show their tab or terminal.
 - **右键菜单恢复反应**: The right-click menus of the search, the browser list and the Git folders work again.
 - **旧版 gh 也能打开 PR 页面**: When a field is missing, the page asks you to update `gh`.

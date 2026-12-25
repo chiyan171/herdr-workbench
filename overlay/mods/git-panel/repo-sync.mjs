@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { tokenGoesTo } from "./forge-core.js";
 
 const DEFAULT_GIT_TIMEOUT_MS = 180000;
 const SHORT_GIT_TIMEOUT_MS = 20000;
@@ -42,23 +43,19 @@ export function buildGitAuthEnv({ provider = "gitlab", host = "", token = "", pr
   const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
   const cleanTok = String(token ?? "").replace(/[\0\r\n]+/g, "").trim();
   const cleanProxy = String(proxy ?? "").replace(/[\0\r\n]+/g, "").trim();
-  const isHttp = /^https?:\/\//i.test(String(cloneUrl ?? "").trim());
-  if (cleanTok && isHttp) {
-    let origin = "";
-    try {
-      const u = new URL(cloneUrl);
-      origin = `${u.protocol}//${u.host}/`;
-    } catch {
-      const cleanHost = String(host ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-      if (cleanHost) origin = `https://${cleanHost}/`;
-    }
-    if (origin) {
-      const user = provider === "github" ? "x-access-token" : "oauth2";
-      const basic = Buffer.from(`${user}:${cleanTok}`, "utf8").toString("base64");
-      env.GIT_CONFIG_COUNT = "1";
-      env.GIT_CONFIG_KEY_0 = `http.${origin}.extraHeader`;
-      env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${basic}`;
-    }
+  // The account's server is asked over https, also when that server calls itself http.
+  const address = String(cloneUrl ?? "").trim().replace(/^http:/i, "https:");
+  if (cleanTok && tokenGoesTo(address, provider, host)) {
+    const { origin } = new URL(address);
+    // Not a header: git sends that on to a server it is redirected to. Nobody else's helper is asked, nor keeps the token.
+    const config = [
+      [`credential.${origin}.helper`, ""],
+      [`credential.${origin}.helper`, `!printf 'username=${provider === "github" ? "x-access-token" : "oauth2"}\\npassword=%s\\n' "$HERDR_FORGE_TOKEN"; :`],
+      [`url.${origin}/.insteadOf`, `${origin.replace("https:", "http:")}/`],
+    ];
+    env.HERDR_FORGE_TOKEN = cleanTok;
+    env.GIT_CONFIG_COUNT = String(config.length);
+    config.forEach(([key, value], i) => { env[`GIT_CONFIG_KEY_${i}`] = key; env[`GIT_CONFIG_VALUE_${i}`] = value; });
   }
   if (cleanProxy) {
     env.HTTPS_PROXY = cleanProxy;

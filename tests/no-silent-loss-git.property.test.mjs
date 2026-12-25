@@ -180,6 +180,7 @@ const inConflict = (r) => /^(UU|AA) src\/app\.js$/m.test(r.status());
 for (const state of Object.keys(start)) {
   test(`NLG1: a ${state} with a conflict is finished from the panel, and a file with conflict marks is never staged unasked`, async () => {
     const r = repo();
+    r.git("config", "color.grep", "always"); // colours in what is read would leave every file unresolved
     start[state](r);
     assert.ok(inConflict(r), r.status());
     const ask = (op, more = {}) => perform({ op, root: r.root, on: null, state, ...more });
@@ -280,6 +281,39 @@ test("NLG4: the + of a file in conflict asks in the panel's dialog, and its yes 
   assert.ok(inConflict(r));
   p.ask(asked.props.confirm.request, cx); await settle();
   assert.equal(inConflict(r), false);
+});
+
+test("NLG4b: a push goes to the branch's own place, and to another branch only when the person said so", async () => {
+  const r = repo(), bare = `${r.root}.git`, there = (name) => r.git("ls-remote", bare, `refs/heads/${name}`).out.split("\t")[0];
+  r.git("clone", "-q", "--bare", r.root, bare); r.git("remote", "add", "origin", bare);
+  for (const name of ["develop", "alice/own"]) r.git("push", "-q", bare, `main:refs/heads/${name}`);
+  r.git("fetch", "-q", "origin");
+  const was = there("develop"), work = (name, from) => { r.git("checkout", "-q", "-b", name, from); r.put(`${name}.txt`, "x\n"); r.git("add", "-A"); r.git("commit", "-qm", name); };
+
+  work("feat", "origin/develop");
+  let p = await panel(r.root);
+  p.push(cx); await settle();
+  assert.deepEqual([there("develop"), there("feat")], [was, ""], "nothing goes out before the answer");
+  let { confirm } = W.overlays.at(-1).props;
+  assert.match(confirm.title + confirm.detail, /推送到 origin\/feat[^]*origin\/develop 是别的分支，不会推到那里/);
+  p.ask(confirm.request, cx); await settle();
+  assert.deepEqual([there("develop"), there("feat")], [was, r.git("rev-parse", "HEAD").out]);
+  assert.equal(r.git("rev-parse", "--abbrev-ref", "feat@{upstream}").out, "origin/feat");
+
+  // Chosen by name in the branch's menu, and still said first.
+  work("next-try", "origin/develop");
+  p = await panel(r.root);
+  p.ask({ op: "push", branch: "next-try", remote: "origin", remoteBranch: "develop", track: false }, cx); await settle();
+  assert.equal(there("develop"), was);
+  ({ confirm } = W.overlays.at(-1).props);
+  assert.match(confirm.detail, /next-try 的提交会直接进入 origin\/develop/);
+  p.ask(confirm.request, cx); await settle();
+  assert.equal(there("develop"), r.git("rev-parse", "HEAD").out);
+
+  work("own", "origin/alice/own");
+  p = await panel(r.root); W.overlays = [];
+  p.push(cx); await settle();
+  assert.deepEqual([W.overlays, there("alice/own"), there("own")], [[], r.git("rev-parse", "HEAD").out, ""], "its own name with a prefix is no question");
 });
 
 test("NLG5: a hunk of a file that is not in conflict can be staged from the diff during a merge", async () => {

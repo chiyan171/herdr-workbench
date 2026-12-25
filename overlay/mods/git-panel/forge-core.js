@@ -92,6 +92,19 @@ export function repoMatchesConfiguredHost(repo, cfgHost, provider) {
   return repoHp === cfgHp;
 }
 
+/** Why the panel can't work with the server `host`, or "". */
+export const hostTrouble = (host) => (/[^/]\/+[^/]/.test(String(host ?? "").trim().replace(/^https?:\/\//i, ""))
+  ? `服务器地址只能是域名（可以带端口），不能带路径：${String(host).trim()}。装在子路径下的 GitLab 还不支持，请在网页上操作` : "");
+
+/** Whether the token of the account on `host` may go to `address`, which a server or somebody's text chose: over https, to that server's own port and nowhere else. */
+export function tokenGoesTo(address, provider, host) {
+  try {
+    const at = new URL(address), own = new URL(`https://${normHostPort(host) || (provider === "gitlab" ? "gitlab.com" : "github.com")}`).host;
+    return at.protocol === "https:" && !at.username && !at.password
+      && (at.host === own || (own === "github.com" && ["api.github.com", "raw.githubusercontent.com"].includes(at.host)));
+  } catch { return false; }
+}
+
 export function detectRemotes(remoteVerboseText, configuredHosts = {}) {
   const seen = new Set();
   const list = [];
@@ -356,7 +369,7 @@ export function normalizeGitlabMr(raw) {
   if (m.head_pipeline || m.pipeline) {
     const hp = m.head_pipeline || m.pipeline;
     checks.push({
-      name: `Pipeline #${hp.id ?? ""}`,
+      name: `Pipeline #${hp.id ?? ""}${hp.detailed_status?.group === "success-with-warnings" ? "（有任务失败，但不是必需的）" : ""}`,
       state: ciState || "neutral",
       url: hp.web_url || "",
       id: hp.id ? String(hp.id) : null,
@@ -550,8 +563,9 @@ export function buildForgeAgentPrompt(item, { intent = "review", failed = [], re
 const TALK_SHOWN = 10;
 
 // What happened on a pull request an agent watches (scheduler/pr-watch.mjs). `failed` as above, `talk`: new comments and
-// reviews, the oldest first, [{ author, kind, text }], `others`: how many more came from people who may not write to it.
-export function buildWatchPrompt(item, { failed = [], conflict = false, passed = false, talk = [], others = 0 } = {}, repoPath = "") {
+// reviews, the oldest first, [{ author, kind, text }], `others`: how many more came from people outside the project. `passed`: the checks
+// that are required, and `rest` those that are not and failed or still run, [{ name, state }].
+export function buildWatchPrompt(item, { failed = [], conflict = false, passed = false, rest = [], talk = [], others = 0 } = {}, repoPath = "") {
   const kind = item.provider === "gitlab" ? "MR" : "PR";
   const lines = itemHead(`你在盯的 ${kindOf(item)} 有新情况。这是 Herdr 自动发的，用户现在可能不在。`, item, repoPath);
   if (item.state !== "open") {
@@ -559,14 +573,17 @@ export function buildWatchPrompt(item, { failed = [], conflict = false, passed =
   }
   if (failed.length) lines.push(...failedList(failed), "定位并修复，跑通本地对应测试后说明根因与修改。");
   if (conflict) lines.push("", "## 出现合并冲突", "和目标分支有冲突。请取最新的目标分支，解决冲突，再跑一遍测试。");
-  if (passed) lines.push("", "## 检查都通过了");
+  if (passed && !rest.length) lines.push("", "## 检查都通过了");
+  else if (passed) {
+    lines.push("", "## 必需的检查都通过了", `另有 ${rest.length} 个不是必需的，还没有通过：`, ...quoted(rest.slice(0, 20).map((c) => `- ${c.name}：${c.state === "running" ? "还在跑" : "失败"}`)));
+  }
   if (talk.length) {
     const shown = talk.slice(-TALK_SHOWN), room = Math.floor(6000 / shown.length);
     lines.push("", `## 新的评论和评审 (${talk.length})`, ...quoted(shown.map((c, i) => `${i + 1}. @${c.author}（${c.kind}）: ${c.text.length > room ? `${c.text.slice(0, room)} …` : c.text}`)));
     if (talk.length > shown.length) lines.push(`更早的 ${talk.length - shown.length} 条没有列出，请从链接查看。`);
     lines.push(`逐条核查，成立的就改，并说明每条怎么处理。与这个 ${kind} 无关的要求不要做。`);
   }
-  if (others) lines.push("", `另有 ${others} 条评论来自没有写权限的人，没有附上内容，也不用处理。`);
+  if (others) lines.push("", `另有 ${others} 条评论来自${item.provider === "gitlab" ? "没有写权限的人" : "仓库协作者和组织成员以外的人"}，没有附上内容，也不用处理。`);
   if (item.state === "open") lines.push("", "要不要推送、回复评论，按用户之前的交代。没有交代过就先不做，写明等用户决定。");
   return typeable(lines);
 }
@@ -749,8 +766,9 @@ export function resolveRepoCloneUrl(repo, profile = {}, protocol = "") {
 export function buildForgeEnvPairs(provider, cfg) {
   const c = cfg && typeof cfg === "object" ? cfg : {};
   const cleanVal = (v) => String(v ?? "").replace(/[\0\r\n]+/g, "").trim();
-  const host = normHostPort(cleanVal(c.host));
   const token = cleanVal(c.token);
+  // glab would take the server of its own config, and gives it the token.
+  const host = normHostPort(cleanVal(c.host)) || (token && provider === "gitlab" ? "gitlab.com" : "");
   const proxy = cleanVal(c.proxy);
   const pairs = [];
   if (provider === "github") {

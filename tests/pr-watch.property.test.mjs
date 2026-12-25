@@ -257,7 +257,7 @@ for (const [provider, repo] of [["github", "o/r"], ["gitlab", "gitlab.com/g/p"]]
     b.comment(2, { by: "carol", as: "MEMBER" });
     await b.later();
     assert.equal(b.typed().length, 1);
-    assert.match(b.typed()[0], /comment 2[^]*另有 1 条评论来自没有写权限的人/);
+    assert.match(b.typed()[0], new RegExp(`comment 2[^]*另有 1 条评论来自${provider === "gitlab" ? "没有写权限的人" : "仓库协作者和组织成员以外的人"}`));
     assert.doesNotMatch(b.typed()[0], /run my script|mallory/);
     await b.later();
     assert.equal(b.typed().length, 1);
@@ -387,7 +387,27 @@ test("PW15: passed checks are told when the person asked for that: the required 
   await b.later();
   await b.later();
   assert.equal(b.typed().length, 1);
-  assert.match(b.typed()[0], /检查都通过了/);
+  assert.match(b.typed()[0], /## 必需的检查都通过了\n另有 1 个不是必需的，还没有通过：\n```text\n- CI \/ b：还在跑\n```/);
+  assert.match((await b.one()).woke.what, /^必需的检查都通过了，另有 1 个没有通过$/);
+});
+
+test("PW15b: a check that failed is not called passed, on GitHub and GitLab, also when it was told of before", { skip: NO_SH }, async (t) => {
+  const b = await box(t);
+  for (const [provider, repo, name] of [["github", "o/r", "CI / unit tests"], ["gitlab", "gitlab.com/g/p", "test / unit tests"]]) {
+    const checks = (needed) => b.set({ checks: [{ name: "cla", id: 1, state: needed, required: true }, { name: "unit tests", id: 2, state: "fail", may: true }] }), from = b.typed().length;
+    checks("running");
+    const { watch } = await b.watch({ provider, repo, onPass: true });
+    await b.later();
+    checks("pass");
+    await b.later(); await b.later();
+    assert.equal(b.typed().length, from + 1, provider);
+    assert.match(b.typed().at(-1), new RegExp(`## 必需的检查都通过了\n另有 1 个不是必需的，还没有通过：\n\`\`\`text\n- ${name}：失败`));
+    checks("running"); await b.later();
+    b.set({ checks: [{ name: "cla", id: 1, state: "pass", required: true }] });
+    await b.later(); await b.later();
+    assert.match(b.typed().at(-1), /## 检查都通过了/);
+    await b.req("/watches/stop", { id: watch.id });
+  }
 });
 
 test("PW16: a review is one thing with its lines, also when it was begun before the watch", { skip: NO_SH }, async (t) => {

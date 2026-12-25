@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { accountEnv, readForgeConfig } from "./account-env.mjs";
+import { envFor, readForgeConfig } from "./account-env.mjs";
 import { splitRepo } from "./review-core.js";
 
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -26,7 +26,7 @@ export function connect({ dir, bin, provider, repo }) {
   let accounts = null;
   const envOf = async (about) => {
     accounts ??= readForgeConfig(path.join(dir, "..", "forge-config.json")).catch(() => { throw new Trouble("refused", "读不到 Git 面板的账号，什么也没有发出"); });
-    return { ...process.env, ...accountEnv(await accounts, provider, about) };
+    return envFor(await accounts, provider, about);
   };
   /** Where the API has a repository of this server, by its path there. */
   const project = (where) => (gitlab ? `projects/${encodeURIComponent(where)}` : `repos/${where.split("/").map(encodeURIComponent).join("/")}`);
@@ -43,7 +43,9 @@ export function connect({ dir, bin, provider, repo }) {
         const status = Number(/HTTP (\d{3})/.exec(stderr)?.[1]) || 0;
         const reason = [words(said?.message ?? said?.error), words(said?.errors)].filter(Boolean).join("：") || stderr.trim().split("\n").at(-1) || `没有回应${error?.killed ? "（超时）" : ""}`;
         if (status === 401 || /auth login|not logged in/i.test(stderr)) return fail(new Trouble("refused", `${gitlab ? "glab" : "gh"} 没有登录，或登录已失效：在终端运行 ${gitlab ? "glab" : "gh"} auth login`, { status }));
-        if (status >= 400 && status < 500 || (!status && said?.errors)) return fail(new Trouble("refused", `${NAME} 拒绝了：${reason}`, { status: status || 200 }));
+        // GitHub answers so when it gave up waiting for its own work, which may well be done.
+        const gaveUp = !status && /something went wrong|timeout|timed out/i.test(reason);
+        if (status >= 400 && status < 500 || (!status && said?.errors && !gaveUp)) return fail(new Trouble("refused", `${NAME} 拒绝了：${reason}`, { status: status || 200 }));
         if (/dial tcp|no such host|connection refused|network is unreachable/i.test(stderr)) return fail(new Trouble("offline", `连不上 ${at.host}：${reason}`));
         fail(new Trouble("unknown", `${NAME} 没有正常回应：${reason}`, { status }));
       });

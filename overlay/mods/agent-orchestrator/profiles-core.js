@@ -181,7 +181,8 @@ export function buildLaunchArgv(profile, { platform = "" } = {}) {
     if (platform === "windows" || platform === "win32") {
       const psQ = (s) => `'${String(s ?? "").replace(/['‘’‚‛]/g, "$&$&")}'`;
       const assigns = envEntries.map(([k, v]) => `$env:${k}=${psQ(v)}`);
-      const cmd = `& ${[norm.command, ...norm.args].map(psQ).join(" ")}`;
+      // Windows PowerShell hands a program its quotes without an escape, so half of the argument is lost.
+      const cmd = `& ${[psQ(norm.command), ...norm.args.map((a) => psQ(a.replace(/(\\*)"/g, '$1$1\\"')))].join(" ")}`;
       return ["powershell.exe", "-NoProfile", "-Command", `${assigns.join("; ")}; ${cmd}`];
     }
     return ["/usr/bin/env", ...envEntries.map(([k, v]) => `${k}=${v}`), norm.command, ...norm.args];

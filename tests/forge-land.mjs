@@ -38,8 +38,9 @@ export function land({ S, refuse, only }) {
     if (p.auto && !p.draft && !waits(p) && !clash(p)) { if (rules(p).queue) Object.assign(p, { auto: null, queued: true }); else done(p, p.auto.how); }
   }
   const taken = (p, branch, title) => { // a branch that takes it back
-    if (tip(p.repo, p.base) !== p.merged) return "";
-    const back = git(p.repo, "commit-tree", `${p.merged}^1^{tree}`, "-p", p.merged, "-m", `Revert "${p.title}"\n\nThis reverts commit ${p.merged}.`);
+    const on = tip(p.repo, branch) || tip(p.repo, p.base), tree = git(p.repo, "merge-tree", "--write-tree", `--merge-base=${p.merged}`, on, `${p.merged}^1`);
+    if (!tree) return ""; // the same lines were changed since
+    const back = git(p.repo, "commit-tree", tree, "-p", on, "-m", `Revert "${p.title}"\n\nThis reverts commit ${p.merged}.`);
     git(p.repo, "update-ref", `refs/heads/${branch}`, back);
     return back;
   };
@@ -200,6 +201,10 @@ export function land({ S, refuse, only }) {
       if (!from || tip(repo, name)) refuse(400, "Branch already exists");
       git(repo, "update-ref", `refs/heads/${name}`, from);
       return { name, commit: { id: from, message: git(repo, "log", "-1", "--format=%B", from) } };
+    }
+    if (m[2] === "repository/compare" && method === "GET") {
+      const list = git(repo, "rev-list", `${tip(repo, query.get("from")) ?? refuse(404, "404 Not Found")}..${tip(repo, query.get("to")) ?? refuse(404, "404 Not Found")}`).split("\n").filter(Boolean);
+      return { commits: list.map((id) => ({ id })) };
     }
     if (branch && method === "DELETE") { git(repo, "update-ref", "-d", `refs/heads/${decodeURIComponent(branch[1])}`); return null; }
     const back = /^repository\/commits\/(\w+)\/revert$/.exec(m[2]);

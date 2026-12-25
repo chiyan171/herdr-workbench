@@ -131,7 +131,8 @@ async function viewed() {
 
 // ---- a review
 
-// { sent: { <comment id>: time }, pending } with `pending` what was begun and has no end yet.
+// { sent: { <comment id>: time }, pending } with `pending` what was begun and has no end yet, and `me` in it who began it: the
+// account can be another one by now, so who sends is asked of the server and never taken from what a pane read before.
 const journal = () => { const j = readJson(files.sent); return { ...j, sent: j?.sent ?? {} }; };
 
 // One review of a pull request at a time, whatever window it is sent from.
@@ -163,8 +164,8 @@ const RECENT = `query Recent($owner: String!, $name: String!, $number: Int!, $me
 }`;
 
 async function submitGithub() {
-  const j = journal(), me = job.me;
-  const recent = async () => (await graphql(RECENT, { owner, name, number, me })).repository.pullRequest;
+  const j = journal();
+  const recent = async (me) => (await graphql(RECENT, { owner, name, number, me })).repository.pullRequest;
   const found = (now, p) => now.reviews.nodes.find((r) => !p.before.includes(r.databaseId) && isSameReview(r, p));
   const done = async (ids, url) => {
     for (const id of ids) j.sent[id] = Date.now();
@@ -172,16 +173,16 @@ async function submitGithub() {
     await write(files.sent, j);
     return { sent: ids, url };
   };
-  let now;
-  try { now = await recent(); }
-  catch (e) { throw j.pending && e.kind !== "refused" ? new Trouble("unknown", LOST) : e; }
-  if (j.pending) {
-    const there = found(now, j.pending);
-    if (there) return { ...await done(j.pending.ids, there.url), before: true };
-  }
+  let me, now;
+  try {
+    me = (await graphql("query Me { viewer { login } }", {})).viewer.login;
+    now = await recent(me);
+    const p = j.pending, there = p && found(p.me === me ? now : await recent(p.me), p);
+    if (there) return { ...await done(p.ids, there.url), before: true, dismissed: there.state === "DISMISSED" };
+  } catch (e) { throw j.pending && e.kind !== "refused" ? new Trouble("unknown", LOST) : e; }
   if (now.headRefOid !== job.head) throw MOVED();
   const todo = job.comments.filter((c) => !j.sent[c.id]), comments = todo.map(githubComment);
-  j.pending = { ids: [...todo.map((c) => c.id), job.sendId], event: job.event, body: job.body, comments: comments.map(({ path, body }) => ({ path, body })), before: now.reviews.nodes.map((r) => r.databaseId) };
+  j.pending = { me, ids: [...todo.map((c) => c.id), job.sendId], event: job.event, body: job.body, comments: comments.map(({ path, body }) => ({ path, body })), before: now.reviews.nodes.map((r) => r.databaseId) };
   await write(files.sent, j);
   try {
     const event = { comment: "COMMENT", approve: "APPROVE", request_changes: "REQUEST_CHANGES" }[job.event];
@@ -190,7 +191,7 @@ async function submitGithub() {
   } catch (e) {
     if (e.kind === "unknown") {
       await sleep(2000);
-      const there = await recent().then((r) => found(r, j.pending), () => null);
+      const there = await recent(me).then((r) => found(r, j.pending), () => null);
       if (there) return done(j.pending.ids, there.url);
       throw new Trouble("unknown", LOST);
     }
@@ -218,17 +219,18 @@ const webDrafts = () => pages(`${base}/draft_notes`).catch((e) => { if (e.status
 // GitLab takes a review as drafts on the server, which nobody else sees, and then makes them public. What a send left
 // there is taken back before the next one begins, so a comment never goes out twice, and never in an older wording.
 async function submitGitlab() {
-  const j = journal(), mr = await api("GET", base), refs = mr.diff_refs ?? {}, sha1 = (s) => crypto.createHash("sha1").update(s).digest("hex");
+  const j = journal(), [mr, { username: me }] = await Promise.all([api("GET", base), api("GET", "user")]), refs = mr.diff_refs ?? {}, sha1 = (s) => crypto.createHash("sha1").update(s).digest("hex");
   const keep = () => write(files.sent, j), over = async () => { delete j.pending; await keep(); };
   const payload = (c) => ({ note: c.body, ...(c.at && { position: gitlabPosition(c.at, refs, sha1) }) });
   let there = await webDrafts();
   if (j.pending) {
-    const before = j.pending, notes = there && !before.going && Object.keys(before.made).length ? await myNotes() : [];
+    // The drafts of another account can't be seen: only what is public tells what became of them.
+    const before = j.pending, gone = before.going && before.me === me, notes = there && !gone && Object.keys(before.made).length ? await notesOf(before.me) : [];
     for (const [id, { draft, want }] of Object.entries(before.made)) {
       const now = there?.find((d) => (draft ? d.id === draft : isSameNote(d, want)));
       if (now) await api("DELETE", `${base}/draft_notes/${now.id}`).catch((e) => { if (e.status !== 404) throw e; });
       // It is gone: made public by the last send, or by the person on the web.
-      else if (before.going || notes.some((n) => isSameNote(n, want))) j.sent[id] = Date.now();
+      else if (gone || notes.some((n) => isSameNote(n, want))) j.sent[id] = Date.now();
       delete before.made[id];
       await keep();
     }
@@ -243,19 +245,19 @@ async function submitGitlab() {
       ? `没有发送：你在网页上还有 ${there.length} 条没发的草稿，“要求修改”会把它们一起发出。请先在网页处理，或改用“评论”`
       : "没有发送：这个 GitLab 版本没有“要求修改”，请改用“评论”"));
   }
-  if (!there) await oneByOne(j, todo, payload, refused, keep);
-  else if (todo.length) await asDrafts(j, todo, payload, refused, keep, nothing);
+  if (!there) await oneByOne(me, j, todo, payload, refused, keep);
+  else if (todo.length) await asDrafts(me, j, todo, payload, refused, keep, nothing);
   await over();
-  return { sent: all.map((c) => c.id).filter((id) => j.sent[id]), refused, url: mr.web_url, verdict: await verdict(), before: !todo.length && all.length > 0 };
+  return { sent: all.map((c) => c.id).filter((id) => j.sent[id]), refused, url: mr.web_url, verdict: await verdict(me), before: !todo.length && all.length > 0 };
 }
 
 const isSameNote = (n, want) => sameText(n.note ?? n.body, want.note) && ["new_path", "new_line", "old_line"].every((k) => (n.position?.[k] ?? null) === (want.position?.[k] ?? null));
-const myNotes = async () => (await pages(`${base}/discussions`)).flatMap((d) => d.notes).filter((n) => n.author?.username === job.me);
+const notesOf = async (who) => (await pages(`${base}/discussions`)).flatMap((d) => d.notes).filter((n) => n.author?.username === who);
 // About this one comment, and not about the person's rights or how much they sent.
 const aboutIt = (e) => e.kind === "refused" && ![401, 403, 404, 429].includes(e.status);
 
-async function asDrafts(j, todo, payload, refused, keep, nothing) {
-  const p = j.pending = { made: {} };
+async function asDrafts(me, j, todo, payload, refused, keep, nothing) {
+  const p = j.pending = { me, made: {} };
   const takeBack = async () => {
     for (const [id, { draft }] of Object.entries(p.made)) {
       if (draft && await api("DELETE", `${base}/draft_notes/${draft}`).then(() => true, (e) => e.status === 404)) delete p.made[id];
@@ -297,13 +299,13 @@ async function asDrafts(j, todo, payload, refused, keep, nothing) {
 }
 
 // A server without drafts: each comment is public at once, so each is noted at once.
-async function oneByOne(j, todo, payload, refused, keep) {
+async function oneByOne(me, j, todo, payload, refused, keep) {
   for (const c of todo) {
-    const want = payload(c), tried = j.trying?.id === c.id ? j.trying.before : null;
-    const arrived = async (before) => (await myNotes()).some((n) => !before.includes(n.id) && isSameNote(n, want));
+    const want = payload(c), tried = j.trying?.id === c.id ? j.trying : null;
+    const arrived = async ({ me, before }) => (await notesOf(me)).some((n) => !before.includes(n.id) && isSameNote(n, want));
     const sent = async () => { j.sent[c.id] = Date.now(); delete j.trying; await keep(); };
     if (tried && await arrived(tried).catch(() => { throw new Trouble("unknown", LOST); })) { await sent(); continue; }
-    j.trying = { id: c.id, before: (await myNotes()).map((n) => n.id) };
+    j.trying = { id: c.id, me, before: (await notesOf(me)).map((n) => n.id) };
     await keep();
     try { await api("POST", `${base}/discussions`, { body: want.note, position: want.position }); await sent(); }
     catch (e) {
@@ -311,7 +313,7 @@ async function oneByOne(j, todo, payload, refused, keep) {
       if (aboutIt(e)) { refused[c.id] = e.message; continue; }
       if (e.kind === "unknown") {
         await sleep(1500);
-        if (await arrived(j.trying.before).catch(() => false)) { await sent(); continue; }
+        if (await arrived(j.trying).catch(() => false)) { await sent(); continue; }
       }
       throw new Trouble(e.kind, e.kind === "unknown" ? LOST : e.message);
     }
@@ -319,12 +321,12 @@ async function oneByOne(j, todo, payload, refused, keep) {
 }
 
 // What GitLab says of a verdict that did not go through with the comments. Null: it did, or there was none.
-async function verdict() {
+async function verdict(me) {
   try {
     if (job.event === "approve") {
       await api("POST", `${base}/approve`, { sha: job.head }).catch(async (e) => { if (!(await api("GET", `${base}/approvals`))?.user_has_approved) throw e; });
     } else if (job.event === "request_changes") {
-      const mine = (await api("GET", `${base}/reviewers`)).find((r) => r.user?.username === job.me);
+      const mine = (await api("GET", `${base}/reviewers`)).find((r) => r.user?.username === me);
       if (mine?.state !== "requested_changes") return "GitLab 没有记下“要求修改”：你不是这个 MR 的评审人，或它的版本不支持";
     }
     return null;

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 
@@ -21,6 +22,7 @@ import {
   inspectSyncTarget,
   sanitizeSecret,
 } from "../overlay/mods/git-panel/repo-sync.mjs";
+import { certificate } from "./tls.mjs";
 
 function gitSync(cwd, args) {
   return execFileSync("git", args, { cwd, encoding: "utf8", timeout: 15000 }).trim();
@@ -121,12 +123,20 @@ test("RS2: buildGitAuthEnv injects ephemeral GIT_CONFIG_COUNT only for HTTPS and
     cloneUrl: "https://gitlab.example.com/group/app.git",
   });
   assert.equal(envHttps.GIT_TERMINAL_PROMPT, "0");
-  assert.equal(envHttps.GIT_CONFIG_COUNT, "1");
-  assert.equal(envHttps.GIT_CONFIG_KEY_0, "http.https://gitlab.example.com/.extraHeader");
-  assert.ok(envHttps.GIT_CONFIG_VALUE_0.startsWith("Authorization: Basic "));
+  // As git reads it: whose name and password it has for an address, without asking a person.
+  const asked = (env, host) => spawnSync("git", ["credential", "fill"], { input: `protocol=https\nhost=${host}\n\n`, encoding: "utf8", env: { ...env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_ASKPASS: "" } }).stdout;
+  assert.match(asked(envHttps, "gitlab.example.com"), new RegExp(`^username=oauth2\\npassword=${secret}$`, "m"));
+  assert.equal(asked(envHttps, "gitlab.example.com:8443"), "");
+  assert.equal(asked(envHttps, "evil.test"), "");
   assert.equal(envHttps.HTTPS_PROXY, "socks5://127.0.0.1:10880");
 
-  // SSH URL must NOT inject HTTP extraHeader
+  // An address that only looks like the server's
+  for (const cloneUrl of ["https://gitlab.example.com:x@evil.test/a.git", "https://evil.test/a.git", "https://gitlab.example.com:8443/a.git", "http://evil.test/a.git"]) {
+    const env = buildGitAuthEnv({ provider: "gitlab", host: "gitlab.example.com", token: secret, cloneUrl });
+    assert.ok(!Object.values(env).some((v) => v.includes(secret)), cloneUrl);
+  }
+
+  // SSH URL must NOT inject the token
   const envSsh = buildGitAuthEnv({
     provider: "gitlab",
     host: "gitlab.example.com",
@@ -164,6 +174,40 @@ test("RS2: buildGitAuthEnv injects ephemeral GIT_CONFIG_COUNT only for HTTPS and
     assert.deepEqual(["https", "ssh"].map((p) => resolveRepoCloneUrl({ provider, spec, name: "x" }, { host }, p)), [https, ssh], spec);
   }
   assert.equal(resolveRepoCloneUrl({ provider: "github", spec: "" }, {}), "");
+});
+
+test("RS2b: git asks the account's server over https, and a server it is sent on to gets no token", async (t) => {
+  const { base, bare } = createTempBareRemote();
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const got = [], tls = certificate(base), serve = async (name, answer) => {
+    const s = https.createServer(tls, (q, r) => { got.push([name, q.method, q.headers.authorization ? Buffer.from(q.headers.authorization.slice(6), "base64").toString() : null]); answer(q, r); });
+    await new Promise((r) => s.listen(0, "127.0.0.1", r));
+    t.after(() => { s.close(); s.closeAllConnections(); });
+    return `127.0.0.1:${s.address().port}`;
+  };
+  const repo = (q, r) => {
+    const refs = q.url.includes("info/refs"), p = spawn("git", ["upload-pack", "--stateless-rpc", ...(refs ? ["--advertise-refs"] : []), bare]);
+    r.writeHead(200, { "content-type": `application/x-git-upload-pack-${refs ? "advertisement" : "result"}` });
+    if (refs) r.write("001e# service=git-upload-pack\n0000");
+    q.pipe(p.stdin); p.stdout.pipe(r);
+  };
+  const other = await serve("other", repo);
+  const own = await serve("own", (q, r) => (q.url.startsWith("/moved") ? r.writeHead(302, { location: `https://${other}${q.url}` }).end()
+    : q.headers.authorization ? repo(q, r) : r.writeHead(401, { "www-authenticate": "Basic realm=x" }).end()));
+  process.env.GIT_SSL_NO_VERIFY = "1";
+  t.after(() => { delete process.env.GIT_SSL_NO_VERIFY; });
+  const sync = (cloneUrl, folderName) => { got.length = 0; return executeRepoSync({ provider: "gitlab", host: own, token: "FAKE-TOKEN", cloneUrl, parentDir: base, folderName }); };
+
+  const moved = await sync(`https://${own}/moved.git`, "moved");
+  assert.equal(moved.ok, true, moved.error);
+  assert.ok(got.some(([name, method]) => name === "other" && method === "POST"));
+  assert.ok(got.every(([name, , who]) => name === "own" || !who), JSON.stringify(got));
+  // A server behind a proxy that calls itself http.
+  const plain = await sync(`http://${own}/app.git`, "plain");
+  assert.equal(plain.ok, true, plain.error);
+  assert.equal((await sync(`http://${own}/app.git`, "plain")).action, "update");
+  assert.deepEqual([...new Set(got.map(([, , who]) => who))], [null, "oauth2:FAKE-TOKEN"]);
+  assert.ok(!fs.readFileSync(path.join(base, "plain/.git/config"), "utf8").includes("FAKE"));
 });
 
 test("RS3: real Git E2E — default sync (--single-branch) then upgrade same folder to full sync (all local branches)", async () => {
