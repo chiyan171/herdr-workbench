@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { click, cx, dice, find, GitDiff, GitPanel, go, posix, repo, says, settle, sorted, spaces, tmp, W } from "./git-local-harness.mjs";
+import { click, cx, dice, find, GitDiff, GitPanel, go, panel, posix, read, repo, says, settle, sorted, spaces, tmp, W } from "./git-local-harness.mjs";
 
 const review = await import("../overlay/mods/git-diff/review.js");
 const diff = await import("../overlay/mods/git-diff/diff.js");
+const store = await import("../overlay/mods/git-diff/pr-store.js");
 const { default: ReviewNotes } = await import("../overlay/mods/git-diff/notes.js");
 
 // The text field with the undo it has in Herdr: what is typed or put in is one step, and set_value drops them all.
@@ -23,14 +24,14 @@ test("GW1: a repository has one commit message in every view, over restarts too:
   const real = W.exec, plain = W.Text.new, store = path.join(tmp, "data", "git-panel");
   W.Text.new = Field.new;
   t.after(() => { W.exec = real; W.Text.new = plain; fs.rmSync(store, { recursive: true, force: true }); });
+  let undone = 0;
   for (let seed = 1; seed <= 2; seed++) {
     const d = dice(seed), repos = [repo(1), repo(1)], held = [], said = [];
     for (const r of repos) r.put("new.txt", "x");
     spaces([repos[0].root], [repos[1].root], [path.join(repos[0].root, "in")]);
     // A program that writes messages, which answers when the test lets it.
     W.exec = (cmd, args, o) => {
-      if (/^(git|sh|env)$/.test(path.basename(cmd))) return real(cmd, args, o);
-      if (!args.join(" ").includes("base.txt") && !args.join(" ").includes("new.txt")) return Promise.resolve({ code: 1, stdout: "", stderr: "" });
+      if (args[2] !== "writer") return /git/.test(`${cmd} ${args.join(" ")}`) ? real(cmd, args, o) : Promise.resolve({ code: 1, stdout: "", stderr: "" });
       W.loops++;
       return new Promise((ok) => { held.push((text) => { W.loops--; ok({ code: 0, stdout: `${text}\n`, stderr: "" }); }); });
     };
@@ -61,8 +62,9 @@ test("GW1: a repository has one commit message in every view, over restarts too:
         // Something is typed or another space is shown while it writes.
         for (const other of ["type", "go", "type"]) if (d.chance(0.3)) { said.push(`${other} meanwhile`); await DO[other](d.one(views)); await look(where); }
         held.pop()(text); await settle();
-        if (!mine[r].trim() || mine[r] === v.wrote.get(r)) { mine[r] = text; v.wrote.set(r, text); v.offer.delete(r); } else v.offer.set(r, text);
+        if (!mine[r].trim() || mine[r] === v.wrote.get(r)) { mine[r] = text; v.wrote.set(r, text); v.offer.delete(r); } else { v.offer.set(r, text); }
       },
+      async replace(v, where) { await DO.type(v); await DO.generate(v, where); await DO.take(v, where); },
       async take(v, where) {
         const r = what(at), text = v.offer.get(r), was = mine[r];
         assert.equal(Boolean(find(v.p, "git-use-generated")), Boolean(text), `${where}: what was generated is offered`);
@@ -70,7 +72,7 @@ test("GW1: a repository has one commit message in every view, over restarts too:
         await click(v.p, "git-use-generated");
         mine[r] = text; v.wrote.set(r, text); v.offer.delete(r);
         await look(where);
-        if (d.chance(0.6)) { v.p.input.undo(); mine[r] = was; }
+        if (d.chance(0.6)) { v.p.input.undo(); mine[r] = was; undone++; }
       },
       async restart() { for (const v of views) v.p.close(); W.shared = JSON.parse(JSON.stringify(W.shared)); views = [await open(), await open()]; },
       async commit(v) {
@@ -86,13 +88,14 @@ test("GW1: a repository has one commit message in every view, over restarts too:
       },
     };
     for (let step = 0; step < 18; step++) {
-      const name = d.one(["go", "type", "type", "generate", "generate", "take", "take", "restart", "commit"]), where = `seed ${seed}: ${[...said, name].join(", ")}`;
+      const name = d.one(["go", "type", "type", "generate", "generate", "take", "replace", "replace", "restart", "commit"]), where = `seed ${seed}: ${[...said, name].join(", ")}`;
       said.push(name);
       await DO[name](d.one(views), where);
       await look(where);
     }
     for (const v of views) v.p.close();
   }
+  assert.ok(undone > 1, "no text that was taken was ever undone");
 });
 
 test("GW2: a note that was not saved is there again, however its dialog went, and it only ever goes to an agent, a picture to that one's machine", posix, async () => {
@@ -196,7 +199,7 @@ test("GW5: each changed file is in the list once, is marked as viewed as long as
     await draw();
     let head = r.git("rev-parse", "HEAD"), notes = 0, counts = null;
     const of = (path) => v.all().find((f) => f.path === path), now = (path) => `${head} ${r.git("hash-object", "--", path)}`;
-    for (let step = 0; step < 16; step++) {
+    for (let step = 0; step < (seed === 5 ? 40 : 16); step++) {
       const name = d.one(names), what = d.one(["open", "open", "mark", "mark", "write", "read", "commit", "note"]);
       said.push(`${what} ${name}`);
       const f = of(name);
@@ -229,4 +232,70 @@ test("GW5: each changed file is in the list once, is marked as viewed as long as
     assert.ok(counts);
     v.close();
   }
+});
+
+test("GW6: a title, a description or a comment for a pull request stays with it until it is sent, whatever is opened, closed or typed meanwhile", posix, async (t) => {
+  const r = repo(1), real = W.exec;
+  t.after(() => { W.exec = real; });
+  r.git("remote", "add", "origin", "https://github.com/o/r.git");
+  for (const seed of [7, 8]) {
+    spaces([r.root]);
+    const p = await panel(), f = p.ghForge, d = dice(seed), said = [], sent = [], forms = new Map(), comments = new Map();
+    await read(p);
+    let ctx, at = 1, meanwhile = null;
+    const go = (branch) => { ctx = { root: r.root, on: null, branch, remotes: p.forgeRemotes, writer: () => p.activeWriter(), openDiff() {}, onGitChanged() {} }; }, view = { render: (cx) => f.render(W.theme ?? new Proxy({}, { get: () => "#808080" }), ctx, true, cx) };
+    // Only git is real: what would reach GitHub is kept, and answered.
+    W.exec = async (cmd, args, o) => {
+      if (cmd === "git") return real(cmd, args, o);
+      const text = args.join("\u0001");
+      if (/pr\u0001comment/.test(text)) { sent.push(text); await meanwhile?.(); }
+      return { code: 0, stdout: /pr\u0001list/.test(text) ? "[]" : "https://github.com/o/r/pull/1", stderr: "" };
+    };
+    go("one"); view.render(cx); await settle();
+    const show = (n) => { at = n; f.creating = false; f.items = [1, 2].map((k) => ({ key: `github:${k}`, number: k, title: "PR", state: "open", author: "a", repo: "o/r", updatedAt: "2026-01-01T00:00:00Z" })); f.selectedKey = `github:${n}`; f.detail = { ...f.items[n - 1], body: "", files: [], discussions: [] }; view.render(cx); };
+    const comment = (text) => { f.commentInput.type(text); comments.set(at, text); };
+    for (let i = 0; i < 40; i++) {
+      const what = d.one(["open", "open", "write", "close", "branch", "pull", "comment", "comment", "send", "send", "send"]), where = `seed ${seed}: ${said.join(", ")}`;
+      said.push(what);
+      if (what === "branch") { go(d.one(["one", "two"])); f.creating = false; }
+      else if (what === "close") f.creating = false;
+      else if (what === "open" || what === "write") {
+        f.openCreate(ctx); view.render(cx);
+        const was = forms.get(ctx.branch) ?? [ctx.branch, ""];
+        assert.deepEqual([f.form.title.value(), f.form.body.value()], was, where);
+        if (what === "write") { const now = [d.chance(0.5) ? `title ${i}` : was[0], `text ${i}`]; f.form.title.type(now[0]); f.form.body.type(now[1]); forms.set(ctx.branch, now); }
+      } else {
+        show(what === "pull" ? 1 + d.n(2) : at);
+        assert.equal(f.commentInput.value(), comments.get(at) ?? "", where);
+        if (what === "comment") comment(`comment ${i}`);
+        else if (what === "send") {
+          if (!comments.get(at)) comment(`comment ${i}`);
+          const text = comments.get(at), to = at, act = d.one(["none", "type", "go", "both"]);
+          said.push(`${act} meanwhile`);
+          meanwhile = () => { meanwhile = null; if (act === "go" || act === "both") show(3 - at); if (act === "type" || act === "both") comment(`meanwhile ${i}`); };
+          await click(view, `fg-send-cm-github:${at}`); await settle();
+          assert.ok(sent.at(-1).includes(text), where);
+          if (comments.get(to) === text) comments.set(to, "");
+          show(at);
+          assert.equal(f.commentInput.value(), comments.get(at) ?? "", `${where}, ${act}`);
+        }
+      }
+    }
+    await settle(); p.close();
+  }
+});
+
+test("GW7: when a review of what shows was sent, it counts as seen, and one of another version or another pull request does not", posix, async () => {
+  const d = dice(9), v = new GitDiff(), folder = path.join(W.home, "data/git-panel/pr-review");
+  v.init({}, cx); fs.mkdirSync(folder, { recursive: true });
+  for (let i = 0; i < 60; i++) {
+    const oid = () => d.one(["a", "b"]).repeat(40), pr = { provider: d.one(["github", "gitlab"]), repo: d.one(["o/r", "O/工"]), number: 1 + d.n(2) }, other = d.chance(0.3), of = other ? { ...pr, number: 9 } : pr, now = { tip: oid(), fork: oid() }, seen = d.chance(0.8) ? { tip: oid(), fork: oid() } : null;
+    v.req = { root: "/r", on: null, source: { kind: "pr", ...pr } }; v.range = { ...now, checkpoint: null, notice: "" }; v.pull = { threads: [], sent: [], viewed: {} }; v.reviewKey = store.reviewKey(pr);
+    fs.writeFileSync(path.join(folder, `${store.prId(pr)}.json`), JSON.stringify({ threads: [{ id: `t${i}` }], sent: [], viewed: {} }));
+    W.shared = { [store.reviewKey(pr)]: { checkpoint: seen }, [store.READ_AGAIN]: { id: store.prId(of), at: 1000 + i } };
+    v.readAgain(cx); await settle();
+    const counts = !other && seen?.tip === now.tip && seen.fork === now.fork, where = `seed 9, round ${i}: ${JSON.stringify({ now, seen, other })}`;
+    assert.deepEqual([v.range.checkpoint, v.range.notice === review.SEEN, v.pull.threads.length], [counts ? seen : null, counts, other ? 0 : 1], where);
+  }
+  v.req = null; v.range = null; v.pull = null; v.close();
 });

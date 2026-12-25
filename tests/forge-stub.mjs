@@ -13,7 +13,7 @@ import { land } from "./forge-land.mjs";
 
 const [, , program, ...argv] = process.argv, FILE = process.env.FORGE_STATE;
 // One call at a time: they share the file.
-for (;;) { try { fs.mkdirSync(`${FILE}.lock`); break; } catch { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); } }
+for (;;) { try { fs.mkdirSync(`${FILE}.lock`); break; } catch (e) { if (e.code !== "EEXIST") throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); } }
 process.on("exit", () => fs.rmdirSync(`${FILE}.lock`));
 const S = JSON.parse(fs.readFileSync(FILE, "utf8"));
 const save = () => fs.writeFileSync(FILE, JSON.stringify(S));

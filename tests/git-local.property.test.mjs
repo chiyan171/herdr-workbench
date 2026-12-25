@@ -67,6 +67,14 @@ test("GL1: after anything that happened in it, in any order, a repository is sho
       assert.ok(!ran.some(({ r }) => /\nHERDR_GIT_\w+:LOG\n/.test(r.stdout)), `${where}, from a folder in it: its history was read again`);
     }
   }
+  // Drawn, the panel also looks for the accounts of the remotes, and is as before.
+  for (const space of [0, 1]) {
+    go(space); p.stale = true; p.refresh(cx); await settle();
+    assert.doesNotThrow(() => p.render(cx)); await settle();
+    let now;
+    assert.doesNotThrow(() => { now = shown(p); }, "what it has is of another kind");
+    assert.deepEqual(now, last.get(space), `seed ${seed}: ${said.join("; ")}, seen here and drawn`);
+  }
   p.close();
 });
 
@@ -81,9 +89,9 @@ test("GL2: whichever Git command fails, the panel never mixes two repositories n
     const p = await panel();
     await read(p);
     let at = one;
-    for (const what of ["log", "status", "--show-toplevel", d.one(["for-each-ref", "stash", "worktree", "remote"])]) {
-      const r = at = lead(d.one(checkouts.filter((x) => x !== at))), where = `seed ${seed}, ${on ?? "here"}: git ${what} fails in ${checkouts.indexOf(r)}`;
-      const moved = r !== tree && d.chance(0.6);
+    for (const [what, stays] of [["log", true], ["log"], ["status"], ["--show-toplevel"], [d.one(["for-each-ref", "stash", "worktree", "remote"])]]) {
+      const r = at = stays ? at : lead(d.one(checkouts.filter((x) => x !== at))), where = `seed ${seed}, ${on ?? "here"}: git ${what} fails in ${checkouts.indexOf(r)}`;
+      const moved = stays || (r !== tree && d.chance(0.6));
       if (moved) { r.commit("more"); r.put("base.txt", where); }
       const mend = breaks(what);
       try { await read(p); } finally { mend(); }

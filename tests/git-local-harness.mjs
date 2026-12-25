@@ -2,12 +2,15 @@
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { after } from "node:test";
 import { cx, GitPanel, gitEnv, settle, tmp, W } from "./forge-harness.mjs";
 import { mulberry32 } from "./fuzz-rng.mjs";
 export * from "./forge-harness.mjs";
 
 // The program itself, not the one in front of it that looks for it: half the time on a Mac.
 gitEnv.PATH = `${execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim()}${path.delimiter}${gitEnv.PATH}`;
+
+after(() => { W.over = true; }); // a view that a failed test left open would keep the process alive
 
 globalThis.window = { paint_path: () => W.el() }; // the lines of the graph
 

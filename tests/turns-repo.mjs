@@ -15,7 +15,7 @@ export const posix = { skip: process.platform === "win32" && "needs POSIX names 
 export const env = { ...process.env, LC_ALL: "C", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" };
 
 export const sha = (b) => createHash("sha1").update(b).digest("hex");
-export const run = (root, args, input) => execFileSync("git", args, { cwd: root, env, input: input && Buffer.from(input), stdio: ["pipe", "pipe", "pipe"] }).toString("utf8").trim();
+export const run = (root, args, input) => execFileSync("git", args, { cwd: root, env: { ...env, BY_TEST: "1" }, input: input && Buffer.from(input), stdio: ["pipe", "pipe", "pipe"] }).toString("utf8").trim();
 
 let count = 0;
 export function repo(files = {}, { commit = true, dir } = {}) {

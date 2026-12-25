@@ -37,14 +37,12 @@ export async function probe(cwd, on) {
     const lines = r.stdout.replace(/\r/g, "").trim().split("\n");
     const root = normSlash(lines[0] ?? "").replace(/\/+$/, "");
     const dir = normSlash(lines[1] ?? "").replace(/\/+$/, "");
-    let common = normSlash(lines[2] ?? "").replace(/\/+$/, "");
-    if (common === ".git" || (common && !/^(?:\/|[a-zA-Z]:\/)/.test(common))) {
-      common = `${root}/${common}`.replace(/\/+/g, "/");
-    }
+    const common = normSlash(lines[2] ?? "").replace(/\/+$/, "");
     if (!root) return null;
     const found = await Promise.all(UNDER_WAY_KEYS.map(async (f) => ((await fileExists(`${dir}/${f}`)) ? f : null)));
     const state = UNDER_WAY[found.find(Boolean)] ?? null;
-    return { root, dir, common: common || dir, state };
+    // Relative to the folder asked in, which Git only says when it is `dir`.
+    return { root, dir, common: /^(?:\/|[a-zA-Z]:\/)/.test(common) ? common : dir, state };
   }
   const r = await exec("sh", ["-c", PROBE, "git-probe", cwd], { on });
   if (r.code !== 0) {
