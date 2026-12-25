@@ -388,3 +388,21 @@ test("IN12: each script of the repository that is a program does the same throug
     assert.deepEqual([linked.code, Boolean(linked.out)], [direct.code, Boolean(direct.out)], f);
   }));
 });
+
+test("IN13: whatever home a person has, a bench leaves the web data of its host in none of it, and nothing behind", POSIX, async (t) => {
+  const SEED = 0x1013, dir = box(t, "bench"), app = path.join(dir, "app"), host = path.join(app, "data/web-viewer/herdr-webview");
+  // Stands in for the host: it keeps its data where macOS would, says that it is there, and answers nothing, which ends the bench.
+  put(host, `#!/bin/sh\nhome=\${CFFIXED_USER_HOME:-$HOME}; mkdir -p "$home/Library/WebKit"; echo "$home" >> "$NOTES"; echo '{"port":1,"token":"x"}' > "$1"\n`, 0o755);
+  const benches = [["bench-web-open.mjs", host], ...(process.platform === "darwin" ? [["bench-smoke.mjs", "--target", app]] : [])];
+  await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+    const { rnd, pick } = chance(SEED + i), at = (f) => path.join(dir, `${f}${i}`), home = at(pick(["home", "my home ", "家"])), other = at("other"), notes = at("notes"), tmp = at("tmp"), [script, ...args] = benches[i % benches.length];
+    for (const d of [home, other, tmp]) fs.mkdirSync(d);
+    const env = { ...process.env, HOME: home, TMPDIR: tmp, NOTES: notes }, given = rnd() < 0.5;
+    delete env.CFFIXED_USER_HOME; if (given) env.CFFIXED_USER_HOME = other;
+    const r = await run(process.execPath, [path.join(REPO, "scripts", script), ...args], { cwd: dir, env }), what = `seed ${SEED + i}: ${script}, home ${path.basename(home)}${given ? ", another one given" : ""}\n${r.out}`;
+    const used = fs.readFileSync(notes, "utf8").trim().split("\n");
+    assert.equal(used.length, 1, `${what}: the host is started once`);
+    assert.deepEqual([home, other].map((d) => fs.readdirSync(d, { recursive: true })), [[], []], `${what}: web data in the home of the person`);
+    assert.ok(used[0].startsWith(`${tmp}/`) && !fs.existsSync(used[0]), `${what}: ${used[0]} stays`);
+  }));
+});
