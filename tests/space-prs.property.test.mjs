@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "space-prs-"))), at = (...p) => path.join(HOME, ...p);
 after(() => fs.rmSync(HOME, { recursive: true, force: true }));
@@ -81,6 +82,30 @@ test("SP2c: a check that failed is seen, also when the required ones passed", { 
   r.refs("a", "b", "c");
   const got = await r.prs("a", "b", "c");
   assert.deepEqual([got.a.ci, got.b.ci, got.c.ci], ["fail", "part", "pass"]);
+});
+
+test("SP2d: however many strangers use the name, a branch shows its own one, with what became of its checks", { skip: NO_SH }, async () => {
+  for (let seed = 1; seed <= 4; seed++) {
+    const rand = mulberry32(seed), of = (list) => list[Math.floor(rand() * list.length)], gitlab = seed % 2 === 0, [mine, up] = gitlab ? ["me/p", "g/p"] : ["me/app", "acme/app"], host = gitlab ? "gitlab.com" : "github.com";
+    const r = repo({ origin: `https://${host}/${mine}.git`, upstream: `https://${host}/${up}.git` }), prs = {}, want = {};
+    let n = 10;
+    const branches = Array.from({ length: 10 }, (_, i) => `patch-${i}`);
+    for (const head of branches) {
+      const checks = Array.from({ length: of([0, 1, 3]) }, () => ({ state: of(["pass", "pass", "pass", "fail", "running"]), may: gitlab && rand() < 0.7, required: rand() < 0.5 })), is = (state, may) => checks.some((c) => c.state === state && (!gitlab || c.may === may));
+      if (rand() < 0.8) {
+        prs[++n] = { head, from: of([mine, mine.toUpperCase()]), checks };
+        // GitHub says that one failed before it says that another one runs, GitLab the other way round.
+        const runs = checks.some((c) => c.state === "running"), failed = is("fail", false);
+        want[head] = [`${gitlab ? "!" : "#"}${n}`, !checks.length ? "" : gitlab && runs ? "pending" : failed ? "fail" : runs ? "pending" : is("fail", true) && gitlab ? "part" : "pass"];
+      }
+      // All newer than its own.
+      for (let k = Math.floor(rand() * (gitlab ? 5 : 10)); k > 0; k--) prs[++n] = { head, from: `stranger${k}/app`, at: `2026-06-${String(10 + k)}T00:00:00Z`, checks: [{ state: "pass" }] };
+    }
+    world({ [mine]: {}, [up]: prs });
+    r.refs(...branches);
+    const got = await r.prs(...branches);
+    assert.deepEqual(Object.fromEntries(Object.entries(got).map(([b, p]) => [b, [p.ref, p.ci]])), want, `seed ${seed}`);
+  }
 });
 
 test("SP3: the branches that a worktree of a pull request makes, and what gh follows", { skip: NO_SH }, async () => {

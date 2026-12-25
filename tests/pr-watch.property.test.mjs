@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "watch-home-"));
 process.env.HOME = process.env.USERPROFILE = HOME;
@@ -551,4 +552,31 @@ test("PW24: news longer than a command line arrives whole, and no file of it sta
   // Nowhere to put it: that is a text that was not sent, and no crash.
   const none = await sendText(run, path.join(b.dataRoot, "no such folder"), "idle", "t1", text);
   assert.deepEqual([none.code, JSON.parse(none.stderr).error.kind, seen.length], [1, "unavailable", 1]);
+});
+
+// The look by itself, many at once: each case has a home with its own server.
+test("PW25: a look finds every check that failed, calls it passed only when what counts did, and names what did not", { skip: NO_SH }, async () => {
+  const LOOK = fileURLToPath(new URL("../overlay/mods/git-panel/pr-look.mjs", import.meta.url));
+  await Promise.all([...Array(24)].map(async (_, i) => {
+    const rand = mulberry32(i + 1), of = (list) => list[Math.floor(rand() * list.length)], gitlab = i % 2 === 1, home = at(`look${i}`), odds = of([0.02, 0.3, 0]);
+    // More than a page of GitHub's now and then. GitLab's own checks are the jobs of one pipeline.
+    const checks = Array.from({ length: gitlab ? of([0, 1, 3, 6]) : of([0, 1, 4, 99, 100, 101, 230]) }, (_, n) => ({ name: `job${n}`, id: n + 1, state: rand() < odds ? of(["fail", "fail", "running"]) : "pass", required: !gitlab && odds !== 0.02 && rand() < 0.4, may: gitlab && rand() < 0.7 }));
+    const comments = Array.from({ length: of([0, 2, 5]) }, (_, n) => { const [body, system, kind] = of([["approved this merge request", true, "评审：批准"], ["requested changes", true, "评审：要求修改"], ["added 2 commits", true, null], ["approved this merge request", false, "评论"], ["fine", false, "评论"]]); return { id: n + 1, by: of(["bob", "eve", "me"]), at: new Date(START + n * MIN).toISOString(), body, system, kind }; });
+    fs.mkdirSync(path.join(home, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(home, "forge.json"), JSON.stringify({ me: "me", prs: { 7: { checks, comments: gitlab ? comments : [] } } }));
+    for (const name of ["gh", "glab"]) fs.writeFileSync(path.join(home, "bin", name), `#!/bin/sh\nexec "${process.execPath}" "${STUB}" "${home}" ${name} "$@"\n`, { mode: 0o755 });
+    const said = await new Promise((done) => {
+      const p = execFile(process.execPath, [LOOK, path.join(home, "app")], { env: { ...process.env, HOME: home, PATH: `${path.join(home, "bin")}${path.delimiter}${process.env.PATH}` } }, (_e, stdout, stderr) => done(stdout ? JSON.parse(stdout) : { stderr }));
+      p.stdin.end(JSON.stringify({ op: "look", provider: gitlab ? "gitlab" : "github", repo: gitlab ? "gitlab.com/g/p" : "o/r", number: 7, own: ["me"], seen: null }));
+    });
+    const bad = checks.filter((c) => c.state !== "pass"), count = gitlab ? checks.filter((c) => !(c.may && c.state === "fail")) : checks.some((c) => c.required) ? checks.filter((c) => c.required) : checks;
+    const passed = checks.length > 0 && count.every((c) => c.state === "pass"), name = (c) => `${gitlab ? "test" : "CI"} / ${c.name}`;
+    const about = `seed ${i + 1}: ${checks.length} checks, not passed: ${bad.slice(0, 6).map((c) => `${c.name} ${c.state}${c.required ? " required" : c.may ? " may" : ""}`)}`;
+    assert.equal(said.ok, true, `${about}: ${said.message ?? said.stderr}`);
+    assert.equal(said.passed, passed, about);
+    assert.deepEqual(said.rest, passed ? bad.map((c) => ({ name: name(c), state: c.state === "running" ? "pending" : c.state })) : [], about);
+    if (gitlab) assert.equal(said.failing.length > 0, !checks.some((c) => c.state === "running") && checks.some((c) => c.state === "fail" && !c.may), about);
+    else assert.deepEqual(said.failing.map((c) => c.name), bad.filter((c) => c.state === "fail").map(name), about);
+    if (gitlab) assert.deepEqual(said.talk.map((c) => [c.author, c.kind]), comments.filter((c) => c.kind && c.by !== "me").map((c) => [c.by, c.kind]), `seed ${i + 1}: ${comments.map((c) => `${c.by} ${c.system} ${c.body}`)}`);
+  }));
 });
