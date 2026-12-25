@@ -10,6 +10,7 @@ import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__gitPanel = { spaces: [], panes: [], shared: {}, props: {}, layout: {}, overlays: [], runs: [], notes: [], forge: null };
 const tmp = W.home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-git-panel-")));
@@ -833,4 +834,139 @@ test("GIT-8: every item of the Git menus does something, and a new worktree spac
   const { at: when, ...asked } = seen["新建 Worktree Space (+ Agent)…"]["agent-orchestrator.open"];
   assert.deepEqual(asked, { mode: "worktree-create", folder: "/r", on: "box" });
   assert.ok(Date.now() - when < 5000);
+});
+
+// ---- what the faults of the past had in common, as rules over made-up use
+
+const dice = (seed) => { const r = mulberry32(seed), n = (k) => Math.floor(r() * k); return { r, n, of: (list) => list[n(list.length)], yes: (p = 0.5) => r() < p }; };
+const SITES = { "github:o/r": "github.com/o/r", "github:o/x": "github.com/o/x", "gitlab:gitlab.com/o/r": "gitlab.com/o/r" };
+// GitHub and GitLab with some pull requests in each repository, behind gh and glab. `hold(what)` may keep an answer back,
+// `refuse(what)` turns one down. `sent`: what arrived.
+function server(d, { hold = async () => {}, refuse = () => false } = {}) {
+  const heads = {}, sent = [], numbers = [3, 4, 5], states = { 3: "open", 4: "open", 5: "open", 6: "merged", 7: "closed" };
+  const head = (repo, n) => (heads[`${repo} ${n}`] ??= Array.from({ length: 40 }, () => d.of([..."0123456789abcdef"])).join(""));
+  const item = (kind, repo, n) => (kind === "github"
+    ? { number: n, headRefOid: head(repo, n), title: `${repo} ${n}`, state: states[n].toUpperCase(), headRefName: "f", baseRefName: "main", author: { login: n % 2 ? "me" : "eve" }, updatedAt: "2026-01-01T00:00:00Z", url: `https://github.com/${repo}/pull/${n}`, comments: [], reviews: [], files: [], commits: [], statusCheckRollup: [{ name: "c", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: `https://ci.test/${repo}/${n}` }] }
+    : { iid: n, sha: head(repo, n), diff_refs: { head_sha: head(repo, n) }, title: `${repo} ${n}`, state: { open: "opened" }[states[n]] ?? states[n], source_branch: "f", target_branch: "main", author: { username: "eve" }, updated_at: "2026-01-01T00:00:00Z", web_url: `https://${repo}/-/merge_requests/${n}` });
+  const all = (kind) => Object.keys(SITES).filter((k) => k.startsWith(kind)).map((k) => k.slice(7));
+  W.forge = async (args, { cwd } = {}) => {
+    const said = args.join(" "), kind = /^(mr|api merge_requests|api projects)/.test(said) ? "gitlab" : "github", named = args[args.findIndex((a) => a === "--repo" || a === "-R") + 1 || args.length];
+    const at = /^api --hostname (\S+) (?:--method POST )?repos\/(\S+)\/pulls\/(\d+)/.exec(said), repo = at ? at[2] : named?.replace(/^github\.com\//, "") ?? W.folders?.[cwd]?.[kind], n = Number(at?.[3] ?? args[2]);
+    const state = args.includes("--merged") ? "merged" : args.includes("--state") ? args[args.indexOf("--state") + 1] : kind === "github" ? "all" : args.includes("--closed") ? "closed" : args.includes("--all") ? "all" : { merged: "merged", closed: "closed", all: "all" }[/[?&]state=(\w+)/.exec(said)?.[1]] ?? "open";
+    const list = (repo) => [...numbers, 6, 7].filter((n) => state === "all" || states[n] === state).map((n) => item(kind, repo, n));
+    const what = /^(pr|mr) list|^search|^api merge_requests/.test(said) ? "list" : /^(pr|mr) view/.test(said) ? "view" : /^(pr|mr) diff/.test(said) ? "diff" : /^api user/.test(said) ? "me" : /^(pr comment|mr note)/.test(said) ? "comment" : /--method POST|^mr approve/.test(said) ? "review" : at ? "head" : "";
+    const answer = () => {
+      if (refuse(what)) throw new Error("503 from the server");
+      if (what === "list") return JSON.stringify(named ? list(repo) : all(kind).flatMap(list));
+      if (what === "view") return JSON.stringify(item(kind, repo, n));
+      if (what === "diff") return `diff of ${repo} ${n}`;
+      if (what === "head") return head(repo, n);
+      if (what === "comment") { sent.push({ repo, n, how: "comment", text: args[args.findIndex((a) => a === "--body" || a === "-m") + 1] }); return ""; }
+      if (what === "review") {
+        const sha = kind === "gitlab" ? args[args.indexOf("--sha") + 1] : /commit_id=(\S+)/.exec(said)[1];
+        if (kind === "gitlab" && sha !== head(repo, n)) throw new Error("409 {message: SHA does not match HEAD of source branch}");
+        sent.push({ repo, n, how: "review", sha, now: head(repo, n), text: kind === "gitlab" ? "" : args.at(-1).slice(5) });
+        return "";
+      }
+      return "[]";
+    };
+    await hold(what, { repo, n, state });
+    return answer();
+  };
+  return { sent, numbers, head, push: (repo, n) => { delete heads[`${repo} ${n}`]; } };
+}
+// The folders of the repositories, made once.
+let folders;
+const places = async () => (folders ??= await Promise.all(["https://github.com/o/r.git", "https://github.com/o/x.git", "https://gitlab.com/o/r.git"].map(async (origin) => {
+  const { root } = repo(origin), remotes = await forgeCli.readRemotes(root, null);
+  (W.folders ??= {})[root] = { github: remotes.github?.spec, gitlab: remotes.gitlab?.spec };
+  return { root, on: null, branch: "main", remotes, onGitChanged() {} };
+})));
+// A view with a cx as Herdr's: the one of a draw is dead after it, and a draw may not ask for another draw. Timers wait for ring().
+async function using(kind) {
+  W.spaces = []; W.panes = []; W.notes = [];
+  const p = new GitPanel(), timers = new Set(), opened = [], faults = [];
+  p.init({}, cx);
+  const f = kind === "github" ? p.ghForge : p.glForge;
+  let drawing = false;
+  const live = { ...cx, notify() { if (drawing) faults.push("a draw that asks for a draw"); }, open_url: (u) => { opened.push(u); }, sleep: () => new Promise((r) => setTimeout(r, 0)),
+    timer: { every: cx.timer.every, after: (_ms, fn) => { timers.add(fn); return { cancel: () => timers.delete(fn) }; } }, spawn: (fn) => { Promise.resolve().then(() => fn(live)); } };
+  const draw = (ctx) => {
+    const { proxy, revoke } = Proxy.revocable(live, {});
+    drawing = true;
+    try { return f.render(theme, ctx, true, proxy); } finally { drawing = false; revoke(); }
+  };
+  // Until nothing goes on. What is held back is not waited for.
+  const calm = async (held = () => 0) => { for (let quiet = 0, end = Date.now() + 20000; quiet < 4 && Date.now() < end;) { await new Promise((r) => setTimeout(r, 0)); quiet = busy || (!held() && (f.busy || f.loading || f.detailLoading)) ? 0 : quiet + 1; } };
+  const press = (ctx, id) => { const n = find(draw(ctx), id); assert.ok(n?.click, `no button ${id}`); n.click({}, live); };
+  return { p, f, live, draw, calm, press, opened, faults, ring: () => { for (const fn of [...timers]) { timers.delete(fn); fn(live); } } };
+}
+
+test("GIT-20: whatever the order of the answers, only what belongs to the shown repository and state is shown, and the reading ends", async () => {
+  for (let seed = 1; seed <= 30; seed++) {
+    const d = dice(seed), kind = d.of(["github", "github", "gitlab"]), at = await places(), held = [];
+    let free = false, down = false;
+    server(d, { hold: (what) => (free ? null : new Promise((go) => { held.push({ go, what }); })), refuse: () => down });
+    const w = await using(kind), f = w.f;
+    let ctx = d.of(at), diffOf = "";
+    // The marks of what is shown. (A title is "<repository> <number>", 6 is merged and 7 closed.)
+    const right = (said) => {
+      const tree = w.draw(ctx), shown = f.items.map((x) => x.title), mine = ctx.remotes[kind]?.spec, none = !mine && f.explicitCurrent; // the folder has no repository on this server, and it was asked for
+      const where = `seed ${seed}, ${said}: ${f.state} of ${f.repoMode === "all" ? "all" : mine ?? (none ? "nothing" : "all")}`;
+      if (none) assert.deepEqual([shown, f.loading, f.detailLoading], [[], false, false], where);
+      for (const it of f.items) {
+        if (f.repoMode === "current" && mine) assert.equal(it.title, `${mine} ${it.number}`, `${where} shows ${shown}`);
+        assert.ok(f.state === "all" || it.state === f.state, `${where} shows ${shown}`);
+      }
+      const of = f.items.find((x) => x.key === f.selectedKey);
+      if (f.diffPreview) assert.equal(f.diffPreview, `diff of ${of?.title}`, where);
+      if (of && !f.busy) {
+        assert.equal(Boolean(find(tree, `fg-web-${of.key}`)), true, where);
+        w.opened.length = 0;
+        assert.doesNotThrow(() => find(tree, `fg-web-${of.key}`).click({}, w.live), where);
+        assert.deepEqual(w.opened, [of.url], where);
+      }
+      if (none) return tree;
+      const all = text({ node: find(tree, `fg-${kind}-rl-all`) }).split("\n").filter(Boolean);
+      assert.deepEqual(all, ["全部", String(f.items.length)], where);
+      assert.deepEqual(w.faults, [], where);
+      return tree;
+    };
+    w.draw(ctx); await w.calm(() => held.length);
+    for (let step = 1; step <= 14; step++) {
+      const what = d.of(["answer", "answer", "answer", "answer", "state", "place", "all", "choose", "diff", "again", "role", "merge", "account"]), key = f.selectedKey;
+      const card = f.landing.step;
+      let scope = false;
+      if (what === "answer") { down = d.yes(0.15); held.splice(d.n(held.length), 1)[0]?.go(); }
+      else if (what === "state") { const s = d.of(["open", "merged", "closed", "all"]); scope = s !== f.state; w.press(ctx, `fg-${kind}-st-${s}`); }
+      else if (what === "place") { const was = ctx; ctx = d.of(at); scope = was !== ctx; }
+      else if (what === "all") { f.selectRepoScope(ctx, d.of(["all", "current"]), "", w.live, { explicit: d.yes() }); scope = true; }
+      else if (what === "choose" && f.items.length) f.loadDetail(ctx, d.of(f.items).key, w.live);
+      else if (what === "diff" && key && !f.busy) { f.subTab = "files"; w.press(ctx, `fg-load-diff-${key}`); f.subTab = "overview"; }
+      else if (what === "account" && f.cfg) f.showAs(ctx, w.live, { [kind]: f.cfg });
+      else if (what === "again") w.press(ctx, `fg-${kind}-ref`);
+      else if (what === "role") { f.role = d.of(["all", "authored", "draft"]); f.query = d.of(["", "3", "zz"]); }
+      else if (what === "merge" && key && find(w.draw(ctx), `fg-mg-${key}`)) w.press(ctx, `fg-mg-${key}`);
+      await w.calm(() => held.length);
+      down = false;
+      right(`step ${step}, ${what}`);
+      if (scope && card) assert.notEqual(f.landing.step, card, `seed ${seed}, step ${step}: the card of the last scope is still open`);
+    }
+    // Nobody answers what is still asked: it says so and can be asked again.
+    await w.calm(() => held.length); // the last draw may have asked too
+    if (d.yes() && held.some((h) => h.what === "list") && f.loading) {
+      w.ring();
+      assert.deepEqual([f.loading, f.error?.kind], [false, "timeout"], `seed ${seed}`);
+      assert.ok(find(w.draw(ctx), `fg-${kind}-retry`), `seed ${seed}: it can be asked again`);
+    }
+    free = true;
+    for (const h of held.splice(0)) h.go();
+    await w.calm();
+    assert.deepEqual([f.loading, f.detailLoading], [false, false], `seed ${seed}: all is answered`);
+    f.role = "all"; f.query = "";
+    f.load(ctx, w.live, { force: true }); await w.calm();
+    right("the end");
+    const want = !ctx.remotes[kind] && f.explicitCurrent ? [] : [3, 4, 5, 6, 7].filter((n) => f.state === "all" || { 6: "merged", 7: "closed" }[n] === f.state || (n < 6 && f.state === "open"));
+    assert.deepEqual([f.loading, [...new Set(f.items.map((x) => x.number))].sort()], [false, want], `seed ${seed}: the end`);
+  }
 });

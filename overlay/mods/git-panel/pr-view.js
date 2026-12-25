@@ -209,6 +209,7 @@ export class ForgeController {
     this.loadedKey = "";
     this.selectedKey = null;
     this.detail = null;
+    this.diffPreview = "";
     this.error = null;
     this.useAccount(ctx);
     this.me = this.account(ctx).username;
@@ -219,6 +220,14 @@ export class ForgeController {
     cx.notify();
     this.load(ctx, cx, { force: false });
     if (this.pickingRepo) this.loadRepos(ctx, cx, { force: false });
+  }
+
+  showState(state, ctx, cx) {
+    this.state = state;
+    this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.diffPreview = "";
+    this.landing.close();
+    this.loadedKey = "";
+    this.load(ctx, cx, { force: false });
   }
 
   selectRepoScope(ctx, mode, repoSpec, cx, { explicit = false } = {}) {
@@ -615,6 +624,7 @@ export class ForgeController {
       this.workspaceGen = (this.workspaceGen ?? 0) + 1;
       this.loadGen++;
       this.detailGen++;
+      this.detailLoading = false;
       this.meGen = (this.meGen ?? 0) + 1;
       this.lastWorkspaceRoot = rootNow;
       this.lastWorkspaceOn = onNow;
@@ -653,6 +663,7 @@ export class ForgeController {
     if (!ctx?.root || target.missingCurrent) {
       this.loadGen++;
       this.detailGen++;
+      this.detailLoading = false;
       this.items = [];
       this.selectedKey = null;
       this.detail = null;
@@ -667,6 +678,7 @@ export class ForgeController {
     if (!ctx?.root) {
       this.loadGen++;
       this.detailGen++;
+      this.detailLoading = false;
       this.items = [];
       this.selectedKey = null;
       this.detail = null;
@@ -678,6 +690,7 @@ export class ForgeController {
     if (target.missingCurrent) {
       this.loadGen++;
       this.detailGen++;
+      this.detailLoading = false;
       this.items = [];
       this.selectedKey = null;
       this.detail = null;
@@ -697,6 +710,7 @@ export class ForgeController {
       if (this.selectedKey && !cachedList.some((x) => x.key === this.selectedKey)) {
         this.selectedKey = cachedList[0]?.key ?? null;
         this.detail = null;
+        this.diffPreview = "";
       }
       if (!this.selectedKey && cachedList.length > 0) this.selectedKey = cachedList[0].key;
       if (this.selectedKey) {
@@ -801,7 +815,7 @@ export class ForgeController {
       } catch (e) {
         if (this.selectedKey === item.key && this.detailGen === dGen) notify({ title: "加载详情失败", body: String(e?.message ?? e), level: "error" });
       } finally {
-        if (this.selectedKey === item.key && this.detailGen === dGen) this.detailLoading = false;
+        if (this.detailGen === dGen) this.detailLoading = false; // also when nothing is chosen any more
         cx.notify();
       }
     });
@@ -1159,10 +1173,10 @@ export class ForgeController {
       // State filter strip (hidden while repo picker is open)
       .when(!this.pickingRepo, (e) => e
         .child(h_flex().flex_none().px(8).py(4).gap(2).border_b(1).border_color(t.border)
-          .child(pill(`fg-${this.provider}-st-open`, "Open", this.state === "open", (cx) => { this.state = "open"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.landing.close(); this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
-          .child(pill(`fg-${this.provider}-st-merged`, "Merged", this.state === "merged", (cx) => { this.state = "merged"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.landing.close(); this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
-          .child(pill(`fg-${this.provider}-st-closed`, "Closed", this.state === "closed", (cx) => { this.state = "closed"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.landing.close(); this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
-          .child(pill(`fg-${this.provider}-st-all`, "All", this.state === "all", (cx) => { this.state = "all"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.landing.close(); this.loadedKey = ""; this.load(ctx, cx, { force: false }); })))
+          .child(pill(`fg-${this.provider}-st-open`, "Open", this.state === "open", (cx) => this.showState("open", ctx, cx)))
+          .child(pill(`fg-${this.provider}-st-merged`, "Merged", this.state === "merged", (cx) => this.showState("merged", ctx, cx)))
+          .child(pill(`fg-${this.provider}-st-closed`, "Closed", this.state === "closed", (cx) => this.showState("closed", ctx, cx)))
+          .child(pill(`fg-${this.provider}-st-all`, "All", this.state === "all", (cx) => this.showState("all", ctx, cx))))
         // Role filter strip (fixed height so Taffy never starves v_virtual_list below)
         .child(h_flex().flex_none().h(28).px(8).gap(2).items_center().overflow_hidden().border_b(1).border_color(t.border)
           .child(pill(`fg-${this.provider}-rl-all`, "全部", this.role === "all", () => { this.role = "all"; }, this.items.length))
