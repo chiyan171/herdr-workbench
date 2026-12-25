@@ -1041,6 +1041,9 @@ for (const modName of mods) {
     for (const v of checkOverlayBackdropInvariants(REPO_ROOT, swiftSrc, mainSrc, feMainSrc)) {
       fail(v.file, v.line, v.rule, v.msg);
     }
+    for (const v of checkPreHideOverlayGateInvariants(REPO_ROOT)) {
+      fail(v.file, v.line, v.rule, v.msg);
+    }
     // A mod that asks for another version than the host has would start a new host every time.
     const version = swiftSrc.match(/^let DAEMON_VERSION = (\d+)$/m)?.[1];
     for (const rel of [wvMainRel, "overlay/mods/web-viewer/page-cli.mjs", "overlay/mods/file-editor/webview-bridge.js", "overlay/mods/file-explorer/main.js"]) {
@@ -1341,6 +1344,51 @@ export function checkOverlayBackdropInvariants(repoRoot, swiftSrc = "", wvMainSr
           });
         }
       }
+    }
+  }
+  return found;
+}
+
+// LINT-OV-2: Chrome trigger sites must gate openOverlay() behind openOverlayAfterWebViewHide()
+// so a visible native WKWebView NSPanel is captured & hidden BEFORE the popup renders (zero "图一 → 图二" flash).
+export function checkPreHideOverlayGateInvariants(repoRoot) {
+  const found = [];
+  const gatedTriggerFiles = [
+    "overlay/mods/tabs-names/main.js",
+  ];
+  for (const rel of gatedTriggerFiles) {
+    const abs = path.join(repoRoot, rel);
+    if (!fs.existsSync(abs)) continue;
+    const src = fs.readFileSync(abs, "utf8");
+    const rawMatches = [...src.matchAll(/\bopenOverlay\s*\(/g)];
+    if (rawMatches.length > 0) {
+      found.push({
+        file: rel,
+        line: lineAt(src, rawMatches[0].index),
+        rule: "LINT-OV-2",
+        msg: `Found ${rawMatches.length} raw openOverlay() call(s); route through openOverlayAfterWebViewHide(spec, { cx, shared, setShared, openOverlay }) from ./overlay-guard.js so NSPanel hides BEFORE the popup opens`,
+      });
+    }
+    if (!src.includes("openOverlayAfterWebViewHide")) {
+      found.push({
+        file: rel,
+        line: 1,
+        rule: "LINT-OV-2",
+        msg: "Must import and call openOverlayAfterWebViewHide() from ./overlay-guard.js (synced via scripts/sync-shared.mjs)",
+      });
+    }
+  }
+  for (const rel of ["overlay/mods/file-editor/main.js", "overlay/mods/web-viewer/main.js"]) {
+    const abs = path.join(repoRoot, rel);
+    if (!fs.existsSync(abs)) continue;
+    const src = fs.readFileSync(abs, "utf8");
+    if (!src.includes("WEB_PANEL_LIVE_KEY") || !src.includes("OVERLAY_PREP_KEY") || !src.includes("OVERLAY_PREP_ACK_KEY")) {
+      found.push({
+        file: rel,
+        line: 1,
+        rule: "LINT-OV-2",
+        msg: "Host must publish WEB_PANEL_LIVE_KEY and acknowledge OVERLAY_PREP_KEY -> OVERLAY_PREP_ACK_KEY after panel.orderOut(nil) so popups open directly in final state",
+      });
     }
   }
   return found;

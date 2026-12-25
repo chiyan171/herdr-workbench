@@ -17,7 +17,11 @@ import {
 import { askHost } from "./host-files.js";
 import { openTunnel, tunnelTo } from "./port-tunnel.js";
 import { HOST_GAVE_UP, WIDTH_NAMES, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
-import { OPEN_OVERLAYS_KEY, hasActiveOverlay } from "./overlay-guard.js";
+import {
+  OPEN_OVERLAYS_KEY, OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, WEB_PANEL_LIVE_KEY,
+  ackOverlayPrep, clearWebPanelLive, hasActiveOverlay, isOverlayPrepPending,
+  prepAckIdForHost, setWebPanelLive,
+} from "./overlay-guard.js";
 import {
   BACKDROP_MODES, commitBackdropFrame, computeAlignedBackdropBox,
   resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
@@ -234,6 +238,15 @@ export default class WebViewer extends View {
         return;
       }
       this.scheduleSync(cx, false, { allowBind: Boolean(this._renderedOnce) });
+      if (this.opened && this.tabId && this.lastSyncSig.includes("|1|")
+        && !hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen"))
+        && !isOverlayPrepPending(shared(OVERLAY_PREP_KEY))) {
+        const now = Date.now();
+        if (now - (this._webPanelLiveAt ?? 0) >= 5000) {
+          this._webPanelLiveAt = now;
+          setWebPanelLive("web-viewer", this.tabId, setShared, now);
+        }
+      }
       if (this._tickCount % (this.loading ? 3 : 20) === 0) this.syncStateTick(cx);
     });
 
@@ -307,6 +320,8 @@ export default class WebViewer extends View {
 
   async close(cx) {
     this.disposed = true;
+    this._webPanelLiveAt = 0;
+    clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
     if (this.tunnel) {
       const mine = tunnelTabs.get(this.tabId), t = tunnelTo(this.tunnel);
       tunnelTabs.delete(this.tabId);
@@ -368,7 +383,10 @@ export default class WebViewer extends View {
     const { inActiveSpace, isActiveTab } = this.findOwnTab(allowBind);
     const rawRect = this.computeCurrentRect();
     const rect = rawRect ? snapRectToBackingPixels(rawRect, this.backingScale || 2) : null;
-    const hiddenByOverlay = hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen"));
+    const prep = shared(OVERLAY_PREP_KEY);
+    const prepPending = isOverlayPrepPending(prep);
+    const prepReqId = prepAckIdForHost(prep, "web-viewer", this.tabId);
+    const hiddenByOverlay = hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen")) || prepPending;
     const backdropMode = resolveBackdropMode(shared("web.overlayBackdropMode"));
     const backdropFormat = resolveBackdropFormat(shared("web.overlayBackdropFormat"));
     const visible = shouldShowLiveWebView({
@@ -390,7 +408,8 @@ export default class WebViewer extends View {
     });
     const keepBackdrop = Boolean(backdropMode !== BACKDROP_MODES.HIDE_ONLY && hiddenByOverlay && inActiveSpace && isActiveTab && this.backdropRel);
     const sig = rectSignature(rect, visible, this.tabId, this.lastAppearance);
-    if (shouldSkipWebSync({
+    const needsPrepAck = Boolean(prepReqId && prepReqId !== this._lastAckedPrepReqId);
+    if (!needsPrepAck && shouldSkipWebSync({
       forceOpen,
       opened: this.opened,
       syncInFlight: this.syncInFlight,
@@ -398,7 +417,7 @@ export default class WebViewer extends View {
       sig,
       lastSyncSig: this.lastSyncSig,
     })) return;
-    this.pendingSync = { rect, visible, forceOpen: forceOpen || Boolean(this.pendingSync?.forceOpen), sig, captureBackdrop, keepBackdrop, backdropFormat };
+    this.pendingSync = { rect, visible, forceOpen: forceOpen || Boolean(this.pendingSync?.forceOpen), sig, captureBackdrop, keepBackdrop, backdropFormat, prepReqId };
     if (this.syncInFlight) return;
     this.flushSync(cx);
   }
@@ -467,6 +486,17 @@ export default class WebViewer extends View {
         }
         this.opened = true;
         this.lastSyncSig = job.sig;
+        if (job.visible) {
+          this._webPanelLiveAt = Date.now();
+          setWebPanelLive("web-viewer", this.tabId, setShared, this._webPanelLiveAt);
+        } else {
+          this._webPanelLiveAt = 0;
+          clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
+          if (job.prepReqId && job.prepReqId !== this._lastAckedPrepReqId) {
+            this._lastAckedPrepReqId = job.prepReqId;
+            ackOverlayPrep(job.prepReqId, "web-viewer", setShared, true);
+          }
+        }
         if (!job.visible && this.pendingSync && !this.pendingSync.visible && !this.pendingSync.forceOpen && this.pendingSync.sig === job.sig) {
           this.pendingSync = null;
         }
@@ -639,7 +669,7 @@ export default class WebViewer extends View {
     const t = theme();
     const wasRendered = Boolean(this._renderedOnce);
     this._renderedOnce = true;
-    const blockingOverlay = hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen"));
+    const blockingOverlay = hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen")) || isOverlayPrepPending(shared(OVERLAY_PREP_KEY));
     if (!checking() && wasRendered && this._lastBlockingOverlay !== blockingOverlay) {
       this._lastBlockingOverlay = blockingOverlay;
       this.scheduleSync(cx, false);

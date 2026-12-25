@@ -232,6 +232,7 @@ export const SHARED_MIRRORS = [
       "overlay/mods/quick-actions/overlay-guard.js",
       "overlay/mods/side-names/overlay-guard.js",
       "overlay/mods/spaces-sidebar/overlay-guard.js",
+      "overlay/mods/tabs-names/overlay-guard.js",
       "overlay/mods/workbench-new-menu/overlay-guard.js",
     ],
   },

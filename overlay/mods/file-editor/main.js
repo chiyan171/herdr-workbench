@@ -80,7 +80,11 @@ import { wvAction, wvAnnotate, wvBackdrop, wvClose, wvOpen, wvState, wvSync } fr
 import { autolinkMarkdown } from "./link-router.js";
 import { fileExists, isWinPlatform, openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
-import { OPEN_OVERLAYS_KEY, enterOverlay, hasActiveOverlay, leaveOverlay } from "./overlay-guard.js";
+import {
+  OPEN_OVERLAYS_KEY, OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, WEB_PANEL_LIVE_KEY,
+  ackOverlayPrep, clearWebPanelLive, enterOverlay, hasActiveOverlay, isOverlayPrepPending,
+  leaveOverlay, prepAckIdForHost, setWebPanelLive,
+} from "./overlay-guard.js";
 import {
   BACKDROP_MODES, commitBackdropFrame, computeAlignedBackdropBox,
   resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
@@ -328,6 +332,8 @@ export default class FileEditor extends View {
       return;
     }
     this.disposed = true;
+    this._webPanelLiveAt = 0;
+    clearWebPanelLive("file-editor", null, shared, setShared);
     this.wvPendingSync = null;
     this._wvTimer?.cancel?.();
     this.store();
@@ -1493,7 +1499,9 @@ export default class FileEditor extends View {
       : null;
     const rect = rawRect ? snapRectToBackingPixels(rawRect, this.wvBackingScale || 2) : null;
 
-    const hasOverlay = hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), false);
+    const prep = shared(OVERLAY_PREP_KEY);
+    const prepPending = isOverlayPrepPending(prep);
+    const hasOverlay = hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), false) || prepPending;
     const hiddenByOverlay = Boolean(modalOpen || hasOverlay);
     const backdropMode = resolveBackdropMode(shared("web.overlayBackdropMode"));
     const backdropFormat = resolveBackdropFormat(shared("web.overlayBackdropFormat"));
@@ -1521,10 +1529,12 @@ export default class FileEditor extends View {
     });
     const keepBackdrop = Boolean(backdropMode !== BACKDROP_MODES.HIDE_ONLY && hiddenByOverlay && isHostTabActive && hasActiveHtmlDoc && !isHtmlSourceMode && curDoc?.wvBackdropRel);
     const tid = visible ? curDoc.wvTabId : (this.wvLastTabId || curDoc?.wvTabId || null);
+    const prepReqId = prepAckIdForHost(prep, "file-editor", this.wvLastTabId || tid);
     const sig = embeddedWebViewSignature(rect, visible, tid, this.wvLastAppearance);
     // Never dedupe against wvLastSig while a sync IPC is in flight or another sync is pending:
     // wvLastSig reflects the state BEFORE the in-flight job (e.g. "hidden" while a reactivation show is in flight)!
-    if (!forceOpen && !this.wvSyncInFlight && !this.wvPendingSync && sig === this.wvLastSig && (!visible || (curDoc?.wvOpened && this.wvLastTabId === tid))) return;
+    const needsPrepAck = Boolean(prepReqId && prepReqId !== this._lastAckedPrepReqId);
+    if (!forceOpen && !needsPrepAck && !this.wvSyncInFlight && !this.wvPendingSync && sig === this.wvLastSig && (!visible || (curDoc?.wvOpened && this.wvLastTabId === tid))) return;
 
     this.wvPendingSync = {
       doc: curDoc,
@@ -1536,6 +1546,7 @@ export default class FileEditor extends View {
       captureBackdrop,
       keepBackdrop,
       backdropFormat,
+      prepReqId,
       appearance: this.wvLastAppearance,
       forceOpen: forceOpen || Boolean(this.wvPendingSync?.forceOpen && this.wvPendingSync.tid === tid),
       sig,
@@ -1599,17 +1610,29 @@ export default class FileEditor extends View {
                 this.wvBackdropTabId = null;
                 if (oldTid) wvBackdrop(oldTid, "clear", sleepFn).catch(() => {});
                 await wvSync(stepOp.tabId, safeRect, false, job.appearance, sleepFn).catch(() => {});
+                this._webPanelLiveAt = 0;
+                clearWebPanelLive("file-editor", stepOp.tabId, shared, setShared);
                 if (hadBackdrop) cx.notify();
                 if (this.wvLastTabId === stepOp.tabId) this.wvLastTabId = null;
                 if (this.wvPendingSync && !this.wvPendingSync.visible && !this.wvPendingSync.forceOpen && this.wvPendingSync.sig === job.sig) {
                   this.wvPendingSync = null;
                 }
+                if (job.prepReqId && job.prepReqId !== this._lastAckedPrepReqId) {
+                  this._lastAckedPrepReqId = job.prepReqId;
+                  ackOverlayPrep(job.prepReqId, "file-editor", setShared, true);
+                }
                 continue;
               }
               await wvSync(stepOp.tabId, safeRect, false, job.appearance, sleepFn).catch(() => {});
+              this._webPanelLiveAt = 0;
+              clearWebPanelLive("file-editor", stepOp.tabId, shared, setShared);
               if (this.wvLastTabId === stepOp.tabId) this.wvLastTabId = null;
               if (this.wvPendingSync && !this.wvPendingSync.visible && !this.wvPendingSync.forceOpen && this.wvPendingSync.sig === job.sig) {
                 this.wvPendingSync = null;
+              }
+              if (job.prepReqId && job.prepReqId !== this._lastAckedPrepReqId) {
+                this._lastAckedPrepReqId = job.prepReqId;
+                ackOverlayPrep(job.prepReqId, "file-editor", setShared, true);
               }
             } else if (stepOp.op === "show") {
               // Drop stale activation if user already switched to another tab while previous IPC ran
@@ -1825,6 +1848,8 @@ export default class FileEditor extends View {
                   this.wvLastTabId = stepOp.tabId;
                   this.wvVisibleTabId = stepOp.tabId;
                   this.wvLastHeartbeatAt = Date.now();
+                  this._webPanelLiveAt = this.wvLastHeartbeatAt;
+                  setWebPanelLive("file-editor", stepOp.tabId, setShared, this.wvLastHeartbeatAt);
                   if (this.wvBackdropTabId || this.wvBackdropDoc?.wvBackdropRel || job.doc?.wvBackdropRel) {
                     const oldTid = this.wvBackdropTabId || stepOp.tabId;
                     if (this.wvBackdropDoc) this.wvBackdropDoc.wvBackdropRel = null;
@@ -1856,6 +1881,11 @@ export default class FileEditor extends View {
             }
           }
           if (ok) {
+            if (job.prepReqId && job.prepReqId !== this._lastAckedPrepReqId && !job.visible) {
+              this._lastAckedPrepReqId = job.prepReqId;
+              clearWebPanelLive("file-editor", this.wvLastTabId || job.tid, shared, setShared);
+              ackOverlayPrep(job.prepReqId, "file-editor", setShared, true);
+            }
             this.wvLastSig = job.sig;
             // Asked for again while this one was under way: sent again each time, a slow answer would never end it.
             const next = this.wvPendingSync;
@@ -1887,9 +1917,15 @@ export default class FileEditor extends View {
     const active = Boolean(
       tid && curDoc && curDoc.wvTabId === tid && !curDoc.hibernated && !curDoc.wvSourceMode
       && !this.closing && !this.mermaidLightbox
-      && !hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen")),
+      && !hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen"))
+      && !isOverlayPrepPending(shared(OVERLAY_PREP_KEY)),
     );
     const now = Date.now();
+    // Refresh web.panelLive every 5s while reading a static HTML page so the 15s TTL never expires.
+    if (active && this.wvVisibleTabId === tid && now - (this._webPanelLiveAt ?? 0) >= 5000) {
+      this._webPanelLiveAt = now;
+      setWebPanelLive("file-editor", tid, setShared, now);
+    }
     if (!shouldSendWebViewHeartbeat({
       visible: active,
       activeTabId: tid,
