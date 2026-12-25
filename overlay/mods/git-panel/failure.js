@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { closeOverlay, props, setShared, settings, shared, theme } from "herdr";
 import { failedJobs, failedLog } from "./hub.js";
-import { placeOverlay } from "./overlay-guard.js";
+import { placeOverlay } from "./overlay-place.js";
 import { scrollLane } from "./scroll-lane.js";
 
 function button(t, id, label, click) {

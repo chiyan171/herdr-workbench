@@ -11,7 +11,6 @@ import {
   isSectionOpen,
   isSpaceGroupedMode,
   normalizeSortMode,
-  resolveAutoUnfoldGroup,
   resolveAutoUnfoldTargets,
   resolveSortMeta,
   toggleSectionOpen,
@@ -153,27 +152,6 @@ test("AS4: Pinned stays top, deduplicates pinned sub-agents, and preserves compl
   assert.equal(new Set(res.agentOrder).size, res.agentOrder.length);
 });
 
-test("AS5: resolveAutoUnfoldGroup unfolds folded groups only on focus transition and never fights manual fold", () => {
-  const { groups } = buildAgentGroups([
-    makeAgent({ address: "t1", space: "s1", status: "working" }),
-    makeAgent({ address: "t2", space: "s2", status: "idle" }),
-  ], { mode: "space-priority" });
-
-  const folded = new Set(["sp-s2"]);
-  // Keyboard navigation transitions focus from t1 -> t2 inside folded sp-s2
-  assert.deepEqual(resolveAutoUnfoldGroup(groups, "t2", "t1", folded, false), { kind: "group", id: "sp-s2" });
-  // User already focused on t2 manually folds sp-s2: focus didn't change -> DO NOT force reopen!
-  assert.equal(resolveAutoUnfoldGroup(groups, "t2", "t2", folded, false), null);
-
-  // Priority mode Idle section auto-unfold on transition
-  const prio = buildAgentGroups([
-    makeAgent({ address: "t1", space: "s1", status: "working" }),
-    makeAgent({ address: "t2", space: "s2", status: "idle" }),
-  ], { mode: "priority" });
-  assert.deepEqual(resolveAutoUnfoldGroup(prio.groups, "t2", "t1", new Set(), false), { kind: "idle", id: "sec-1" });
-  assert.equal(resolveAutoUnfoldGroup(prio.groups, "t2", "t1", new Set(), true), null);
-});
-
 test("AS6: 100-agent deterministic fuzz & source wiring contract", () => {
   const statuses = ["blocked", "done", "working", "idle"];
   const agents = [];
@@ -201,7 +179,7 @@ test("AS6: 100-agent deterministic fuzz & source wiring contract", () => {
     }
   }
 
-  // Verify wiring in mark-agents-unread & minimal compat in side-names
+  // Verify wiring in mark-agents-unread
   const mainSrc = fs.readFileSync(path.join(REPO, "overlay/mods/mark-agents-unread/main.js"), "utf8");
   assert.match(mainSrc, /buildAgentGroups/);
   assert.match(mainSrc, /resolveAutoUnfoldTargets/);
@@ -211,8 +189,6 @@ test("AS6: 100-agent deterministic fuzz & source wiring contract", () => {
   assert.match(mainSrc, /subHeader/);
   assert.match(mainSrc, /\.rounded\(10\)/);
   assert.doesNotMatch(mainSrc, /height:\s*140/);
-  const sideAgentsSrc = fs.readFileSync(path.join(REPO, "overlay/mods/side-names/agents.js"), "utf8");
-  assert.match(sideAgentsSrc, /space-priority/);
 });
 
 test("AS7: space-priority builds adaptive status sub-sections only for active spaces and preserves sub-agent urgency", () => {

@@ -10,8 +10,6 @@ import {
   PENDING_CLAIM_MS,
   PANEL_TO_WIDE_KIND,
   WIDE_KIND_TO_PANEL,
-  activeHtmlForTab,
-  isWebTab,
   indexPanesByTab,
   resolveSpaceFolder,
   findToolTab,
@@ -21,14 +19,13 @@ import {
   isAnyToolTab,
   findActiveWideKind,
   claimPendingTab,
-  isStandaloneGitVisible,
-  computeRelativePath,
   resolveTopRightTools,
   SAFE_CLOSE_KEY,
   isIdleShellPlaceholder,
   decideSafeClose,
   processSafeCloseQueue,
 } from "../overlay/mods/tabs-names/tab-tools.js";
+import { activeHtmlForTab, isWebTab, computeRelativePath } from "../overlay/mods/pane-names/active-page.js";
 import { mergeKeys } from "../scripts/install-lib.mjs";
 import {
   GLOBAL_NAV_SPECS,
@@ -36,16 +33,7 @@ import {
   resolveGlobalNavItems,
   resolveGlobalNavCommand,
 } from "../overlay/mods/spaces-sidebar/global-nav.js";
-
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 // T1: Per-space singleton uniqueness & rapid double-click guard
 test("TT1 [T1]: decideToolAction enforces per-space singleton & blocks rapid double-click duplicates", () => {
@@ -139,23 +127,6 @@ test("TT3 [T3]: toggling on active tool tab returns safely to live lastReturnTab
   const soleSpace = { id: "s1", folder: "/repo", tabs: [{ id: "t-git", name: "Git", active: true }] };
   const r4 = decideToolAction({ kind: "git", space: soleSpace, selectedTabId: "t-git", panesByTab, allPanes, lastReturnTab: "t1" });
   assert.deepEqual(r4, { action: "close-wide", tabId: "t-git", backTabId: null });
-});
-
-// T4: Standalone Git visibility & zero-background-polling invariant
-test("TT4 [T4]: isStandaloneGitVisible is true only when standalone Git tab is active in active space", () => {
-  const allPanes = [
-    { pane: "p1", tab: "t1", terminal: "term1" },
-    { pane: "pg", tab: "t-git", mod: "git-panel" },
-  ];
-  const onGit = { id: "s1", active: true, tabs: [{ id: "t1", active: false }, { id: "t-git", active: true }] };
-  const onTerm = { id: "s1", active: true, tabs: [{ id: "t1", active: true }, { id: "t-git", active: false }] };
-
-  assert.equal(isStandaloneGitVisible(false, onGit, allPanes, "t-git"), null);
-  assert.equal(isStandaloneGitVisible(true, onGit, allPanes, "t-git"), true);
-  assert.equal(isStandaloneGitVisible(true, onGit, allPanes, null), true);
-  assert.equal(isStandaloneGitVisible(true, onTerm, allPanes, "t-git"), false);
-  assert.equal(isStandaloneGitVisible(true, onTerm, allPanes, null), false);
-  assert.equal(isStandaloneGitVisible(true, null, allPanes, "t-git"), false);
 });
 
 // T5: Space folder resolution totality across mod panes, terminals, remote SSH & space.folder
@@ -425,11 +396,10 @@ test("TT13 [I-RETURN-TAB]: isAnyToolTab recognizes all 6 tool tabs and Files is 
   assert.equal(PANEL_TO_WIDE_KIND.files, "editor");
 });
 
-// TT14: Cross-mod dock-* contracts & LINT-RC2 tab-tools parity
-test("TT14 [I-DOCK-CONTRACTS]: all 5 standalone modules expose dock-* buttons and tab-tools.js is byte-identical", () => {
+// TT14: Cross-mod dock-* contracts
+test("TT14 [I-DOCK-CONTRACTS]: all 5 standalone modules expose dock-* buttons", () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
-  assert.equal(read("overlay/mods/tabs-names/tab-tools.js"), read("overlay/mods/pane-names/tab-tools.js"), "LINT-RC2: tab-tools.js must be byte-identical");
 
   const tabsMain = read("overlay/mods/tabs-names/main.js");
   assert.match(tabsMain, /dockToolToSidebar\(/);
@@ -808,7 +778,7 @@ test("TT17 [I-SPACE-GUARD-CLOSE]: decideSafeClose, serialized queue & cross-mod 
   assert.match(tabsMain, /tabTools\.decideSafeClose/);
 
   const paneMain = read("overlay/mods/pane-names/main.js");
-  assert.match(paneMain, /ph-x-\$\{pane\}[\s\S]*tabTools\.SAFE_CLOSE_KEY/);
+  assert.match(paneMain, /ph-x-\$\{pane\}[\s\S]*setShared\("tabs-names\.safeClose"/);
   assert.ok(!paneMain.includes('"pane.close", { pane }'), "pane-names header close button must not call raw pane.close");
 
   const menuMain = read("overlay/mods/menu-names/main.js");

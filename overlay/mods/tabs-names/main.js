@@ -4,7 +4,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, ScrollHandle } from "gpui-base";
 // names: appHome, readTextFile, focused, nextCommand and notify serve the Editor button and the key commands.
-import { appHome, readTextFile, focused, hc, nextCommand, notify, spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { focused, hc, nextCommand, notify, spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 // names: made-up tab names while shared `names.hidden` is on.
 import { draftState } from "./agent-draft.js";
@@ -12,7 +12,7 @@ import { isConfirmedShell } from "./agent-state.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 import { scrollLane } from "./scroll-lane.js";
-import { openOverlayAfterWebViewHide } from "./overlay-guard.js";
+import { openOverlayAfterWebViewHide } from "./overlay-gate.js";
 import * as dock from "./dock-core.js";
 
 
@@ -840,7 +840,6 @@ export default class Tabs extends View {
     const enabled = dock.layoutSlots(body);
     // names: the Power Tools panel has a Search child and Git in the Changes slot,
     // and Editor (with File Editor installed and a tab selected) toggles a pane left of Files.
-    const search = findNode(body, "search")?.content?.mod === "project-search";
     const hasSessions = findNode(body, "sessions")?.content?.mod === "session-manager";
     const hasPrompts = findNode(body, "prompts")?.content?.mod === "prompt-manager";
     const hasScheduler = findNode(body, "scheduler")?.content?.mod === "scheduler";

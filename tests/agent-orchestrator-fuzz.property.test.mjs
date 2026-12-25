@@ -38,7 +38,7 @@ const stubs = { herdr, "gpui-kit": kit, "gpui-base": kit, "fs/promises": fsp };
 const hooks = registerHooks({ resolve: (spec, ctx, next) => (stubs[spec] && ctx.parentURL?.includes("/overlay/") ? { url: url(stubs[spec]), shortCircuit: true } : next(spec, ctx)) });
 after(() => hooks.deregister());
 const { default: Orchestrator } = await import("../overlay/mods/agent-orchestrator/main.js");
-const { beforeRemoval, isWholeQueueStore } = await import("../overlay/mods/agent-orchestrator/queue-core.js");
+const { aheadOf, beforeRemoval, isWholeQueueStore } = await import("../overlay/mods/agent-orchestrator/queue-core.js");
 const { setupKey } = await import("../overlay/mods/agent-orchestrator/worktree-runs.js");
 
 const QUEUES = "/h/data/agent-orchestrator/queues.json", QOP = "agent-orchestrator.queue-op", LOCKS = "session-manager.restarting";
@@ -243,9 +243,9 @@ class World {
         if (wait) Object.assign(this.items.get(id), { wait: true, waitAt: 0 });
         return this.op({ kind: "enqueue", terminal: addr, text: `${c < 0.2 ? "- " : ""}do ${id}`, created: t?.created, wait });
       }
-      case "remove": if (item) { this.undo = { terminal: addr, items: [item], at: shown.indexOf(item), was: beforeRemoval(q) }; const k = known(item); if (k) Object.assign(k, { state: "removed", removedAt: this.now }); send({ kind: "remove", terminal: addr, itemId: item.id }); } return;
+      case "remove": if (item) { this.undo = { terminal: addr, items: [item], ahead: aheadOf(q, shown.indexOf(item)), was: beforeRemoval(q) }; const k = known(item); if (k) Object.assign(k, { state: "removed", removedAt: this.now }); send({ kind: "remove", terminal: addr, itemId: item.id }); } return;
       case "clear": if (shown.length) {
-        this.undo = { terminal: addr, items: [...shown], at: 0, was: beforeRemoval(q) };
+        this.undo = { terminal: addr, items: [...shown], ahead: aheadOf(q, 0), was: beforeRemoval(q) };
         for (const x of shown.map(known)) if (x) Object.assign(x, { state: "removed", removedAt: this.now });
         send({ kind: "clear", terminal: addr, ids: shown.map((x) => x.id) });
       } return;

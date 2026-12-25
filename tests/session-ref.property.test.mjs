@@ -2,13 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import {
-  buildSessionReference,
-  cleanRefTitle,
-  extractSessionIdFromArgv,
-  formatHerdrLocation,
-  resolveLiveSessionId,
-} from "../overlay/mods/session-manager/session-ref.js";
+import { buildSessionReference, cleanRefTitle, formatHerdrLocation } from "../overlay/mods/session-manager/session-text.js";
+import { extractSessionIdFromArgv, resolveLiveSessionId } from "../overlay/mods/session-manager/session-ref.js";
 
 test("SREF1: extractSessionIdFromArgv resolves all 5 CLIs including flags, .jsonl paths, and nested zsh -ilc", () => {
   assert.equal(extractSessionIdFromArgv(["agy", "--conversation", "a2f44f31-67e4-4fab-9cdd-a950da8c8b69"]), "a2f44f31-67e4-4fab-9cdd-a950da8c8b69");
@@ -61,12 +56,4 @@ test("SREF3: formatHerdrLocation & buildSessionReference handle local, remote, o
     cwd: "/proj/app",
   });
   assert.equal(offlineRef, "[Codex · 旧会话] session=01a26e93-88d7-76e2-a7d1-d87cf1285f7b cwd=/proj/app");
-});
-
-test("SREF4: session-ref.js stays byte-identical across all 3 mods", () => {
-  const mods = ["session-manager", "mark-agents-unread", "pane-names"];
-  const base = fs.readFileSync(path.resolve("overlay/mods", mods[0], "session-ref.js"), "utf8");
-  for (const m of mods.slice(1)) {
-    assert.equal(fs.readFileSync(path.resolve("overlay/mods", m, "session-ref.js"), "utf8"), base, `${m}/session-ref.js drifted`);
-  }
 });

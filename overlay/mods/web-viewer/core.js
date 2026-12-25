@@ -4,35 +4,7 @@
 // - Engine resolution matrix (native WKWebView -> terminal-browser -> external)
 // - URL / local HTML normalization and tab naming
 
-export const WEB_ENGINES = ["auto", "native", "terminal-browser", "external"];
 export const TOOLBAR_HEIGHT = 34;
-
-export function normalizeWebEngine(raw) {
-  const s = String(raw ?? "").trim().toLowerCase();
-  return WEB_ENGINES.includes(s) ? s : "auto";
-}
-
-export function resolveBuiltinWebEngine({
-  platform = "macos",
-  enginePref = "auto",
-  hasNativeWebView = false,
-  hasTerminalBrowser = false,
-} = {}) {
-  const pref = normalizeWebEngine(enginePref);
-  if (pref === "external") return "external";
-  if (pref === "terminal-browser") {
-    return hasTerminalBrowser ? "terminal-browser" : "external";
-  }
-  if (pref === "native") {
-    if (platform === "macos" && hasNativeWebView) return "web-viewer";
-    if (hasTerminalBrowser) return "terminal-browser";
-    return "external";
-  }
-  // "auto": prefer native macOS WKWebView (120 FPS) -> terminal-browser -> external
-  if (platform === "macos" && hasNativeWebView) return "web-viewer";
-  if (hasTerminalBrowser) return "terminal-browser";
-  return "external";
-}
 
 export function normalizeWebInput(raw, cwd = "") {
   const s = String(raw ?? "").trim();
@@ -160,30 +132,6 @@ export function estimateStageRect({
   };
 }
 
-// Formal CoreGraphics -> AppKit coordinate projection (mirrors herdr-webview.swift computePanelFrame)
-export function projectStageToAppKit({
-  herdrCgBounds,
-  stageRect,
-  primaryScreenHeight,
-} = {}) {
-  const bx = Number(herdrCgBounds?.x), by = Number(herdrCgBounds?.y);
-  const bw = Number(herdrCgBounds?.width), bh = Number(herdrCgBounds?.height);
-  const sh = Number(primaryScreenHeight);
-  if (![bx, by, bw, bh, sh].every(Number.isFinite) || bw <= 40 || bh <= 40 || sh <= 0) return null;
-  if (!stageRect || ![stageRect.x, stageRect.y, stageRect.w, stageRect.h, stageRect.vpW, stageRect.vpH].every(Number.isFinite)) return null;
-  if (stageRect.vpW <= 40 || stageRect.vpH <= 40 || stageRect.w <= 20 || stageRect.h <= 20) return null;
-
-  const sx = bw / stageRect.vpW;
-  const sy = bh / stageRect.vpH;
-  const cgX = bx + stageRect.x * sx;
-  const cgY = by + stageRect.y * sy;
-  const w = Math.max(40, Math.min(bw, stageRect.w * sx));
-  const h = Math.max(40, Math.min(bh, stageRect.h * sy));
-  const appKitY = sh - (cgY + h);
-  if (![cgX, appKitY, w, h].every(Number.isFinite)) return null;
-  return { x: Math.round(cgX), y: Math.round(appKitY), width: Math.round(w), height: Math.round(h) };
-}
-
 // Formal visibility state-machine invariant:
 // Live WKWebView is shown IF AND ONLY IF all host/tab/rect/modal preconditions hold.
 export function shouldShowLiveWebView({
@@ -268,23 +216,6 @@ export function resolveOwnPane({
   const inActiveSpace = Boolean(myTabId && (activeSp?.tabs ?? []).some((t) => t.id === myTabId));
   const isActiveTab = Boolean(myTabId && activeTab?.id === myTabId);
   return { paneId: boundPaneId, myTabId, inActiveSpace, isActiveTab };
-}
-
-// Formal macOS WindowServer Z-order invariant (mirrors herdr-webview.swift findHerdrWindow):
-// Given front-to-back layer-0 window IDs, panel is buried iff host is visible and panel is missing or behind host.
-export function isPanelBuriedBehindHost(layer0WindowIds = [], panelWinId = 0, hostWinId = 0) {
-  if (!Array.isArray(layer0WindowIds) || !hostWinId) return false;
-  const hostIdx = layer0WindowIds.indexOf(hostWinId);
-  if (hostIdx < 0) return false;
-  const panelIdx = panelWinId ? layer0WindowIds.indexOf(panelWinId) : -1;
-  return panelIdx < 0 || panelIdx > hostIdx;
-}
-
-// Formal macOS NSWindow.Level policy (mirrors herdr-webview.swift DOCKED_ACTIVE_LEVEL):
-// Level 1 (normal + 1) ONLY while Herdr is frontmost -> zero WindowServer flicker on toolbar clicks,
-// and strictly level 0 (.normal) whenever another app is frontmost -> never floats over other apps.
-export function desiredPanelWindowLevel({ hostAppActive = false, visible = false } = {}) {
-  return visible && hostAppActive ? 1 : 0;
 }
 
 // Retry policy for loopback `herdr-webview` daemon HTTP calls (twin guard for proxy HTTP 502/503/504).

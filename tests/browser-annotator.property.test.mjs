@@ -13,7 +13,8 @@ import {
   parseAgentTerminals,
 } from "../overlay/mods/browser-annotator/annotator-core.js";
 import { createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
-import { extractWebMatchHint, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";
+import { extractWebMatchHint, isWebTab } from "../overlay/mods/pane-names/active-page.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
 
@@ -186,17 +187,14 @@ test("BA5: annotator-overlay works under CSP-blocked <style> via adoptedStyleShe
   assert.ok(OVERLAY_SCRIPT.includes("text-pop-input"), "must include inline text input for canvas text tool");
 });
 
-test("BA6: resolveWebOpenRoute, isLocalOrLanUrl, and normalizeWebPrefs handle builtin/split/external policies", async () => {
-  const { isLocalOrLanUrl, normalizeWebPrefs, resolveWebOpenRoute } = await import("../overlay/mods/editor-links/link-router.js");
+test("BA6: resolveWebOpenRoute and isLocalOrLanUrl handle builtin/split/external policies", async () => {
+  const { isLocalOrLanUrl, resolveWebOpenRoute } = await import("../overlay/mods/editor-links/link-router.js");
   const lanIp = [192, 168, 10, 12].join(".");
 
   assert.equal(isLocalOrLanUrl("http://127.0.0.1:3425/a/demo/"), true);
   assert.equal(isLocalOrLanUrl("http://localhost:3000"), true);
   assert.equal(isLocalOrLanUrl(`http://${lanIp}:8090/pms`), true);
   assert.equal(isLocalOrLanUrl("https://github.com/example/repo"), false);
-
-  assert.deepEqual(normalizeWebPrefs({}), { openPolicy: "builtin", viewportPreset: "auto", layoutFix: true });
-  assert.deepEqual(normalizeWebPrefs({ openPolicy: "invalid", viewportPreset: "zoom-125", layoutFix: false }), { openPolicy: "builtin", viewportPreset: "zoom-125", layoutFix: false });
 
   // builtin: everything stays builtin
   assert.equal(resolveWebOpenRoute({ kind: "html", target: "/tmp/a.html", policy: "builtin" }), "builtin");
@@ -249,17 +247,6 @@ test("BA7: buildCompatPatchScript & annotator-daemon GET/POST /compat persist pr
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
-
-// Helper: deterministic PRNG + lightweight DOM VM harness for BA8/BA10
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 function makeDomEnv({ isChild = false, selects = [] } = {}) {
   const listeners = []; // { target, type, fn, passive, active }

@@ -271,7 +271,7 @@ test("Prompt Queue: a prompt deleted as it goes out is sent once, the person is 
   const op = (o) => { W.shared["agent-orchestrator.queue-op"] = [{ terminal: "t1", ...o }]; };
   op({ kind: "remove", itemId: item.id });
   await until(() => W.notes.some((n) => /来不及删了，这一条已经发出/.test(n.title)), "told");
-  op({ kind: "put-back", items: [item], at: 0, was: {} });
+  op({ kind: "put-back", items: [item], ahead: [], was: {} });
   await until(() => W.notes.some((n) => /没有放回/.test(n.title)), "told that it is not put back");
   await new Promise((r) => setTimeout(r, 1500));
   assert.deepEqual([person().got, queued()?.items ?? []], [["only once"], []]);
@@ -282,7 +282,7 @@ test("Prompt Queue: a prompt deleted as it goes out is sent once, the person is 
     enqueue(`held ${undo}`);
     await until(() => queued()?.inFlightItem, "on its way");
     const { dispatchedAt: _a, at: _b, ...held } = queued().inFlightItem;
-    W.shared["agent-orchestrator.queue-op"] = [{ kind: "remove", terminal: "t1", itemId: held.id }, ...(undo ? [{ kind: "put-back", terminal: "t1", items: [held], at: 0, was: {} }] : [])];
+    W.shared["agent-orchestrator.queue-op"] = [{ kind: "remove", terminal: "t1", itemId: held.id }, ...(undo ? [{ kind: "put-back", terminal: "t1", items: [held], ahead: [], was: {} }] : [])];
     await until(() => !queued()?.inFlight, "back");
     assert.deepEqual((queued()?.items ?? []).map((x) => x.text), undo ? ["held true"] : []);
     person({ status: "idle" });

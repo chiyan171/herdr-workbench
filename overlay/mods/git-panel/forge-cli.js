@@ -2,7 +2,8 @@
 import * as herdr from "herdr";
 import { appHome, exec, home } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
-import { fileExists, findNodeBin, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { fileExists, findNodeBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 import { askHelper } from "./pr-store.js";
 import { splitRepo } from "./review-core.js";
 const app = () => herdr.window?.();

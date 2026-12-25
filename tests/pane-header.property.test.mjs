@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { SAFE_CLOSE_KEY } from "../overlay/mods/pane-names/tab-tools.js";
+import { SAFE_CLOSE_KEY } from "../overlay/mods/tabs-names/tab-tools.js";
 import { mulberry32 } from "./fuzz-rng.mjs";
 
 const S = globalThis.__head = { shared: {}, runs: [], notes: [], D: {} }, realNow = Date.now, realFetch = globalThis.fetch;

@@ -21,11 +21,9 @@ import {
 import { scrollLane } from "./scroll-lane.js";
 import { hostTint } from "./host.js";
 import { base, tidyTitle } from "./row-label.js";
-import {
-  MACHINE_META_KEY, MUTED_AGENTS_KEY, canonMutedStore, classifySharedDefaultRisk, clearMutedAll,
-  filterMutedAgents, isAgentMuted, isSharedDefaultSession, normalizeMachineMetaMap,
-  normalizeMutedStore, toggleMutedAgent, toggleMutedMachine,
-} from "./machine-isolation-core.js";
+import { MACHINE_META_KEY, classifySharedDefaultRisk, isSharedDefaultSession, normalizeMachineMetaMap } from "./machine-meta.js";
+import { MUTED_AGENTS_KEY, isAgentMuted, normalizeMutedStore, toggleMutedMachine } from "./muted-agents.js";
+import { canonMutedStore, clearMutedAll, filterMutedAgents, toggleMutedAgent } from "./muted-edit.js";
 
 const MOD = "mark-agents-unread";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -561,7 +559,7 @@ export default class Agents extends View {
     const asked = pins.pending();
     // agents() may still include a previous foreground process after its shell returns.
     const all = terminals();
-    const restartingMap = shared("pane-names.restarting") ?? {};
+    const restartingMap = shared("session-manager.restarting") ?? {};
     const activeRestarts = new Set(
       Object.entries(restartingMap)
         .filter(([, meta]) => meta && Number(meta.expiresAt || 0) > now)

@@ -1,7 +1,8 @@
 // Gives a text to the agent in a terminal, or says why not. The same file is in agent-orchestrator, git-diff and git-panel (scripts/sync-shared.mjs).
 import { appHome, exec, home, window as app } from "herdr";
 import { mkdir, unlink, writeFile } from "fs/promises";
-import { findNodeBin, findToolBin } from "./platform-runtime.js";
+import { findNodeBin } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 
 const LONG = 8000; // Windows takes 32,767 characters for a whole command line, and a quote may take two of them
 

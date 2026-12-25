@@ -19,12 +19,17 @@ import { mkdir, unlink, writeFile } from "fs/promises";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
 import { draftState } from "./agent-draft.js";
 import * as alias from "./alias.js";
-import * as tabTools from "./tab-tools.js";
-import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, openExternalTarget, psQuote } from "./platform-runtime.js";
+import { path as aliasPath } from "./alias-path.js";
+import { activeHtmlForTab, activeWebUrlForTab, computeRelativePath, extractWebMatchHint, isWebTab } from "./active-page.js";
+import { daemonFetch } from "./daemon-fetch.js";
+import { findNodeBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { normSlash } from "./paths.js";
+import { openExternalTarget } from "./open-external.js";
 import {
   buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
 } from "./restart-ui.js";
-import { buildSessionReference, extractSessionIdFromArgv, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
+import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
+import { extractSessionIdFromArgv, resolveLiveSessionId } from "./session-ref.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const SH_RESTARTING = "session-manager.restarting";
@@ -66,21 +71,6 @@ const COMPACT_PRESETS = [
   { id: "queue", label: "完成后自动压缩（入队）", focus: "", forceQueue: true, hint: "队首入队" },
 ];
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
-function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
-  const clean = {};
-  if (init?.method) clean.method = String(init.method);
-  if (init?.headers && typeof init.headers === "object") {
-    const h = {};
-    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
-    clean.headers = h;
-  }
-  if (init?.body !== undefined) clean.body = init.body;
-  const req = fetch(url, clean);
-  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
-  if (!sleeper || !(ms > 0)) return req;
-  req.catch(() => {});
-  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
-}
 
 // names: where the layout puts the header, for the side-button target below. Match the first
 // visible tab frame, including the active child of a stack.
@@ -311,7 +301,6 @@ export default class Pane extends View {
     if (!agent) return null;
 
     const exactSid = extractSessionIdFromArgv(fgArgv)
-      || this._exactSessionIdForTerminal(addr)
       || resolveLiveSessionId(term);
     if (!exactSid && requestedMode !== "fresh") return null;
 
@@ -412,17 +401,6 @@ export default class Pane extends View {
       newTerminal: newTerminal || null,
       reason: reason || "",
     });
-  }
-
-  _exactSessionIdForTerminal(addr) {
-    try {
-      const liveInfo = shared("session-manager.live");
-      const pinned = liveInfo?.pinnedLinks;
-      if (pinned && typeof pinned === "object" && typeof pinned[addr] === "string") {
-        return pinned[addr];
-      }
-    } catch {}
-    return "";
   }
 
   _paneCopyInfo(paneObj, spaceObj) {
@@ -784,14 +762,13 @@ export default class Pane extends View {
       let releaseReason = "";
       let handedOver = false;
       try {
-        // Stage 1: in-memory QuickJS preflight plus one screen read when exactSessionId/fresh/shell-reset is confirmed,
+        // Stage 1: in-memory QuickJS preflight plus one screen read when fresh/shell-reset is confirmed,
         // otherwise warm session-daemon `preflight` (what it would cut short or lose).
         const pre = await this._askAboutDraft(this._inMemoryRestartPreflight(paneObj, spaceObj, requestedMode, machineConnected), cx)
           ?? await this._runRestartWorker("preflight", {
             address: addr,
             machineConnected,
             requestedMode,
-            exactSessionId: this._exactSessionIdForTerminal(addr),
             cwd: paneObj.cwd || spaceObj?.folder || "",
           }, isRemote ? 25000 : 10000, cx);
 
@@ -1060,7 +1037,7 @@ export default class Pane extends View {
       notify({ title: "已复制绝对路径", body: html.path, level: "info", timeout: 2000 });
       return;
     }
-    const rel = tabTools.computeRelativePath(html.path, space?.folder || focused()?.cwd || "");
+    const rel = computeRelativePath(html.path, space?.folder || focused()?.cwd || "");
     if (rel) {
       cx.write_to_clipboard(rel);
       notify({ title: "已复制相对路径", body: rel, level: "info", timeout: 2000 });
@@ -1117,7 +1094,7 @@ export default class Pane extends View {
     if (nextOn) this.annotatorOpenTabs.add(tabId);
     else this.annotatorOpenTabs.delete(tabId);
     cx.notify();
-    const { urlMatch, titleMatch } = tabTools.extractWebMatchHint(paneHtml, [paneObj], tabObj, paneWebUrl);
+    const { urlMatch, titleMatch } = extractWebMatchHint(paneHtml, [paneObj], tabObj, paneWebUrl);
     cx.spawn(async (cx) => {
       try {
         const st = await this.ensureAnnotatorDaemon(cx);
@@ -1239,16 +1216,16 @@ export default class Pane extends View {
     const hidden = shared("names.hidden") === true;
     const name = !hidden || !p.terminal ? real : p.name ? alias.label(p.name, p.program?.name) : p.program?.name || "terminal";
     const tabObj = space?.tabs?.find((c) => c.id === p.tab) ?? null;
-    const where = hidden ? alias.path(p.cwd, home(), space?.name) : folder(p.cwd);
+    const where = hidden ? aliasPath(p.cwd, home(), space?.name) : folder(p.cwd);
     const branch = hidden ? alias.branch(p.branch) : p.branch;
     const bottom = paneFrame(layout())?.header?.position === "bottom";
     const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
     const st = p.status;
     const fileTabs = shared("herdr.fileTabs");
     const webTabs = shared("herdr.webTabs");
-    const paneHtml = !p.mod ? tabTools.activeHtmlForTab(fileTabs, p.tab) : null;
-    const paneWebUrl = !p.mod && !paneHtml ? tabTools.activeWebUrlForTab(webTabs, p.tab, [p], tabObj) : null;
-    const isWeb = !p.mod && (Boolean(paneHtml) || Boolean(paneWebUrl) || tabTools.isWebTab(p.tab, [p], fileTabs, tabObj, webTabs));
+    const paneHtml = !p.mod ? activeHtmlForTab(fileTabs, p.tab) : null;
+    const paneWebUrl = !p.mod && !paneHtml ? activeWebUrlForTab(webTabs, p.tab, [p], tabObj) : null;
+    const isWeb = !p.mod && (Boolean(paneHtml) || Boolean(paneWebUrl) || isWebTab(p.tab, [p], fileTabs, tabObj, webTabs));
     if (isWeb && !this._annAutoStarted && !checking()) {
       this._annAutoStarted = true;
       cx.spawn(async (cx) => { await cx.sleep(0); await this.ensureAnnotatorDaemon(cx); });
@@ -1402,6 +1379,6 @@ export default class Pane extends View {
       .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }, "向右分屏"))
       .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }, "向下分屏"))
       .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }, p.zoomed ? "退出全屏" : "放大当前窗格"))
-      .child(this.button(t, `ph-x-${pane}`, "close", () => setShared(tabTools.SAFE_CLOSE_KEY, { kind: "pane", paneId: pane, at: Date.now() }), null, "关闭窗格"));
+      .child(this.button(t, `ph-x-${pane}`, "close", () => setShared("tabs-names.safeClose", { kind: "pane", paneId: pane, at: Date.now() }), null, "关闭窗格"));
   }
 }

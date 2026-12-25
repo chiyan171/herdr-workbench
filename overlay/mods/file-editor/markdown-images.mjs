@@ -181,7 +181,3 @@ export function scanMarkdownBlocks(display, { allowImages = true, allowMermaid =
   appendText(start, display.length);
   return blocks;
 }
-
-export function scanMarkdownImages(display, opts) {
-  return scanMarkdownBlocks(display, opts);
-}

@@ -2,8 +2,9 @@
 // this machine has it, the Python search used without ripgrep, and the Node one used on Windows.
 // Each has to find the same, so a machine without ripgrep never changes other files than one with it.
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -93,7 +94,7 @@ const engines = {
   node: async (root, o) => {
     const PATH = process.env.PATH;
     process.env.PATH = bin;
-    try { return search.parse(runSearch(root, search.MOST, 3000000, search.args(o)).stdout, search.plain(o)); }
+    try { return search.parse((await runSearch(root, search.MOST, 3000000, search.args(o))).stdout, search.plain(o)); }
     finally { process.env.PATH = PATH; }
   },
   ...(PATHS.ripgrep && { ripgrep: (root, o) => { W.path = PATHS.ripgrep; return ops.find(root, null, o, null, ops.token()); } }),
@@ -374,4 +375,26 @@ test("SD2: the key goes back to Files, and Search leaves a wide tab that covers 
     assert.deepEqual([await app.act("project-search.toggle"), app.wide(), app.tab()], [null, "wide-search", "files"]);
     assert.deepEqual([await app.act("project-search.toggle"), app.wide(), app.tab()], [null, "wide-files", "files"]);
   } finally { W.app = null; }
+});
+
+// What a script prints to a reader that begins late, so the pipe is full by then.
+async function readLate(script, args) {
+  const child = spawn(process.execPath, [path.join(import.meta.dirname, "../overlay/mods", script), ...args], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((r) => setTimeout(r, 700));
+  let out = "";
+  for await (const piece of child.stdout.setEncoding("utf8")) out += piece;
+  return out;
+}
+
+test("SR-PIPE: an answer longer than a pipe holds arrives whole", async () => {
+  const root = project(Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`f${i}.txt`, `needle ${"x".repeat(2000)}\n`])));
+  const found = search.parse(await readLate("project-search/search-files.mjs", [root, "2000", "3000000", ...search.args({ ...O, query: "needle" })]), true);
+  assert.equal(found.count, 300);
+  const text = "é".repeat(400000);
+  const server = http.createServer((_req, res) => res.end(text)).listen(0, "127.0.0.1");
+  await new Promise((r) => server.once("listening", r));
+  try {
+    const got = await readLate("file-editor/win-loopback-rpc.mjs", [JSON.stringify({ port: server.address().port, path: "/" })]);
+    assert.equal(JSON.parse(got).text, text);
+  } finally { server.close(); }
 });

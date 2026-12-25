@@ -5,15 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   OPEN_OVERLAYS_KEY,
-  activeOverlayIds,
   enterOverlay,
-  hasActiveOverlay,
   leaveOverlay,
-  modsBeside,
-  placeOverlay,
   withOverlayClosed,
   withOverlayOpen,
 } from "../overlay/mods/web-viewer/overlay-guard.js";
+import { activeOverlayIds, hasActiveOverlay, modsBeside } from "../overlay/mods/web-viewer/web-panel-guard.js";
+import { placeOverlay } from "../overlay/mods/git-panel/overlay-place.js";
 import { shouldCaptureOverlayBackdrop as shouldCaptureWv, shouldShowLiveWebView } from "../overlay/mods/web-viewer/core.js";
 import { shouldCaptureOverlayBackdrop as shouldCaptureFe, shouldShowEmbeddedWebView } from "../overlay/mods/file-editor/workspace-core.js";
 
