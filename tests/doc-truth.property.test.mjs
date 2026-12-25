@@ -66,3 +66,23 @@ test("DOC3: the lint fails on a doc citing a missing check, a wrong mod count, o
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("DOC4: whatever number or check a doc claims, wherever and next to whatever, the lint names it when it is not so, and nothing else", (t) => {
+  const SEED = 0xd4, rnd = makeRng(SEED), int = (n) => Math.floor(rnd() * n), tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-doc4-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  fs.cpSync(path.join(ROOT, "scripts"), path.join(tmp, "scripts"), { recursive: true });
+  for (const dir of ["overlay", "tests"]) fs.symlinkSync(path.join(ROOT, dir), path.join(tmp, dir), "dir");
+  const mods = fs.readdirSync(path.join(ROOT, "overlay/mods"), { withFileTypes: true }).filter((e) => e.isDirectory()).length, prose = () => Array.from({ length: int(6) }, () => ["Text.", "", "# 标题", "- 1 个", "see FW2 later"][int(5)]);
+  for (let i = 0; i < 4; i++) {
+    const claims = i === 0 ? mods : mods + (rnd() < 0.5 ? 1 + int(50) : -1 - int(mods - 1)), count = i === 1 || i === 3 ? 1 + int(900) : 0, ghosts = Array.from({ length: i && int(4) }, () => `LINT-GHOST-${1 + int(99)}`), doc = ["AGENTS.md", "README.md"][int(2)];
+    const lines = { "README.md": [...prose(), `共 ${claims} 个 Mod。`, ...prose(), ...(count ? [`全部 ${count} 项通过`] : []), ...prose()], "AGENTS.md": [...prose(), "Never regress LINT-PERF-1..5.", ...prose()] };
+    lines[doc].splice(int(lines[doc].length), 0, ...ghosts.map((g) => `It holds by ${g}.`));
+    for (const [name, text] of Object.entries(lines)) fs.writeFileSync(path.join(tmp, name), text.join("\n"));
+    let said = ""; try { execFileSync(process.execPath, [path.join(tmp, "scripts/lint-invariants.mjs")], { stdio: "pipe" }); } catch (e) { said = String(e.stderr); }
+    const found = said.split("\n").filter((l) => l.includes("LINT-DOC-2")), what = `seed ${SEED}, case ${i}: ${JSON.stringify(lines)}\n${found.join("\n")}`;
+    assert.equal(found.length, new Set(ghosts).size + (claims !== mods) + (count > 0), what);
+    for (const g of ghosts) assert.ok(found.some((l) => l.includes(`${doc} cites ${g},`)), `${what}\n${g}`);
+    if (claims !== mods) assert.ok(found.some((l) => l.includes(`README says ${claims} mods`)), what);
+    if (count) assert.ok(found.some((l) => l.includes("hardcodes a test count")), what);
+  }
+});

@@ -555,24 +555,23 @@ test("PW24: news longer than a command line arrives whole, and no file of it sta
 });
 
 test("PW25: whatever comes between, each comment made while it is watched is told once, none after it was stopped, and a send that failed says why", { skip: NO_SH }, async (t) => {
-  const SEED = 0x9025, rnd = mulberry32(SEED), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)], id = encodeURIComponent("github:o/r:7"), seen = {};
+  const SEED = 0x9025, rnd = mulberry32(SEED), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)], id = encodeURIComponent("github:o/r:7");
   for (let round = 0; round < 3; round++) {
     t.mock.timers.reset();
     const b = await box(t), log = [], owed = [];
     let on = true, n = 0;
     await b.watch();
     // Asked for and stopped in one breath: the last word counts.
-    const words = async () => {
+    const words = async (end) => {
       const last = [];
-      for (let i = 1 + int(4); i; i--) { on = rnd() < 0.5; last.push(on ? b.watch() : b.req("/watches/stop", { id })); log.push(on ? "start" : "stop"); await b.req("/health"); }
+      for (let i = 1 + int(4) + (end === undefined ? 0 : 1); i; i--) { on = i > 1 || end === undefined ? rnd() < 0.5 || i === 2 && end === false : end; last.push(on ? b.watch() : b.req("/watches/stop", { id })); log.push(on ? "start" : "stop"); await b.req("/health"); }
       await Promise.all(last);
       assert.deepEqual([Boolean(await b.one()), fs.readdirSync(path.join(b.dataRoot, "watches")).length], [on, on ? 1 : 0], `seed ${SEED}, round ${round}, ${log}: watched`);
-      if (last.length > 1 || !on) seen.words = (seen.words ?? 0) + 1;
     };
     const comment = () => { b.comment(++n); if (on) owed.push(`comment ${n}`); return n; };
-    for (let step = 0; step < 6; step++) {
-      const what = pick(["comment", "refused", "refused", "restart", "ahead", "words", "busy"]);
-      log.push(what); seen[what] = (seen[what] ?? 0) + 1;
+    const steps = ["comment", "refused", "restart", "ahead", "words", "busy"].map((x) => [rnd(), x]).sort((x, y) => x[0] - y[0]);
+    for (const [step, [, what]] of steps.entries()) {
+      log.push(what);
       if (what === "words") { await words(); if (on) await b.later(16); }
       if (what === "comment") comment();
       if (what === "refused" && on) {
@@ -595,6 +594,7 @@ test("PW25: whatever comes between, each comment made while it is watched is tol
         b.forge.mode = ""; b.set({});
         t.mock.timers.setTime(b.now -= days * MIN);
         await b.later(0.1);
+        if (on) comment();
       }
       if (what === "busy") { b.is("working"); comment(); await b.later(16); b.is("idle"); }
       if (rnd() < 0.4) await b.later(16);
@@ -605,9 +605,9 @@ test("PW25: whatever comes between, each comment made while it is watched is tol
     // Stopped and asked for again, it begins with what is new then.
     if (!log.includes("stop")) assert.deepEqual(times, want, `seed ${SEED}, round ${round}, ${log}: how often each was told\n${told}`);
     else assert.ok(times.every((x, i) => x <= want[i]), `seed ${SEED}, round ${round}, ${log}: told ${times}, made while it was watched ${want}`);
+    for (const last of [false, true, false]) await words(last);
     await b.daemon.close();
   }
-  for (const k of ["words", "refused", "ahead"]) assert.ok(seen[k] > 0, `${k}: ${JSON.stringify(seen)}`);
 });
 
 test("PW26: news of any length and with any text arrive whole, by a short command line, and leave no file", { skip: NO_SH }, async (t) => {

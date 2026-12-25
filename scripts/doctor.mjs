@@ -148,6 +148,7 @@ export async function runDoctor({
   }
 
   // Check installed overlay state
+  const installer = platform === "win32" ? "powershell -ExecutionPolicy Bypass -File .\\install.ps1" : "bash install.sh";
   const modsDir = path.join(targetDir, "mods");
   const modCount = fs.existsSync(modsDir)
     ? fs.readdirSync(modsDir).filter((d) => { try { return fs.statSync(path.join(modsDir, d)).isDirectory(); } catch { return false; } }).length
@@ -158,7 +159,7 @@ export async function runDoctor({
     level: "recommended",
     status: modCount >= 20 && layoutOk ? "ok" : "warn",
     detail: `${modCount} mod(s) in ${targetDir}, layout=${layoutOk ? "present" : "missing"}`,
-    fix: modCount >= 20 && layoutOk ? null : (platform === "win32" ? "powershell -ExecutionPolicy Bypass -File .\\install.ps1" : "bash install.sh"),
+    fix: modCount >= 20 && layoutOk ? null : installer,
   });
 
   const webPrefsPath = path.join(targetDir, "data", "browser-annotator", "web-prefs.json");
@@ -200,7 +201,7 @@ export async function runDoctor({
       detail: hasVer
         ? `${rawVer} (tested: >=${TESTED_HERDR_MIN} <${TESTED_HERDR_MAX_EXCL})`
         : "could not parse herdr-app --version",
-      fix: inRange ? null : "Herdr upgraded outside tested 0.1.x range; run 'bash install.sh' and check all mods via 'herdr-app check'.",
+      fix: inRange ? null : `Herdr upgraded outside tested 0.1.x range; run '${installer}' and check all mods via 'herdr-app check'.`,
     });
   }
 
