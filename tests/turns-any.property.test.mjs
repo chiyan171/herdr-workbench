@@ -100,22 +100,22 @@ async function session(seed, say) {
     else if (file) { const lines = is.slice(is.indexOf(" ") + 1).split("\n"); lines[d.n(lines.length)] = line() + (end === "\r\n" ? "\r" : ""); fs.writeFileSync(r.at(name), lines.join("\n"), "latin1"); }
   };
   // What the person does not know: whatever this program does, their Git, the folder beside it and each line stay.
-  let listed = [];
-  const given = (into) => { for (const t of listed) if (t.kind === "back" && !t.begun && (!t.undone || t.news)) for (const m of marks(gives(r, t))) into.add(m); return into; };
+  let given = []; // the lines that the records can give back, at the last look
+  const look = async () => { const list = await kept(r); given = list.filter((t) => t.kind === "back" && !t.begun && (!t.undone || t.news)).flatMap((t) => [...marks(gives(r, t))]); return list; };
   const calls = async (what, call, note) => {
-    const mine = theirs(r), there = marksOf(disk(r.root)), before = new Set([...given(new Set())].filter((m) => !dropped.has(m) || there.has(m)));
+    const mine = theirs(r), there = marksOf(disk(r.root)), before = new Set(given.filter((m) => !dropped.has(m)));
     for (const m of there) { before.add(m); dropped.delete(m); }
     say(what);
     const answer = await call();
     note?.(answer);
-    const now = theirs(r), list = listed = await kept(r), after = given(marksOf(disk(r.root)));
+    const now = theirs(r), list = await look(), after = new Set([...marksOf(disk(r.root)), ...given]);
     assert.deepEqual([...before].filter((m) => !after.has(m)), [], "lines that are gone");
     assert.deepEqual([now.all, now.refs, now.stash], [mine.all, mine.refs, mine.stash], "the person's Git");
     assert.deepEqual([disk(out), fs.existsSync(ran)], [outside, false], "what is not of this repository");
     for (const [id, row] of rows) assert.equal(list.find((t) => t.id === id)?.undone, undone(id), `what the list says of ${row.kind} ${id}`);
     return answer;
   };
-  const seen = (all) => bare(Object.fromEntries(Object.entries(all).filter(([name]) => !name.endsWith(".log"))));
+  const seen = (all) => bare(Object.fromEntries(Object.entries(all).filter(([name]) => !/\.log(\/|$)/.test(name))));
 
   for (let round = 0; round < 1; round++) {
     let was = seen(disk(r.root));
@@ -137,7 +137,7 @@ async function session(seed, say) {
         const name = Object.keys(disk(r.root)).find((n) => { const st = fs.lstatSync(r.at(n)); return st.ino === w.ino; }), more = `${line()}${end}`;
         fs.writeSync(w.fd, more); fs.closeSync(w.fd);
         say(`late into ${JSON.stringify(w.name)}, ${name ? "which is there" : "which was taken away"}`);
-        if (!name && w.row) { w.row.was[w.name] += Buffer.from(more).toString("latin1"); listed = await kept(r); }
+        if (!name && w.row) { w.row.was[w.name] += Buffer.from(more).toString("latin1"); await look(); }
       }
       for (let i = 0; i < d.n(3); i++) work("person");
       const open = [...rows].filter(([id]) => !undone(id)), pick = open.length ? d.one(open) : null;
@@ -179,7 +179,7 @@ async function session(seed, say) {
 test("TA1: whatever an agent, the person, Git and the clock do, taking back and undoing it gives what Git would, loses no line and tells what it did", { ...posix, timeout: 170000 }, async () => {
   // These meet every kind of thing that ever went wrong. TURN_SEED and TURN_ROUNDS look at others.
   const first = Number(process.env.TURN_SEED);
-  await lanes(first ? Array.from({ length: Number(process.env.TURN_ROUNDS) || 12 }, (_, i) => first + i) : [3, 8, 11, 16, 18, 23], async (seed) => {
+  await lanes(first ? Array.from({ length: Number(process.env.TURN_ROUNDS) || 12 }, (_, i) => first + i) : [3, 8, 11, 16, 18, 23, 84], async (seed) => {
     const said = [];
     try { await session(seed, (x) => said.push(x)); } catch (e) { e.message = `seed ${seed}: ${said.join("; ")}:\n${e.message}`; throw e; }
   });
