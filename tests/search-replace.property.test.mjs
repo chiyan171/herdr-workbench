@@ -293,6 +293,49 @@ for (const git of [true, false]) {
   });
 }
 
+test("SR9: over a line that drops at random, a file is only called untouched when it is, and Undo brings every byte back, however often it is cut off", posix, async () => {
+  for (const seed of [1, 2]) {
+    const g = rnd(seed), files = {};
+    // What becomes of a write goes by the name (see `hc` above).
+    const count = 4, FATES = ["ok", "lost", "never", "half"];
+    for (let i = 0; i < count; i++) files[`${i < 3 ? FATES[i + 1] : g.pick(FATES)}-${i} ${oddName(g).replaceAll("\u0301", "")}.txt`] = `needle ${g.pick(BITS)}\r\nend ${i}`;
+    const root = project(files), now = () => readAll(root, files);
+    const found = await engines.python(root, { ...O, query: "needle", replacing: true, to: "PIN" });
+    assert.equal(found.files.length, count, `seed ${seed}`);
+    const reads = {};
+    W.line = "bad";
+    // Some can be read again after the write, and some can't.
+    const blind = new Set(Object.keys(files).filter(() => g.int(2)));
+    W.down = (name) => { reads[name] = (reads[name] ?? 0) + 1; return reads[name] > 1 && blind.has(name); };
+    try {
+      const done = await ops.replace(root, "box", plan(found)), disk = now();
+      const told = { changed: done.changed.map((f) => f.path), unsure: done.unsure.map((f) => f.path), missed: done.missed.map((f) => f.path) };
+      const at = `seed ${seed}: ${JSON.stringify(told)}`;
+      assert.deepEqual(Object.values(told).flat().sort(), Object.keys(files).sort(), `${at}: each file is told of once`);
+      for (const f of told.missed) assert.equal(disk[f], files[f], `${at}: ${f} was called untouched`);
+      for (const f of told.changed) assert.equal(disk[f], files[f].replace("needle", "PIN"), `${at}: ${f} was called replaced`);
+      for (const f of Object.keys(files)) if (disk[f] !== files[f]) assert.ok(!told.missed.includes(f), `${at}: ${f} was written`);
+
+      // The undo is cut off as well, twice; what may not be back stays in what can be undone.
+      let left = [...done.changed, ...done.unsure];
+      const why = [...done.unsure, ...done.missed];
+      for (const line of ["bad", "away"]) {
+        W.line = line; for (const k of Object.keys(reads)) delete reads[k];
+        const undo = await ops.restore("box", left);
+        why.push(...undo.unsure, ...undo.missed);
+        ({ left } = undo);
+        const kept = now();
+        for (const f of Object.keys(files)) if (kept[f] !== files[f]) assert.ok(left.some((x) => x.path === f), `${at}: ${f} is not back and can't be undone any more`);
+      }
+      for (const w of why) assert.doesNotMatch(w.why, /[{}]|"error"/, `seed ${seed}: the reason is raw JSON`);
+      W.line = W.down = null;
+      const undo = await ops.restore("box", left);
+      assert.deepEqual([undo.missed, undo.unsure, undo.left], [[], [], []], at);
+      assert.deepEqual(now(), files, `seed ${seed}: undone`);
+    } finally { W.line = W.down = null; }
+  }
+});
+
 test("SR10: over SSH, undo puts a file back whatever length the replace gave it", posix, async () => {
   for (const seed of [1, 2, 3]) {
     const g = rnd(seed), hits = 20 + g.int(200), to = "P".repeat(200 + g.int(3000));

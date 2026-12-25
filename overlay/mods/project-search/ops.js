@@ -273,12 +273,13 @@ export async function restore(on, files, tick) {
     tick?.(i + 1);
     let failed = await put(f.abs, on, f.after, f.before, "changed since the replace");
     // A write cut off halfway left only the start of a text.
-    if (failed && f.unsure && typeof failed.now === "string" && [f.after, f.before].some((text) => text.startsWith(failed.now))) {
+    const part = () => f.unsure && typeof failed.now === "string" && [f.after, f.before].some((text) => text.startsWith(failed.now));
+    if (failed && part()) {
       failed = await put(f.abs, on, failed.now, f.before, "changed since the replace");
     }
     if (!failed) { restored++; continue; }
     (failed.unsure ? unsure : missed).push({ path: f.path, why: failed.why });
-    if (failed.unsure || failed.now === undefined || failed.now === f.after) left.push({ ...f, unsure: f.unsure || failed.unsure });
+    if (failed.unsure || failed.now === undefined || failed.now === f.after || part()) left.push({ ...f, unsure: f.unsure || failed.unsure });
   }
   return { restored, missed, unsure, left };
 }
