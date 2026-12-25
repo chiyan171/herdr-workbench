@@ -3,7 +3,8 @@
 // then hc's own variables in its environment name the terminal (not on Windows, where they can't be read).
 
 import { exec, terminals, window } from "herdr";
-import { isWinPlatform, pathBase } from "./platform-runtime.js";
+import { isWinPlatform } from "./platform-runtime.js";
+import { pathBase } from "./paths.js";
 
 // For macOS and Linux, here and over SSH. Its argument is the process of one of the terminals: its parent is the core that holds them.
 export const UNIX = `PATH="$PATH:/usr/sbin:/sbin"

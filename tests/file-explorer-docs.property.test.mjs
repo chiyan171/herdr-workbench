@@ -18,10 +18,7 @@ import {
   STALE_TTL_MS,
   docCategory,
   parseDocList,
-  countByCategory,
   sortComparator,
-  filterAndScoreDocs,
-  buildDocRows,
   formatSize,
   formatRelativeTime,
   toggleFav,
@@ -43,16 +40,9 @@ import {
   rowMeta,
   shouldRefreshIndex,
 } from "../overlay/mods/file-explorer/docs.js";
-import { indexDirectoryAsync, indexDirectorySync } from "../overlay/mods/file-explorer/doc-index.mjs";
-import {
-  DOCVIEW_EXT as CORE_DOCVIEW_EXT,
-  FAST_SHEETS,
-  LEGACY_SHEETS,
-  DELIMITED,
-  FAST_DOCS,
-  LEGACY_OFFICE,
-  IMAGES,
-} from "../overlay/mods/docview/core.js";
+import { indexDirectoryAsync } from "../overlay/mods/file-explorer/doc-index.mjs";
+import { DOCVIEW_EXT as CORE_DOCVIEW_EXT } from "../overlay/mods/file-editor/link-target.js";
+import { FAST_SHEETS, LEGACY_SHEETS, DELIMITED, FAST_DOCS, LEGACY_OFFICE, IMAGES } from "../overlay/mods/docview/core.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -91,7 +81,7 @@ test("D1 [I1]: docCategory is total & pairwise disjoint across all 6 categories 
 });
 
 // I2: Conservation invariant + fav/recent intersection prevents stale deleted-file counts
-test("D2 [I2]: countByCategory satisfies conservation and intersects favSet/recentList with existing docs", () => {
+test("D2 [I2]: computeViewCounts satisfies conservation and intersects favList/recentList with existing docs", () => {
   const exts = ["md", "docx", "pptx", "xlsx", "csv", "html", "pdf", "png", "svg", "heic", "js", "py"];
   let seed = 42;
   const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 0x100000000);
@@ -101,22 +91,23 @@ test("D2 [I2]: countByCategory satisfies conservation and intersects favSet/rece
     lines.push(`${1700000000 + i}\t${i * 100}\t./dir${i % 13}/file_${i}.${ext}`);
   }
   const { items } = parseDocList(lines.join("\0"));
-  // Include deleted ghost paths in favSet & recentList — must NOT inflate counts!
-  const favSet = new Set([items[0].path, items[1].path, "deleted/ghost.md", "gone/old.xlsx"]);
+  // Include deleted ghost paths in favList & recentList — must NOT inflate counts!
+  const index = buildIndexFromItems(items);
+  const favList = [items[0].path, items[1].path, "deleted/ghost.md", "gone/old.xlsx"];
   const recentList = [{ path: items[2].path, at: 500 }, { path: "deleted/ghost.pdf", at: 900 }];
-  const counts = countByCategory(items, { favSet, recentList });
+  const counts = computeViewCounts(index, { favList, recentList });
   assert.equal(counts.all, items.length);
   assert.equal(counts.md + counts.office + counts.sheet + counts.html + counts.pdf + counts.image, counts.all);
   assert.equal(counts.fav, 2, "deleted favs must not inflate fav count");
   assert.equal(counts.recent, 1, "deleted recents must not inflate recent count");
 
   // Empty recentList falls back to min(items.length, RECENT_FALLBACK_LIMIT)
-  const fallbackCounts = countByCategory(items, { favSet: new Set(), recentList: [] });
+  const fallbackCounts = computeViewCounts(index, { favList: [], recentList: [] });
   assert.equal(fallbackCounts.recent, Math.min(items.length, RECENT_FALLBACK_LIMIT));
 });
 
 // I3 & I9: NUL-delimited metadata parsing with special characters + unique virtual list keys
-test("D3 [I3/I9]: parseDocList handles NUL records with CJK/spaces/quotes/newlines and buildDocRows guarantees unique keys", () => {
+test("D3 [I3/I9]: parseDocList handles NUL records with CJK/spaces/quotes/newlines and buildDocRowPlan guarantees unique keys", () => {
   const special = [
     "1765000100\t4096\t./notes/设计 方案 (v2).md",
     "1765000100\t4096\t././notes/设计 方案 (v2).md", // duplicate
@@ -135,13 +126,9 @@ test("D3 [I3/I9]: parseDocList handles NUL records with CJK/spaces/quotes/newlin
   assert.ok(items.some((x) => x.path === "outputs/line1\nline2.html"));
 
   for (const category of ["all", "fav", "recent", "md", "sheet"]) {
-    const rows = buildDocRows(items, {
-      category,
-      favSet: new Set([xl.path]),
-      recentList: [{ path: xl.path, at: 1000 }],
-      collapsed: new Set(["md"]),
-    });
-    const keys = rows.map((r) => r.key);
+    const index = buildIndexFromItems(items);
+    const plan = buildDocRowPlan(index, { category, favList: [xl.path], recentList: [{ path: xl.path, at: 1000 }] });
+    const keys = Array.from(plan.codes, (c) => rowKey(index, c));
     assert.equal(new Set(keys).size, keys.length, `duplicate keys in category=${category}`);
   }
 });
@@ -192,7 +179,7 @@ test("D5 [I5]: every extension in DOC_CATEGORIES has an explicit working opener 
         assert.ok(SOURCE_EDITABLE_EXT.test(sample), `html ext .${ext} must allow Open Source in Editor`);
       } else {
         assert.ok(DOCVIEW_EXT.test(sample), `${cat.id} ext .${ext} must route to docview`);
-        assert.ok(docviewHandled(ext), `${cat.id} ext .${ext} must be handled in docview/engine.js (no Binary fallback!)`);
+        assert.ok(docviewHandled(ext), `${cat.id} ext .${ext} must be handled in docview-engine.js (no Binary fallback!)`);
       }
     }
   }
@@ -259,9 +246,9 @@ test("D7 [Perf]: 8,000-doc sort+filter < 40 ms and synthetic multi-dir workspace
   assert.equal(items.length, 8000);
 
   const t0 = performance.now();
-  const rows = buildDocRows(items, { category: "all", query: "report_77", sortBy: "mtime", sortDir: "desc" });
+  const plan = buildDocRowPlan(buildIndexFromItems(items), { category: "all", query: "report_77", sortBy: "mtime", sortDir: "desc" });
   const dt = performance.now() - t0;
-  assert.ok(rows.length > 0);
+  assert.ok(plan.codes.length > 0);
   assert.ok(dt < 40, `8,000-doc filter+sort took ${dt.toFixed(1)} ms (limit 40 ms)`);
 
   // Synthetic workspace with 300 documents across 10 nested directories
@@ -373,11 +360,6 @@ test("D9 [I11/I12]: doc-index.mjs writes atomic v2 cache and buildDocRowPlan swi
         assert.ok(m.type === "group" || (m.type === "file" && m.name.length > 0));
       }
     }
-
-    // In-process indexDirectorySync matches buildIndexFromItems counts
-    const recDirect = indexDirectorySync(ws, MAX_DOCS);
-    assert.equal(recDirect.items.length, 360);
-    assert.equal(recDirect.counts.all, recDirect.items.length);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -425,7 +407,7 @@ test("D11 [FP1/FP2]: computeRelativePath, relativeToRoots, ancestorDirs & resolv
   assert.deepEqual(ancestorDirs("file.md"), []);
   assert.deepEqual(ancestorDirs(""), []);
 
-  // resolveActiveFileEntry works across file-editor, docview, and html-browser tabs
+  // resolveActiveFileEntry works across file-editor and html-browser tabs
   const root = "/home/dev/proj";
   const edHit = resolveActiveFileEntry({
     tabId: "t1", root, on: null,
@@ -433,13 +415,6 @@ test("D11 [FP1/FP2]: computeRelativePath, relativeToRoots, ancestorDirs & resolv
     tabPanes: [{ tab: "t1", mod: "file-editor" }],
   });
   assert.deepEqual(edHit, { absPath: "/home/dev/proj/docs/readme.md", relPath: "docs/readme.md", on: null });
-
-  const dvHit = resolveActiveFileEntry({
-    tabId: "t2", root, on: null,
-    docviewShown: { t2: { path: "/home/dev/proj/specs/deck.pptx", on: null } },
-    tabPanes: [{ tab: "t2", mod: "docview" }],
-  });
-  assert.deepEqual(dvHit, { absPath: "/home/dev/proj/specs/deck.pptx", relPath: "specs/deck.pptx", on: null });
 
   const htmlHit = resolveActiveFileEntry({
     tabId: "t3", root, on: null,
@@ -449,8 +424,8 @@ test("D11 [FP1/FP2]: computeRelativePath, relativeToRoots, ancestorDirs & resolv
   assert.deepEqual(htmlHit, { absPath: "/home/dev/proj/dist/report.html", relPath: "dist/report.html", on: null });
 });
 
-// D12 [FP3/FP4]: Reveal & copy-path contracts across file-explorer, file-editor & docview (plus dead this.scroll removal)
-test("D12 [FP3/FP4]: file-explorer, file-editor & docview wire targeted reveal, copy abs/rel path, and remove dead this.scroll", () => {
+// D12 [FP3/FP4]: Reveal & copy-path contracts across file-explorer & file-editor (plus dead this.scroll removal)
+test("D12 [FP3/FP4]: file-explorer & file-editor wire targeted reveal, copy abs/rel path, and remove dead this.scroll", () => {
   const baseDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods");
   const feMain = fs.readFileSync(path.join(baseDir, "file-explorer/main.js"), "utf8");
   assert.ok(!/\bthis\.scroll\b/.test(feMain), "file-explorer/main.js must remove dead this.scroll references");
@@ -463,10 +438,6 @@ test("D12 [FP3/FP4]: file-explorer, file-editor & docview wire targeted reveal, 
   }
   assert.ok(!edMain.includes("if (!d || focused()?.tab !== this.tab) return;"), "revealInFiles must not silently drop during popup focus transition");
 
-  const dvMain = fs.readFileSync(path.join(baseDir, "docview/main.js"), "utf8");
-  for (const tok of ["dv-reveal", "dv-copy", "dv-copy-rel", "docview.shown", "file-explorer.reveal"]) {
-    assert.ok(dvMain.includes(tok), `docview/main.js missing ${tok}`);
-  }
 });
 
 // D13 [I-SEARCH-CLEAR-UNIFIED]: Zero-CLS inline ✕ clear buttons across all 5 modules (8 files, 17 search/filter boxes)

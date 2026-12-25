@@ -20,6 +20,20 @@ export function sanitizeHcEnv(envObj) {
   return out;
 }
 
+export function buildSafeEnv(homeDir = os.homedir(), baseEnv = process.env) {
+  const dirs = process.platform === "win32"
+    ? [
+      path.join(homeDir, "AppData", "Local", "Programs", "herdr-core"),
+      path.join(homeDir, "AppData", "Local", "Programs", "nodejs"),
+      path.join(homeDir, ".cargo", "bin"),
+      path.join(homeDir, ".local", "bin"),
+    ]
+    : ["/opt/homebrew/bin", "/usr/local/bin", `${homeDir}/.cargo/bin`, `${homeDir}/.local/bin`, "/usr/bin", "/bin"];
+  const extra = dirs.join(path.delimiter);
+  const cur = baseEnv?.PATH || baseEnv?.Path || "";
+  return sanitizeHcEnv({ ...baseEnv, PATH: cur ? `${cur}${path.delimiter}${extra}` : extra });
+}
+
 export function resolveHerdrCoreSocketPath({
   homeDir = os.homedir(),
   env = process.env,

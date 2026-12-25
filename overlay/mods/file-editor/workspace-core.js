@@ -12,7 +12,6 @@ export const DOCVIEW_EXTS = new Set([
   "hwp", "hwpx", "hml",
 ]);
 
-export const SPREADSHEET_EXTS = new Set(["xls", "xlsx", "xlsm", "xlsb", "ods"]);
 export const HTML_EXTS = new Set(["html", "htm"]);
 
 export const DEFAULT_LRU_LIMITS = {
@@ -25,20 +24,10 @@ export const DEFAULT_LRU_LIMITS = {
 export const VIEW_PREFS_KEY = "file-editor.viewPrefs.v1";
 export const DOC_ZOOM_STEPS = [0.5, 0.75, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0];
 export const IMAGE_ZOOM_STEPS = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
-export const HTML_ZOOM_STEPS = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5];
 export const MARKDOWN_WIDTH_PRESETS = {
   comfort: { id: "comfort", label: "舒适", maxW: 1000, minW: 860, maxCapW: 1120, ratio: 0.74, align: "center" },
   wide: { id: "wide", label: "宽幅", maxW: 1440, minW: 1180, maxCapW: 1760, ratio: 0.90, align: "center" },
   full: { id: "full", label: "铺满", maxW: null, ratio: 1.0, align: "left" },
-};
-export const FORMAT_VIEW_POLICIES = {
-  "portrait-doc": { align: "center", defaultMode: "auto", presets: ["fit-page", "fit-width", "actual"] },
-  "landscape-doc": { align: "center", defaultMode: "fit-page", presets: ["fit-page", "fit-width", "actual"] },
-  sheet: { align: "left", defaultMode: "fill", presets: [] },
-  code: { align: "left", defaultMode: "fill", presets: ["wrap"] },
-  markdown: { align: "center", defaultMode: "wide", presets: ["comfort", "wide", "full"] },
-  image: { align: "center", defaultMode: "fit-auto", presets: ["fit-auto", "actual"] },
-  html: { align: "fill", defaultMode: "fill", presets: HTML_ZOOM_STEPS },
 };
 
 export function normalizeViewPrefs(raw) {
@@ -320,7 +309,6 @@ export function needsHtmlReopenFromSync(res, expectedTabId) {
 
 // Heartbeat cadence vs herdr-webview.swift's 8.0s orphan-panel auto-hide failsafe.
 export const WV_HEARTBEAT_INTERVAL_MS = 1200;
-export const WV_FAILSAFE_TIMEOUT_MS = 8000;
 
 export function shouldSendWebViewHeartbeat({
   visible = false,
@@ -502,25 +490,6 @@ export function planHtmlSwitchSync({ prevTabId = null, nextTabId = null, visible
   }
   ops.push({ op: "show", tabId: nextTabId, activeTabId: nextTabId });
   return ops;
-}
-
-// Single-outer-tab routing decision used by all callers (file-explorer, go-to-file, project-search,
-// editor-links, git-panel, link-router): guarantees at most ONE `Files` outer tab A per Space.
-export function decideWorkspaceFileOpen({
-  spaceId = "",
-  existingWorkspaceTabId = null,
-  pendingCreatedAt = 0,
-  now = Date.now(),
-  dedupeMs = 1500,
-} = {}) {
-  if (!spaceId) return { action: "noop" };
-  if (existingWorkspaceTabId) {
-    return { action: "reuse", tabId: existingWorkspaceTabId };
-  }
-  if (pendingCreatedAt > 0 && now - pendingCreatedAt < dedupeMs) {
-    return { action: "queue" };
-  }
-  return { action: "create", tabName: "Files", mod: "file-editor" };
 }
 
 // Adaptive max width for tab chips so high tab counts keep more tabs visible simultaneously.

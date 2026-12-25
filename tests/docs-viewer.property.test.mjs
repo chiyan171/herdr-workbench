@@ -46,42 +46,38 @@ const hand = () => { const cx = { drawn: 0, stopped: 0, timers: [], notify: () =
 const rnd = (seed) => { const r = mulberry32(seed), int = (n) => Math.floor(r() * n); return { r, int, pick: (list) => list[int(list.length)] }; };
 
 test("VW1: a page follows the hand only while the button is down, wherever it is let go", async () => {
-  for (const file of ["docview/viewer.js", "file-editor/docview-viewer.js"]) {
-    const { Viewer } = await mod(file);
-    let moved = 0;
-    for (let seed = 1; seed <= 300; seed++) {
-      const g = rnd(seed), v = new Viewer(0, "0"), cx = hand(), did = []; W.zoom = g.pick([0.8, 1, 1.5]);
-      v.layers.a = { rel: "x", width: 200 + g.int(3000), height: 200 + g.int(3000) }; v.box = { width: 100 + g.int(900), height: 100 + g.int(700) };
-      v.zoomTo(1, null, cx); const at = () => { const p = v.place(v.shown()); return `${p.x} ${p.y}`; };
-      let down = false;
-      for (let step = 0; step < 30; step++) {
-        const e = { position: { x: g.int(1500), y: g.int(1200) }, local_position: { x: g.int(100), y: g.int(100) }, click_count: 1 }, before = at(), what = g.pick(["press", "move", "move", "move", "let go", "let go outside"]);
-        did.push(what);
-        if (what === "press") { v.press({ ...e, button: "left" }, cx); down = true; }
-        else if (what === "move") { v.move({ ...e, pressed_button: down ? "left" : g.pick([null, undefined, "right"]) }, cx); if (down) moved += at() !== before; else assert.equal(at(), before, `${file}, seed ${seed}: ${did.join(", ")}`); }
-        else { down = false; const el = v.render(true, null, false); const up = find(el, "docview-picture") ?? el.node; if (what === "let go") Object.entries(up.on).find(([k]) => k === "on_mouse_up left")?.[1]({}, cx); }
-      }
+  const { Viewer } = await mod("file-editor/docview-viewer.js");
+  let moved = 0;
+  for (let seed = 1; seed <= 300; seed++) {
+    const g = rnd(seed), v = new Viewer(0, "0"), cx = hand(), did = []; W.zoom = g.pick([0.8, 1, 1.5]);
+    v.layers.a = { rel: "x", width: 200 + g.int(3000), height: 200 + g.int(3000) }; v.box = { width: 100 + g.int(900), height: 100 + g.int(700) };
+    v.zoomTo(1, null, cx); const at = () => { const p = v.place(v.shown()); return `${p.x} ${p.y}`; };
+    let down = false;
+    for (let step = 0; step < 30; step++) {
+      const e = { position: { x: g.int(1500), y: g.int(1200) }, local_position: { x: g.int(100), y: g.int(100) }, click_count: 1 }, before = at(), what = g.pick(["press", "move", "move", "move", "let go", "let go outside"]);
+      did.push(what);
+      if (what === "press") { v.press({ ...e, button: "left" }, cx); down = true; }
+      else if (what === "move") { v.move({ ...e, pressed_button: down ? "left" : g.pick([null, undefined, "right"]) }, cx); if (down) moved += at() !== before; else assert.equal(at(), before, `seed ${seed}: ${did.join(", ")}`); }
+      else { down = false; const el = v.render(true, null, false); const up = find(el, "docview-picture") ?? el.node; if (what === "let go") Object.entries(up.on).find(([k]) => k === "on_mouse_up left")?.[1]({}, cx); }
     }
-    assert.ok(moved > 500, `${file}: ${moved} moves`);
   }
+  assert.ok(moved > 500, `${moved} moves`);
   W.zoom = 1;
 });
 
 test("VW2: the pages' strip is on the side that leaves the page larger", async () => {
-  for (const file of ["docview/viewer.js", "file-editor/docview-viewer.js"]) {
-    const { stripPlacement, renderStrip } = await mod(file);
-    const room = (where) => { const el = renderStrip({ pages: 1, page: 1 }, { scroll: W.scroll(), go() {}, thumbs: [] }, where, "0").node; return where === "beside" ? el.said.w?.[0] : el.said.h?.[0]; };
-    const across = room("beside"), under = room("below"); let sides = new Set();
-    for (let seed = 1; seed <= 3000; seed++) {
-      const g = rnd(seed), page = { width: 1 + g.int(3000), height: 1 + g.int(3000) }, box = { width: 150 + g.int(2000), height: 150 + g.int(1500) };
-      const size = { beside: Math.min((box.width - across) / page.width, box.height / page.height), below: Math.min(box.width / page.width, (box.height - under) / page.height) };
-      const got = stripPlacement(box, page), other = got === "beside" ? "below" : "beside"; sides.add(got);
-      assert.ok(size[got] >= size[other] * 0.93, `${file}, seed ${seed}: ${got} shows ${JSON.stringify(page)} in ${JSON.stringify(box)} at ${size[got]}, not ${size[other]}`);
-    }
-    assert.equal(sides.size, 2);
-    // The window is not measured yet: a tall page has the strip beside it, where it stays in a window that is wide.
-    for (let seed = 1; seed <= 300; seed++) { const g = rnd(seed), page = { width: 100 + g.int(900), height: 100 + g.int(900) }; assert.equal(stripPlacement(null, page), page.height >= page.width ? "beside" : "below", `${file}, seed ${seed}`); }
+  const { stripPlacement, renderStrip } = await mod("file-editor/docview-viewer.js");
+  const room = (where) => { const el = renderStrip({ pages: 1, page: 1 }, { scroll: W.scroll(), go() {}, thumbs: [] }, where, "0").node; return where === "beside" ? el.said.w?.[0] : el.said.h?.[0]; };
+  const across = room("beside"), under = room("below"); let sides = new Set();
+  for (let seed = 1; seed <= 3000; seed++) {
+    const g = rnd(seed), page = { width: 1 + g.int(3000), height: 1 + g.int(3000) }, box = { width: 150 + g.int(2000), height: 150 + g.int(1500) };
+    const size = { beside: Math.min((box.width - across) / page.width, box.height / page.height), below: Math.min(box.width / page.width, (box.height - under) / page.height) };
+    const got = stripPlacement(box, page), other = got === "beside" ? "below" : "beside"; sides.add(got);
+    assert.ok(size[got] >= size[other] * 0.93, `seed ${seed}: ${got} shows ${JSON.stringify(page)} in ${JSON.stringify(box)} at ${size[got]}, not ${size[other]}`);
   }
+  assert.equal(sides.size, 2);
+  // The window is not measured yet: a tall page has the strip beside it, where it stays in a window that is wide.
+  for (let seed = 1; seed <= 300; seed++) { const g = rnd(seed), page = { width: 100 + g.int(900), height: 100 + g.int(900) }; assert.equal(stripPlacement(null, page), page.height >= page.width ? "beside" : "below", `seed ${seed}`); }
 });
 
 test("VW3: in a sheet the keys keep one cell picked, and Esc picks none and goes no further", async () => {
@@ -171,7 +167,7 @@ test("VW8: the state file of a document daemon that lives is never removed, what
   let serial = 0, again = 0;
   try {
     for (let seed = 1; seed <= 400; seed++) {
-      const g = rnd(seed), status = 200 + g.int(400), full = g.int(4) === 0, lives = full || g.int(3) > 0, engine = await mod(`${g.pick(["docview/engine.js", "file-editor/docview-engine.js"])}?n=${serial++ % 40}`), asked = [];
+      const g = rnd(seed), status = 200 + g.int(400), full = g.int(4) === 0, lives = full || g.int(3) > 0, engine = await mod(`file-editor/docview-engine.js?n=${serial++ % 40}`), asked = [];
       W.shared = { "docview.daemon": alive }; fs.writeFileSync(at, JSON.stringify(alive)); let started = 0;
       W.exec = async (_cmd, args) => { if (args.join(" ").includes("boot.lock")) { started++; fs.writeFileSync(at, JSON.stringify(next)); } return { code: 0, stdout: "/usr/bin/node", stderr: "" }; };
       globalThis.fetch = async (u) => {
@@ -192,15 +188,13 @@ test("VW8: the state file of a document daemon that lives is never removed, what
 });
 
 test("VW9: what is asked about a document goes to the box that sends to an agent, never into a terminal, and only while an agent runs", async () => {
-  const { default: DocView } = await mod("docview/main.js");
   for (let seed = 1; seed <= 200; seed++) {
     const g = rnd(seed), cell = g.pick(["words", "$(rm x)", "a\nrm -rf b\n", "\u001b[201~", "`id`"]), cx = hand();
     W.terminals = Array.from({ length: g.int(4) }, () => ({ pane: "p", terminal: "x", state: g.pick(["running", "exited"]), program: g.pick([null, { name: "zsh" }, { name: "vim" }, { agent: "claude" }, { agent: "codex" }]) }));
     W.overlays = []; W.ran = []; cx.write_to_clipboard = () => { W.ran.push(["clipboard"]); };
     const agent = W.terminals.some((t) => t.program?.agent && t.state !== "exited"), sheet = { sel: g.int(2) ? { row: 0, col: 0 } : null }, preview = { state: "ready", kind: "sheet", sheet: 0, sheets: [{ name: "One" }], loaded: { 0: { name: "One", widths: [80], rows: [[{ text: cell }]] } } }, file = { path: "/w/a b.xlsx", name: "a b.xlsx", on: g.pick([null, "box"]) };
-    const embedded = g.int(2) === 0, say = `seed ${seed}, ${embedded ? "Files" : "DocView"}: ${JSON.stringify(W.terminals)}`;
-    if (embedded) { const d = { ...file, n: 1, dv: { preview, sheet, busy: null } }; of(Editor, { docs: [d] }).docViewAct(d, "agent", cx); for (let i = 0; i < 5; i++) await null; await new Promise((r) => setImmediate(r)); }
-    else await of(DocView, { file, preview, sheet, agent: { terminal: { pane: "p", terminal: "x" } } }).askAgent(cx).catch(() => {});
+    const say = `seed ${seed}: ${JSON.stringify(W.terminals)}`;
+    const d = { ...file, n: 1, dv: { preview, sheet, busy: null } }; of(Editor, { docs: [d] }).docViewAct(d, "agent", cx); for (let i = 0; i < 5; i++) await null; await new Promise((r) => setImmediate(r));
     assert.deepEqual(W.ran, [], say); assert.equal(W.overlays.length, agent ? 1 : 0, say);
     if (agent) { const ask = W.overlays[0].props.reviewNotes?.ask; assert.ok(ask?.prompt.includes("/w/a b.xlsx") && (!sheet.sel || ask.prompt.includes(cell)), say); }
   }
@@ -211,7 +205,7 @@ test("VW10: a daemon that stops answering at any request ends in a message, not 
   const at = path.join(W.app, "data/docview/daemon.json"), real = globalThis.fetch; let hung = 0;
   try {
     for (let seed = 1; seed <= 60; seed++) {
-      const g = rnd(seed), engine = await mod(`${g.pick(["docview/engine.js", "file-editor/docview-engine.js"])}?quiet=${seed}`), good = g.int(4), on = g.pick([null, "box"]); let asked = 0, last = null, waits = 0;
+      const g = rnd(seed), engine = await mod(`file-editor/docview-engine.js?quiet=${seed}`), good = g.int(4), on = g.pick([null, "box"]); let asked = 0, last = null, waits = 0;
       W.shared = {}; fs.writeFileSync(at, JSON.stringify({ v: 1, port: 4001, token: "t" })); W.exec = async () => ({ code: 0, stdout: "/usr/bin/node", stderr: "" });
       globalThis.fetch = (u) => (asked++ < good ? Promise.resolve({ ok: true, status: 200, json: async () => (u.endsWith("/open") ? { state: "ready", kind: "sheet", sheets: [{ name: "One", index: 0 }], sheet: 0, loaded: { 0: { name: "One", widths: [1], rows: [[{ text: "x" }]] } } } : { state: "none" }) }) : new Promise(() => {}));
       // Herdr's clock, gone through at once.
@@ -244,11 +238,11 @@ test("VW12: once a document was saved, no answer about the text before it is sho
   const at = path.join(W.app, "data/docview/daemon.json"), real = globalThis.fetch, quiet = () => new Promise((r) => setImmediate(r)); let late = 0;
   W.shared = {}; W.exec = async () => ({ code: 0, stdout: "/usr/bin/node", stderr: "" }); fs.writeFileSync(at, JSON.stringify({ v: 1, port: 4001, token: "t" }));
   try {
-    for (const file of ["docview/engine.js", "file-editor/docview-engine.js"]) for (let seed = 1; seed <= 100; seed++) {
-      const g = rnd(seed), engine = await mod(`${file}?late`), src = { path: `/w/${seed}.xlsx`, on: g.pick([null, "box"]) }, under = [], did = []; let version = 1;
+    for (let seed = 1; seed <= 100; seed++) {
+      const g = rnd(seed), engine = await mod("file-editor/docview-engine.js?late"), src = { path: `/w/${seed}.xlsx`, on: g.pick([null, "box"]) }, under = [], did = []; let version = 1;
       globalThis.fetch = (u) => { const ep = new URL(u).pathname, seen = version; if (ep === "/health") return Promise.resolve({ ok: true, status: 200, json: async () => ({}) }); if (ep !== "/open") return Promise.resolve({ ok: true, status: 200, json: async () => ({ state: "none" }) });
         return new Promise((done) => under.push(() => { did.push(`answer ${seen}`); if (seen < version) late++; done({ ok: true, status: 200, json: async () => ({ state: "ready", kind: "sheet", key: `k${seen}`, sheet: 0, sheets: [{ name: "One", index: 0 }], loaded: { 0: { name: "One", widths: [1], rows: [[{ text: `v${seen}` }]] } } }) }); })); };
-      const text = (p) => p?.loaded?.[0]?.rows[0][0].text, say = () => `${file}, seed ${seed}: ${did.join(", ")}`;
+      const text = (p) => p?.loaded?.[0]?.rows[0][0].text, say = () => `seed ${seed}: ${did.join(", ")}`;
       for (let step = 0; step < 14 || under.length; step++) {
         const what = step >= 14 ? "answer" : g.pick(["load", "load", "save", "answer", "answer"]);
         if (what === "load") { did.push(`load at ${version}`); engine.loadPreview(src, { alive: () => true, fresh: g.int(3) === 0, sleep: () => new Promise(() => {}), update: (p) => { if (p.state === "ready") assert.equal(text(p), `v${version}`, `shown, ${say()}`); else did.push(p.message); } }).catch((e) => did.push(`WRONG ${e.message}`)); }

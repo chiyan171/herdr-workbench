@@ -3,16 +3,18 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, run, props, closeOverlay, shared, setShared, theme, keys, window, terminals, panes, spaces, notify } from "herdr";
+import { agents, props, closeOverlay, shared, setShared, theme, keys, window, terminals, panes, spaces, notify } from "herdr";
 import { marked, mark, unmark } from "./unread.js";
 import { formatShortcut } from "./shortcut.js";
 import * as pins from "./pins.js";
-import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
+import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
+import { resolveLiveSessionId } from "./session-ref.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import {
-  MACHINE_META_KEY, MUTED_AGENTS_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk, isMachineMuted,
-  isSharedDefaultSession, normalizeMachineMetaMap, normalizeMutedStore, toggleMutedAgent, toggleMutedMachine,
-} from "./machine-isolation-core.js";
+  MACHINE_META_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk, isSharedDefaultSession, normalizeMachineMetaMap,
+} from "./machine-meta.js";
+import { MUTED_AGENTS_KEY, isMachineMuted, normalizeMutedStore, toggleMutedMachine } from "./muted-agents.js";
+import { toggleMutedAgent } from "./muted-edit.js";
 
 const MOD = "mark-agents-unread";
 

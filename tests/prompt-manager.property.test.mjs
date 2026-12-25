@@ -40,17 +40,7 @@ import {
 } from "../overlay/mods/prompt-manager/store.mjs";
 import { buildRefRows } from "../overlay/mods/git-panel/refs-tree.js";
 import { TOOL_SPEC, decideToolAction } from "../overlay/mods/tabs-names/tab-tools.js";
-
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 test("PM1: extractVariables & renderPromptTemplate handle {{var}}, 【var】, dedupe, and partial fill", () => {
   const tpl = "分析 {{repo}} 中的 【模块名称】，对比 {{repo}} 与 【目标方案】，保留 {{未填项}}。";

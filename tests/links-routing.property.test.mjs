@@ -8,21 +8,13 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import {
-  DOCVIEW_EXT,
-  HTML_EXT,
-  EXTERNAL_ONLY_EXT,
-  classifyTarget,
-  scanLinks,
-  autolinkMarkdown,
-  revealInFinderLabel,
-  resolveExternalOpenCommand,
-  resolveRevealInFinderCommand,
-} from "../overlay/mods/editor-links/link-router.js";
-import { mulberry32 } from "./fuzz-rng.mjs";
+import { DOCVIEW_EXT, HTML_EXT, EXTERNAL_ONLY_EXT, classifyTarget } from "../overlay/mods/editor-links/link-target.js";
+import { scanLinks, autolinkMarkdown } from "../overlay/mods/file-editor/link-scan.js";
+import { revealInFinderLabel, resolveExternalOpenCommand, resolveRevealInFinderCommand } from "../overlay/mods/editor-links/open-command.js";
 import * as edit from "../overlay/mods/file-editor/edit.js";
 import { DOC_CATEGORIES, DOCVIEW_EXT as FE_DOCVIEW_EXT, SOURCE_EDITABLE_EXT, isExternalOnlyFile } from "../overlay/mods/file-explorer/docs.js";
-import { activeWebUrlForTab, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";
+import { activeWebUrlForTab, isWebTab } from "../overlay/mods/pane-names/active-page.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -187,10 +179,6 @@ test("LK4: all Herdr link handlers, Markdown views, and top-right external-open 
   assert.ok(feMain.includes("fe-open-ext-"), "file-editor must render top-right 外部打开 button");
   assert.ok(feMain.includes(".on_link_click("), "file-editor Markdown view must wire .on_link_click");
 
-  const dvMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/main.js"), "utf8");
-  assert.ok(dvMain.includes("外部打开"), "docview must label top-right external open button 外部打开");
-  assert.ok(dvMain.includes(".on_link_click("), "docview Markdown view must wire .on_link_click");
-
   const prView = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/git-panel/pr-view.js"), "utf8");
   assert.ok(prView.includes(".on_link_click("), "git-panel pr-view Markdown must wire .on_link_click");
 
@@ -304,10 +292,6 @@ test("LK7: resolveRevealInFinderCommand handles adversarial paths across platfor
   const feMain = read("overlay/mods/file-editor/main.js");
   assert.ok(feMain.includes("revealInFinder(") && feMain.includes('"reveal-in-finder"') && feMain.includes("fe-finder-"), "file-editor must wire tab menu, command, and header Reveal in Finder");
   assert.ok(feMain.includes("Boolean(d?.path && !d?.on)") && feMain.includes("!d.on"), "file-editor must guard remote SSH files for Reveal in Finder");
-
-  const dvMain = read("overlay/mods/docview/main.js");
-  assert.ok(dvMain.includes("dv-finder") && dvMain.includes('action === "finder"') && dvMain.includes("resolveRevealInFinderCommand"), "docview must wire header Reveal in Finder");
-  assert.ok(dvMain.includes("!this.file?.on"), "docview must guard remote SSH files for Reveal in Finder");
 
   const pnMain = read("overlay/mods/pane-names/main.js");
   assert.ok(pnMain.includes("revealHtmlInFinder(") && pnMain.includes("reveal-html-finder-"), "pane-names must wire Reveal in Finder for opened HTML tabs");

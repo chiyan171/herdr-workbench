@@ -7,7 +7,8 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, theme, shared, setShared } from "herdr";
 import * as model from "./model.js";
 import { PREFS_KEY, normalizePrefs, renameMachineGroup, setMachineCustomGroup } from "./machine-view-core.js";
-import { SWITCH_SESSION_KEY, validateSessionName } from "./machine-isolation-core.js";
+import { SWITCH_SESSION_KEY } from "./machine-isolation-core.js";
+import { validateSessionName } from "./session-name.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 export default class Naming {

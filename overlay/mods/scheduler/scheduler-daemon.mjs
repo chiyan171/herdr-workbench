@@ -418,13 +418,13 @@ export async function createSchedulerDaemon({
     catch (e) { damaged = `定时任务文件读不了，任务都已停下，也不能保存。文件原样留在 ${jobsFile}（${e?.message ?? e}）。请修好它，或把它移到别处从头开始，然后刷新。`; }
   };
   loadJobs();
-  const running = new Map(); // jobId -> { proc, startedAt, until, manual, queued, cut: why it was ended early }
+  const running = new Map(); // jobId -> { proc, startedAt, until, manual, queued: "clock" or "person" when it runs once more after this, cut: why it was ended early }
   let closing = false;
   // For the next daemon, should this one be killed. When it can't be written, the tasks run all the same.
   const runningFile = path.join(dataRoot, "running.json");
   const saveRunning = () => {
     try {
-      atomicWriteJson(runningFile, Object.fromEntries([...running].map(([id, { proc, startedAt, until, manual }]) => [id, { pid: proc?.pid ?? 0, start: proc?.start ?? 0, startedAt, until, manual }])));
+      atomicWriteJson(runningFile, Object.fromEntries([...running].map(([id, { proc, startedAt, until, manual, queued }]) => [id, { pid: proc?.pid ?? 0, start: proc?.start ?? 0, startedAt, until, manual, queued }])));
     } catch {}
   };
 
@@ -537,17 +537,19 @@ export async function createSchedulerDaemon({
   }
 
   function endRun(jobId) {
-    const { queued } = running.get(jobId);
+    const { queued } = running.get(jobId), job = jobs.find((j) => j.id === jobId);
     running.delete(jobId);
     saveRunning();
-    // An agent may have changed it meanwhile to something the person has not seen.
-    if (queued && !jobs.find((j) => j.id === jobId)?.needsOk) setImmediate(() => { executeJob(jobId, { manual: false }).catch(() => {}); });
+    // An agent may have changed it meanwhile to something the person has not seen, or the person switched it off.
+    if (queued && !job?.needsOk && (job?.enabled || queued === "person")) setImmediate(() => { executeJob(jobId, { manual: queued === "person" }).catch(() => {}); });
   }
 
+  const nextToo = (queued) => queued ? "。排在它后面的那一次也没有执行" : "";
+
   /** A run an earlier daemon started and did not see the end of: it was killed or it crashed. */
-  async function takeOver(jobId, { pid, start, startedAt, until, manual }) {
+  async function takeOver(jobId, { pid, start, startedAt, until, manual, queued = false }) {
     const proc = { pid, start, leftOver: true, exitCode: null, signalCode: null };
-    const rs = { proc, startedAt, until, manual, queued: false, cut: "" };
+    const rs = { proc, startedAt, until, manual, queued, cut: "" };
     const alive = () => signalGroup(proc, 0) && proc.exitCode === null;
     const watched = alive();
     let status = "interrupted";
@@ -559,13 +561,14 @@ export async function createSchedulerDaemon({
       }
       await groupGone(proc);
     }
-    const job = jobs.find((j) => j.id === jobId);
-    if (job) job.runCount += 1;
-    recordRun(jobId, {
-      ts: watched ? Date.now() : startedAt, status, durationMs: watched ? Date.now() - startedAt : 0, manual, sessionId: job?.sessionId,
-      summary: rs.cut || (status === "timeout" ? "超过时限，已停止" : "执行途中定时后台意外退出，没收到结果"),
-    }, { quiet: Boolean(rs.cut) && !closing });
-    if (watched) endRun(jobId);
+    try {
+      const job = jobs.find((j) => j.id === jobId);
+      if (job) job.runCount += 1;
+      recordRun(jobId, {
+        ts: watched ? Date.now() : startedAt, status, durationMs: watched ? Date.now() - startedAt : 0, manual, sessionId: job?.sessionId,
+        summary: rs.cut || (status === "timeout" ? "超过时限，已停止" : `执行途中定时后台意外退出，没收到结果${watched ? "" : nextToo(queued)}`),
+      }, { quiet: Boolean(rs.cut) && !closing });
+    } finally { if (watched) endRun(jobId); } // also when the disk is full, or the task counts as running for good
   }
 
   /** Ends the run of a task: nothing more of it starts. */
@@ -682,7 +685,8 @@ export async function createSchedulerDaemon({
 
     if (running.has(jobId)) {
       if (job.overlapPolicy === "queue" && !running.get(jobId).queued) {
-        running.get(jobId).queued = true;
+        running.get(jobId).queued = manual ? "person" : "clock";
+        saveRunning();
         return { ok: true, status: "queued" };
       }
       const rec = { ts: Date.now(), status: "skipped_overlap", durationMs: 0, manual, sessionId: job.sessionId, summary: "上一轮仍在运行，已跳过并发重叠" };
@@ -801,7 +805,17 @@ export async function createSchedulerDaemon({
     return "";
   }
 
+  /** Two daemons that both found the lock of one that was killed can both start. The state file names the last of them; it alone goes on. */
+  function replaced() {
+    const other = stateFile && readJsonSafe(stateFile, null)?.pid;
+    if (!other || other === process.pid) return false;
+    try { process.kill(other, 0); } catch (e) { if (e.code !== "EPERM") return false; }
+    return true;
+  }
+
   function tick() {
+    if (closing) return;
+    if (replaced()) { close(true); return; }
     try { prWatch.tick(); } catch {}
     if (damaged) loadJobs();
     const now = Date.now();
@@ -1092,7 +1106,7 @@ export async function createSchedulerDaemon({
     if (timer) clearInterval(timer);
     try { server.close(); } catch {}
     try { compatSrv?.close(); } catch {}
-    for (const jobId of running.keys()) stopRun(jobId, "定时后台退出，任务被中断");
+    for (const [jobId, { queued }] of running) stopRun(jobId, `定时后台退出，任务被中断${nextToo(queued)}`);
     await prWatch.close();
     // The state file still names this daemon meanwhile, so the next one waits for it.
     for (let i = 0; running.size && i < 70; i++) await new Promise((r) => setTimeout(r, 50));

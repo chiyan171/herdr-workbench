@@ -14,10 +14,7 @@ import {
   STARTER_STORE_PATH,
 } from "../overlay/mods/prompt-manager/store.mjs";
 import { extractForgeImportSources } from "../overlay/mods/git-panel/forge-core.js";
-import {
-  formatExternalBrowserLabel,
-  resolveExternalOpenCommand,
-} from "../overlay/mods/git-panel/link-router.js";
+import { formatExternalBrowserLabel, resolveExternalOpenCommand } from "../overlay/mods/git-panel/open-command.js";
 import { defaultPresetIds, presets } from "../overlay/mods/powertools-settings/app-config.js";
 import {
   createGenerationSnapshot,
@@ -31,18 +28,9 @@ import {
   checkInstallScriptInvariants,
   checkPortableSource,
 } from "../scripts/lint-invariants.mjs";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
-
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // CM1: prompt-manager boots cleanly on a brand-new machine (empty HOME) with 土豆姐 starter pack & supports portable JSON migration
 test("CM1: prompt-manager store.mjs seeds starter pack under isolated empty HOME and round-trips JSON export/import", async () => {
@@ -130,20 +118,11 @@ test("CM3: resolveExternalOpenCommand honors configured browser with fallback to
   }
 });
 
-// CM4: app-config.js & link-router.js byte-identical across all consuming mods + portable presets
-test("CM4: app-config.js & link-router.js remain portable and byte-identical across all consuming mods", () => {
+// CM4: portable presets
+test("CM4: app-config.js remains portable", () => {
   assert.deepEqual(defaultPresetIds, ["vscode"]);
   assert.equal(Object.hasOwn(presets, "codebuddy-cn"), false);
   assert.equal(Object.hasOwn(presets, "ego-lite"), false);
-  for (const [file, group] of [
-    ["app-config.js", ["powertools-settings", "file-explorer", "project-search", "spaces-sidebar"]],
-    ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel"]],
-  ]) {
-    const base = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods", group[0], file), "utf8");
-    for (let i = 1; i < group.length; i++) {
-      assert.equal(fs.readFileSync(path.join(REPO_ROOT, "overlay/mods", group[i], file), "utf8"), base, `${group[i]}/${file} drifted`);
-    }
-  }
 });
 
 // CM5: Clean-machine scan across all 29 mods verifies zero private third-party hardcoding

@@ -9,8 +9,8 @@ import { fileURLToPath } from "node:url";
 import { mulberry32 } from "./fuzz-rng.mjs";
 import * as remote from "../overlay/mods/file-explorer/remote-batch.js";
 import { scanDocuments } from "../overlay/mods/file-explorer/docs.js";
-import { countHostStart } from "../overlay/mods/file-editor/link-router.js";
-import { daemonFetch } from "../overlay/mods/file-editor/platform-runtime.js";
+import { countHostStart } from "../overlay/mods/file-editor/host-files.js";
+import { daemonFetch } from "../overlay/mods/file-editor/daemon-fetch.js";
 
 const mods = fileURLToPath(new URL("../overlay/mods", import.meta.url));
 const rnd = (seed) => { const r = mulberry32(seed), int = (n) => Math.floor(r() * n); return { r, int, pick: (list) => list[int(list.length)] }; };
@@ -74,7 +74,7 @@ test("FH3: the web host that never comes up is started five times, and again onl
 test("FH4: a machine that stops answering at any call ends the call, and a sync left behind does not hold up the next", async () => {
   const calls = {
     list: (e, o) => remote.batchListDirsRemote("/r", ["", "a"], "box", e, o), more: (e, o) => remote.batchPrefetchChildren("/r", ["a", "b"], "box", e, o), sync: (e, o) => remote.batchSyncRemote("/r", ["a"], "box", e, o),
-    git: (e, o) => remote.batchGitStatusRemote("/r", "box", e, o), refresh: (e, o) => remote.batchRefreshRemote("/r", ["a"], "box", e, o), docs: (e, o) => scanDocuments("/r", "box", e, 100, o),
+    git: (e, o) => remote.batchGitStatusRemote("/r", "box", e, o), docs: (e, o) => scanDocuments("/r", "box", e, 100, o),
   };
   await Promise.all(Array.from({ length: 60 }, async (_, i) => {
     const seed = i + 1, g = rnd(seed), name = g.pick(Object.keys(calls)), good = g.int(3), timeoutMs = 1000 + g.int(20000); let asked = 0, longest = 0;

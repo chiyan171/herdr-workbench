@@ -1,5 +1,5 @@
 // Pure document manager engine: classification, NUL-safe rg+perl metadata scan, sort, favorites, recents, and virtual row builder.
-import { slashed } from "./platform-runtime.js";
+import { slashed } from "./paths.js";
 
 export const MAX_DOCS = 10000, REMOTE_MAX_DOCS = 3000, REMOTE_MAX_DEPTH = 5, RECENT_FALLBACK_LIMIT = 30, MAX_FAVS = 200, MAX_RECENTS = 50, MAX_PROJECTS = 40;
 export const MIN_DIRTY_COOLDOWN_MS = 15000, STALE_TTL_MS = 120000;
@@ -26,13 +26,6 @@ export const DOC_CATEGORIES = [
 export const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i;
 export const SOURCE_EDITABLE_EXT = /\.(html?|csv|tsv|svg)$/i;
 export const EXTERNAL_ONLY_EXT = /\.(psd|sketch|fig|ai|xd|indd|blend|key|pages|numbers|epub|zip|tar|gz|tgz|bz2|xz|zst|7z|rar|dmg|pkg|iso|exe|dll|so|dylib|apk|ipa|a|o|class|jar|wasm|pyc|woff2?|ttf|otf|eot|mp3|mp4|m4a|mov|avi|mkv|webm|wav|flac|ogg|sqlite3?|db)$/i;
-export const isDocViewFile = (p) => DOCVIEW_EXT.test(String(p ?? ""));
-// Windows has no Swift document renderer. Use the registered app for local documents.
-export function windowsDocumentPath(file, platform, machine) {
-  if (platform !== "windows" || machine || !/^[a-z]:[\\/]/i.test(file)) return null;
-  if (!isDocViewFile(file) && !/\.html?$/i.test(file)) return null;
-  return file.replaceAll("/", "\\");
-}
 export const isExternalOnlyFile = (p) => EXTERNAL_ONLY_EXT.test(String(p ?? ""));
 
 export const IGNORE_DIRS = [
@@ -93,79 +86,6 @@ export function parseDocList(stdout, maxDocs = MAX_DOCS) {
   }
   items.sort(cmpNamePath);
   return { items, truncated };
-}
-
-export function countByCategory(items, { favSet = null, recentList = null } = {}) {
-  const counts = { all: 0, fav: 0, recent: 0, md: 0, office: 0, sheet: 0, html: 0, pdf: 0, image: 0 };
-  if (!Array.isArray(items) || items.length === 0) return counts;
-  const existing = new Set();
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i], c = it?.cat;
-    if (!c || c === "all" || !Object.prototype.hasOwnProperty.call(counts, c)) continue;
-    counts[c]++; counts.all++; existing.add(it.path);
-    if (favSet?.has(it.path)) counts.fav++;
-  }
-  if (Array.isArray(recentList) && recentList.length) {
-    const seen = new Set();
-    for (const r of recentList) if (r?.path && existing.has(r.path) && !seen.has(r.path)) { seen.add(r.path); counts.recent++; }
-  }
-  if (counts.recent === 0 && counts.all > 0) counts.recent = Math.min(counts.all, RECENT_FALLBACK_LIMIT);
-  return counts;
-}
-
-export function filterAndScoreDocs(items, { category = "all", query = "", sortBy = "mtime", sortDir = "desc", favSet = null, recentList = null } = {}) {
-  if (!Array.isArray(items) || items.length === 0) return [];
-  const q = String(query ?? "").trim().toLowerCase(), terms = q ? q.split(/\s+/).filter(Boolean) : [];
-  const cmp = sortComparator(sortBy, sortDir);
-  let pool = items, openedAt = null;
-  if (category === "fav") {
-    pool = favSet?.size ? items.filter((it) => favSet.has(it.path)) : [];
-  } else if (category === "recent") {
-    openedAt = new Map();
-    if (Array.isArray(recentList)) for (const r of recentList) if (r?.path && !openedAt.has(r.path)) openedAt.set(r.path, finiteNonNeg(r.at));
-    const opened = openedAt.size ? items.filter((it) => openedAt.has(it.path)) : [];
-    pool = opened.length ? opened : items.slice().sort(sortComparator("mtime", "desc")).slice(0, RECENT_FALLBACK_LIMIT);
-    if (!opened.length) openedAt = null;
-  } else if (category !== "all") {
-    pool = items.filter((it) => it.cat === category);
-  }
-  const order = openedAt ? (a, b) => (openedAt.get(b.path) - openedAt.get(a.path)) || cmp(a, b) : cmp;
-  if (terms.length === 0) return pool.slice().sort(order);
-  const scored = [];
-  for (let i = 0; i < pool.length; i++) {
-    const it = pool[i];
-    let ok = true, allInName = true, anyInName = false;
-    for (let j = 0; j < terms.length; j++) {
-      if (!it.pathLower.includes(terms[j])) { ok = false; break; }
-      if (it.nameLower.includes(terms[j])) anyInName = true; else allInName = false;
-    }
-    if (!ok) continue;
-    const score = it.nameLower === q ? 0 : it.nameLower.startsWith(q) ? 1 : allInName ? 2 : anyInName ? 3 : 4;
-    scored.push({ it, score });
-  }
-  scored.sort((a, b) => a.score - b.score || order(a.it, b.it));
-  return scored.map((e) => e.it);
-}
-
-export function buildDocRows(items, opts = {}) {
-  const { category = "all", query = "", collapsed = null } = opts;
-  const matched = filterAndScoreDocs(items, opts);
-  if (matched.length === 0) return [];
-  if (category !== "all") return matched.map((item) => ({ key: `f:${item.path}`, type: "file", item }));
-  const hasQuery = String(query ?? "").trim().length > 0;
-  const buckets = new Map();
-  for (const c of DOC_CATEGORIES) if (c.id !== "all") buckets.set(c.id, []);
-  for (let i = 0; i < matched.length; i++) buckets.get(matched[i].cat)?.push(matched[i]);
-  const rows = [];
-  for (const c of DOC_CATEGORIES) {
-    if (c.id === "all") continue;
-    const list = buckets.get(c.id);
-    if (!list?.length) continue;
-    const isCollapsed = hasQuery ? false : Boolean(collapsed?.has(c.id));
-    rows.push({ key: `g:${c.id}`, type: "group", id: c.id, label: c.groupLabel, count: list.length, collapsed: isCollapsed });
-    if (!isCollapsed) for (let i = 0; i < list.length; i++) rows.push({ key: `f:${list[i].path}`, type: "file", item: list[i] });
-  }
-  return rows;
 }
 
 export const formatSize = (b) => {
@@ -553,7 +473,7 @@ export function ancestorDirs(relPath) {
   return out;
 }
 
-export function resolveActiveFileEntry({ tabId, root, on = null, editorShown = null, docviewShown = null, fileTabs = null, tabPanes = null } = {}) {
+export function resolveActiveFileEntry({ tabId, root, on = null, editorShown = null, fileTabs = null, tabPanes = null } = {}) {
   if (!tabId || !root) return null;
   const panesArr = Array.isArray(tabPanes) ? tabPanes : [];
   const wantOn = on ?? null;
@@ -561,11 +481,6 @@ export function resolveActiveFileEntry({ tabId, root, on = null, editorShown = n
   if (typeof ed?.path === "string" && (ed.on ?? null) === wantOn && panesArr.some((p) => p.tab === tabId && p.mod === "file-editor")) {
     const rel = computeRelativePath(ed.path, root);
     if (rel !== null) return { absPath: ed.path, relPath: rel, on: wantOn };
-  }
-  const dv = docviewShown?.[tabId];
-  if (typeof dv?.path === "string" && (dv.on ?? null) === wantOn && panesArr.some((p) => p.tab === tabId && p.mod === "docview")) {
-    const rel = computeRelativePath(dv.path, root);
-    if (rel !== null) return { absPath: dv.path, relPath: rel, on: wantOn };
   }
   if (wantOn === null && fileTabs && typeof fileTabs === "object") {
     for (const [k, tid] of Object.entries(fileTabs)) {

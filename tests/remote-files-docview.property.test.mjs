@@ -11,10 +11,8 @@ import {
   batchGitStatusRemote,
   batchListDirsRemote,
   batchPrefetchChildren,
-  batchRefreshRemote,
   batchSyncRemote,
   buildBatchDirsWindowsScript,
-  buildBatchTreeScript,
   buildGitStatusRemoteScript,
   buildRemoteTrashScript,
   buildSuperSyncScript,
@@ -23,7 +21,6 @@ import {
   isStaleInFlight,
   makeBoundary,
   parseBatchDirsWindowsOutput,
-  parseBatchTreeOutput,
   parseRemoteTrashOutput,
   parseSuperSyncOutput,
   PREFETCH_SKIP_DIRS,
@@ -35,16 +32,7 @@ import {
 import { buildScanCommand, parseDocList, scanDocuments } from "../overlay/mods/file-explorer/docs.js";
 import * as gtfMatch from "../overlay/mods/go-to-file/match.js";
 import * as psSearch from "../overlay/mods/project-search/search.js";
-
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 function localExec(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, {
@@ -81,14 +69,14 @@ test("RF1: docview high-res cache key eliminates same-second same-size & cross-m
 
   // Verify docview-daemon.mjs and engine.js both use high-res key including on + mtimeKey + ino
   const daemonSrc = fs.readFileSync(new URL("../overlay/mods/docview/docview-daemon.mjs", import.meta.url), "utf8");
-  const engineSrc = fs.readFileSync(new URL("../overlay/mods/docview/engine.js", import.meta.url), "utf8");
+  const engineSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/docview-engine.js", import.meta.url), "utf8");
   assert.ok(daemonSrc.includes("fetchRemoteToCache(") && daemonSrc.includes('"/fetch"'), "docview-daemon must support /fetch streaming");
   assert.ok(daemonSrc.includes("zlib.createGunzip()"), "docview-daemon must support streaming gzip decompression");
   assert.ok(engineSrc.includes('daemonPost("/fetch"'), "docview engine localCopy must use streaming daemon /fetch");
 });
 
-// RF2: 1-RTT batchRefreshRemote real-FS equivalence + delimiter-injection fuzz (150 iterations)
-test("RF2: file-explorer 1-RTT batchRefreshRemote matches real FS & resists delimiter injection", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
+// RF2: remote listing and git status against the real FS + 150 unique boundaries
+test("RF2: file-explorer batchListDirsRemote and batchGitStatusRemote match the real FS", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf2-"));
   try {
     execFileSync("git", ["init", "-q"], { cwd: tmp });
@@ -99,36 +87,25 @@ test("RF2: file-explorer 1-RTT batchRefreshRemote matches real FS & resists deli
     fs.writeFileSync(path.join(tmp, "中文 目录", "测试 文件.txt"), "ok\n");
     fs.writeFileSync(path.join(tmp, "HERDR_FE_fake:DIR:evil"), "spoof\n");
 
-    const res = await batchRefreshRemote(tmp, ["src", "中文 目录", "nonexistent"], "host-a", localExec);
-    assert.ok(res.gitRoot && fs.realpathSync(res.gitRoot) === fs.realpathSync(tmp));
-    assert.ok(res.dirs.get("").some((e) => e.name === "README.md" && !e.dir));
-    assert.ok(res.dirs.get("").some((e) => e.name === "src" && e.dir));
-    assert.ok(res.dirs.get("").some((e) => e.name === "HERDR_FE_fake:DIR:evil" && !e.dir));
-    assert.ok(res.dirs.get("src").some((e) => e.name === "app.js"));
-    assert.ok(res.dirs.get("中文 目录").some((e) => e.name === "测试 文件.txt"));
-    assert.equal(res.dirs.get("nonexistent"), null);
+    const dirs = await batchListDirsRemote(tmp, ["src", "中文 目录", "nonexistent"], "host-a", localExec);
+    assert.ok(dirs.get("").some((e) => e.name === "README.md" && !e.dir));
+    assert.ok(dirs.get("").some((e) => e.name === "src" && e.dir));
+    assert.ok(dirs.get("").some((e) => e.name === "HERDR_FE_fake:DIR:evil" && !e.dir));
+    assert.ok(dirs.get("src").some((e) => e.name === "app.js"));
+    assert.ok(dirs.get("中文 目录").some((e) => e.name === "测试 文件.txt"));
+    assert.equal(dirs.get("nonexistent"), null);
 
-    // Phase-1 batchListDirsRemote & Phase-2 batchGitStatusRemote equivalence + NO --ignored=matching invariant
-    assert.ok(!buildBatchTreeScript().includes("--ignored=matching"), "remote batch tree script must NOT block on --ignored=matching");
     assert.ok(!buildGitStatusRemoteScript().includes("--ignored=matching"), "remote git status script must NOT block on --ignored=matching");
-    const fastDirs = await batchListDirsRemote(tmp, ["src", "中文 目录", "nonexistent"], "host-a", localExec);
-    assert.deepEqual(fastDirs.get("src"), res.dirs.get("src"));
-    assert.deepEqual(fastDirs.get("中文 目录"), res.dirs.get("中文 目录"));
-    assert.equal(fastDirs.get("nonexistent"), null);
     const gs = await batchGitStatusRemote(tmp, "host-a", localExec);
     assert.ok(gs.gitRoot && fs.realpathSync(gs.gitRoot) === fs.realpathSync(tmp));
     assert.ok(gs.gitStatus.includes("README.md"));
 
-    // 150-step boundary uniqueness & injection fuzz
+    // 150-step boundary uniqueness
     const boundaries = new Set();
     for (let i = 0; i < 150; i++) {
       const b = makeBoundary();
       assert.ok(!boundaries.has(b), "boundary must be unique");
       boundaries.add(b);
-      const fakeOut = `\n${b}:DIR:\nf\0__S1__\0d\0dir with spaces\0\n${b}:GITROOT\n/repo\n${b}:GITSTATUS\n\n${b}:END\n`;
-      const parsed = parseBatchTreeOutput(fakeOut, b);
-      assert.equal(parsed.gitRoot, "/repo");
-      assert.equal(parsed.dirs.get("").length, 2);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -330,8 +307,6 @@ test("RF8-RF10: host contracts for 1-RTT remote.js, async html-daemon, remote HO
   assert.ok(linkSrc.includes("resolveHomeForMachine("), "editor-links must resolve remote $HOME for ~/ links");
 
   const tabTools = fs.readFileSync(new URL("../overlay/mods/tabs-names/tab-tools.js", import.meta.url), "utf8");
-  const paneTools = fs.readFileSync(new URL("../overlay/mods/pane-names/tab-tools.js", import.meta.url), "utf8");
-  assert.equal(tabTools, paneTools, "tabs-names and pane-names tab-tools.js must remain identical");
   assert.ok(tabTools.includes("...(on ? { on } : {})"), "tab-tools must forward remote on prop to editor/tool tabs");
 
   const feMain = fs.readFileSync(new URL("../overlay/mods/file-explorer/main.js", import.meta.url), "utf8");
@@ -579,6 +554,7 @@ test("RF16: batchSyncRemote falls back to 1-RTT PowerShell when remote SSH lacks
 // RF17: file-editor 1-RTT conditional readFast script (OK / UNCHANGED / MISSING / BINARY / TOOLARGE / sh fallback) & host contracts
 test("RF17: file-editor 1-RTT readFast protocol & SWR/deadline host contracts", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const feRemSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/remote.js", import.meta.url), "utf8");
+  const feReadSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/remote-read.js", import.meta.url), "utf8");
   const feMainSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/main.js", import.meta.url), "utf8");
   const explMainSrc = fs.readFileSync(new URL("../overlay/mods/file-explorer/main.js", import.meta.url), "utf8");
 
@@ -586,11 +562,11 @@ test("RF17: file-editor 1-RTT readFast protocol & SWR/deadline host contracts", 
   assert.ok(explMainSrc.includes("treeSyncInFlight.clear()") && explMainSrc.includes("entry.inFlight = null"), "file-explorer must sanitize stranded reload Promises");
   assert.ok(explMainSrc.includes("batchSyncRemote(") && explMainSrc.includes("decideRemoteTreeSync("), "file-explorer must use 1-RTT batchSyncRemote + SWR planner");
   assert.ok(explMainSrc.includes("cachedTree?.entryTimes ? new Map(cachedTree.entryTimes)"), "file-explorer must preserve entryTimes across Space switches");
-  assert.ok(feRemSrc.includes("remoteTextInFlight.clear()") && feRemSrc.includes("export async function readFast("), "file-editor/remote.js must export readFast and clear stranded inFlight on reload");
-  assert.ok(feMainSrc.includes("remote.getCachedRemoteText(") && feMainSrc.includes("remote.readFast(") && feMainSrc.includes("remote.withDeadline("), "file-editor/main.js must wire L1/L2 SWR cache, 1-RTT conditional look, and bounded SSH deadlines");
+  assert.ok(feRemSrc.includes("remoteTextInFlight.clear()") && feReadSrc.includes("export async function readFast("), "file-editor must export readFast and clear stranded inFlight on reload");
+  assert.ok(feMainSrc.includes("getCachedRemoteText(") && feMainSrc.includes("readFast(") && feMainSrc.includes("remote.withDeadline("), "file-editor/main.js must wire L1/L2 SWR cache, 1-RTT conditional look, and bounded SSH deadlines");
 
   // Extract pure buildReadFastScript + parseReadFastOutput and verify on real filesystem
-  const pyMatch = /const READ_FAST_PY = `([\s\S]*?)`\.trim\(\);/.exec(feRemSrc);
+  const pyMatch = /const READ_FAST_PY = `([\s\S]*?)`\.trim\(\);/.exec(feReadSrc);
   assert.ok(pyMatch, "READ_FAST_PY must exist");
   const pyBody = pyMatch[1].replace(/\\\\/g, "\\");
   const pyEscaped = pyBody.replace(/'/g, "'\"'\"'");

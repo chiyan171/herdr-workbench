@@ -17,23 +17,12 @@ import {
   batchGatherForAiCommit,
   batchGitSnapshot,
   batchSurveyAndPeek,
-  buildGitDiffWorkScript,
   buildPureGitCheckoutSpec,
   makeBoundary,
-  parseGitDiffWorkOutput,
   parseGitSnapshotOutput,
   stripLocalProxyEnv,
 } from "../overlay/mods/git-panel/remote-batch.js";
-
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 function localExec(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, {
@@ -179,35 +168,6 @@ test("RG3-RG4: batchSurveyAndPeek discovers multi-repo tree and batchGatherForAi
     assert.ok(gathered.earlier.some((m) => m.includes("init alpha")));
     assert.ok(gathered.added.includes("brand new text"));
     assert.ok(gathered.added.includes("bin.png (not shown)"), "binary untracked file must be marked not shown");
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-// RG5: git-diff 1-RTT work-list script & parser real-git equivalence
-test("RG5: git-diff 1-RTT work-list script returns exact staged/unstaged/untracked/branch/tip", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rg5-"));
-  try {
-    gitRun(tmp, ["init", "-q", "-b", "main"]);
-    fs.writeFileSync(path.join(tmp, "a.js"), "1\n");
-    fs.writeFileSync(path.join(tmp, "b.js"), "1\n");
-    gitRun(tmp, ["add", "-A"]);
-    gitRun(tmp, ["commit", "-q", "-m", "init"]);
-    fs.writeFileSync(path.join(tmp, "a.js"), "2\n");
-    gitRun(tmp, ["add", "a.js"]);
-    fs.writeFileSync(path.join(tmp, "b.js"), "3\n");
-    fs.writeFileSync(path.join(tmp, "c.js"), "4\n");
-
-    const b = makeBoundary();
-    const r = await localExec("sh", ["-c", buildGitDiffWorkScript(), "gd", b, tmp]);
-    assert.equal(r.code, 0);
-    const parsed = parseGitDiffWorkOutput(r.stdout, b);
-    assert.equal(parsed.stagedNames.code, 0);
-    assert.ok(parsed.stagedNames.stdout.includes("a.js"));
-    assert.ok(parsed.unstagedNames.stdout.includes("b.js"));
-    assert.ok(parsed.fresh.stdout.includes("c.js"));
-    assert.equal(parsed.branch.stdout.trim(), "refs/heads/main");
-    assert.match(parsed.tip.stdout.trim(), /^[0-9a-f]{40}$/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

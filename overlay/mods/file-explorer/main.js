@@ -33,7 +33,10 @@ import {
 } from "./remote-batch.js";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 import { formatShortcut } from "./shortcut.js";
-import { daemonBaseUrl, findNodeBin as resolveNodeBin, isWinPlatform, openExternalTarget, pathBase } from "./platform-runtime.js";
+import { daemonFetch } from "./daemon-fetch.js";
+import { findNodeBin as resolveNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { openExternalTarget } from "./open-external.js";
+import { pathBase } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "file-explorer";
@@ -103,7 +106,6 @@ const treeCachePath = (tk) => `${appHome()}/data/file-explorer/tree-cache/${crea
 const findNodeBin = () => resolveNodeBin({ exec, home: home(), appHome: appHome(), platform: window()?.platform });
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
 const EDITOR = "file-editor";
-const DOCVIEW = "docview";
 // The Search panel, which its own command shows.
 const SEARCH = "project-search";
 const CLEAR = "#00000000";
@@ -506,7 +508,6 @@ export default class Files extends View {
 
   docProjKey(root = this.root, on = this.on) { return `${on ?? ""}\n${root ?? ""}`; }
   docFavList(pk = this.docProjKey()) { return this.doc.favs[pk] ?? []; }
-  docFavSet(pk = this.docProjKey()) { return new Set(this.docFavList(pk)); }
   docRecentList(pk = this.docProjKey()) { return this.doc.recents[pk] ?? []; }
   isDocFav(path) { return Boolean(path && this.docFavList().includes(path)); }
 
@@ -600,25 +601,11 @@ export default class Files extends View {
   }
   const paths = fast;
   const sf = `${appHome()}/data/docview/daemon.json`, root = `${appHome()}/data/docview`;
-  const fetchWithTimeout = (u, init = {}, ms = 2000) => {
-    const clean = {};
-    if (init?.method) clean.method = String(init.method);
-    if (init?.headers && typeof init.headers === "object") {
-      const h = {};
-      for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
-      clean.headers = h;
-    }
-    if (init?.body !== undefined) clean.body = init.body;
-    const req = fetch(u, clean);
-    if (!cx?.sleep || !(ms > 0)) return req;
-    req.catch(() => {});
-    return Promise.race([req, cx.sleep(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
-  };
   const readLive = async () => {
     try {
       const st = JSON.parse(await readFile(sf, "utf8"));
       if (st?.v !== 1 || !st.port || !st.token) return null;
-      const r = await fetchWithTimeout(`${daemonBaseUrl(st)}/health`, { headers: { "x-docview-token": st.token } }, 1500);
+      const r = await daemonFetch(st, "/health", { headers: { "x-docview-token": st.token } }, { timeoutMs: 1500, sleepFn: cx });
       return r.ok ? st : null;
     } catch { return null; }
   };
@@ -638,11 +625,11 @@ export default class Files extends View {
   }
   if (!st) return;
   if (paths.length) {
-    await fetchWithTimeout(`${daemonBaseUrl(st)}/prewarm`, {
+    await daemonFetch(st, "/prewarm", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-docview-token": st.token },
       body: JSON.stringify({ paths }),
-    }, 5000).catch(() => {});
+    }, { timeoutMs: 5000, sleepFn: cx }).catch(() => {});
   }
   if (cwd && Array.isArray(items) && items.length) {
     cx.spawn(async (cx2) => {
@@ -664,11 +651,7 @@ export default class Files extends View {
       try { st = JSON.parse(await readFile(sf, "utf8")); } catch { return; }
       if (st?.v !== 1 || !st.port || !st.token) return;
       const pollHealth = async () => {
-        const req = fetch(`${daemonBaseUrl(st)}/health`, { headers: { "x-docview-token": st.token } });
-        req.catch(() => {});
-        const hr = cx?.sleep
-          ? await Promise.race([req, cx.sleep(1500).then(() => null)]).catch(() => null)
-          : await req.catch(() => null);
+        const hr = await daemonFetch(st, "/health", { headers: { "x-docview-token": st.token } }, { timeoutMs: 1500, sleepFn: cx }).catch(() => null);
         return hr?.ok ? await hr.json().catch(() => null) : null;
       };
       let health = await pollHealth();
@@ -696,7 +679,7 @@ export default class Files extends View {
       }
       const queued = [...decks, ...others].slice(0, maxTotal);
       if (!queued.length) return;
-      await fetch(`${daemonBaseUrl(st)}/prewarm`, {
+      await daemonFetch(st, "/prewarm", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-docview-token": st.token },
         body: JSON.stringify({ paths: queued }),
@@ -728,7 +711,7 @@ export default class Files extends View {
         const wd = shared("web.daemon");
         if (!wd?.port || !wd?.token) return;
         for (const file of picked) {
-          await fetch(`http://127.0.0.1:${wd.port}/preload`, {
+          await daemonFetch({ port: wd.port }, "/preload", {
             method: "POST",
             headers: { "Content-Type": "application/json", "x-webview-token": String(wd.token) },
             body: JSON.stringify({ file, readRoot: cwd }),
@@ -741,7 +724,7 @@ export default class Files extends View {
       const readState = async () => {
         const st = JSON.parse(await readFile(hsf, "utf8").catch(() => "null"));
         if (st?.v !== 3 || !st.port || !st.token) return null;
-        const health = await fetch(`${daemonBaseUrl(st)}/health`, { headers: { "x-herdr-token": st.token } }).catch(() => null);
+        const health = await daemonFetch(st, "/health", { headers: { "x-herdr-token": st.token } }).catch(() => null);
         return health?.ok ? st : null;
       };
       let hst = await readState();
@@ -762,7 +745,7 @@ export default class Files extends View {
         }
         if (!hst) return;
       }
-      await fetch(`${daemonBaseUrl(hst)}/prewarm`, {
+      await daemonFetch(hst, "/prewarm", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-herdr-token": String(hst.token) },
         body: JSON.stringify({ items: picked.map((p) => ({ path: p, on })) }),
@@ -1774,7 +1757,6 @@ export default class Files extends View {
       root: this.root,
       on: this.on ?? null,
       editorShown: shared(`${EDITOR}.shown`),
-      docviewShown: shared(`${DOCVIEW}.shown`),
       fileTabs: shared("herdr.fileTabs"),
       tabPanes: panes(),
     });

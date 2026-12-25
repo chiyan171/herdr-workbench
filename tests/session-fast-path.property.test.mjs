@@ -651,7 +651,7 @@ test("SF6: spaces-sidebar optimistic close reads the input box, then updates cat
         assert.deepEqual(closed, []);
         assert.ok(S.runs.some(([c, a]) => c === "pane.rename" && a.pane === "p8" && a.name === "Fix login"));
       }
-      assert.deepEqual(S.shared["session-manager.restarting"] ?? S.shared["pane-names.restarting"] ?? {}, {}, "nothing is left marked as restarting");
+      assert.deepEqual(S.shared["session-manager.restarting"] ?? {}, {}, "nothing is left marked as restarting");
       const release = Object.values(S.shared).flat().find((o) => o?.kind === "restart-release");
       assert.deepEqual([release.sameSession, release.newTerminal], [true, busy ? null : "t8"], "its queue goes with it");
       assert.equal(asked.filter(([a]) => a === "lock-release").length, 1);

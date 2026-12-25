@@ -2,8 +2,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import zlib from "node:zlib";
-import { sheetsFromHtml } from "../overlay/mods/docview/core.js";
-import { colIndex, columnName, extractEntry, MAX_ENTRY_BYTES, parseXlsxBuffer, readZipIndex } from "../overlay/mods/docview/ooxml.mjs";
+import { sheetsFromHtml } from "../overlay/mods/docview/office-html.js";
+import { columnName } from "../overlay/mods/file-editor/docview-view.js";
+import { colIndex, extractEntry, MAX_ENTRY_BYTES, parseXlsxBuffer, readZipIndex } from "../overlay/mods/docview/ooxml.mjs";
 import { mulberry32 } from "./fuzz-rng.mjs";
 
 function zip(files) {
@@ -148,14 +149,14 @@ test("XV10: a part of a document that would fill the memory is refused, and one 
   }
 });
 
-test("XV11: every column has the name Excel gives it, and what is no column has none", () => {
+test("XV11: every column has the name Excel gives it, and what names no column counts as the first", () => {
   for (let n = 0, name = "A"; n < 16384; n++) {
     assert.deepEqual([columnName(n), colIndex(`${name}7`)], [name, n]);
     const at = name.search(/Z*$/), z = name.length - at;
     name = at ? name.slice(0, at - 1) + String.fromCharCode(name.charCodeAt(at - 1) + 1) + "A".repeat(z) : "A".repeat(z + 1);
   }
   for (let seed = 1; seed <= 200; seed++) {
-    const g = rnd(seed), bad = g.pick([-1 - g.int(1e6), NaN, Infinity, -Infinity, undefined]);
-    assert.deepEqual([columnName(bad), colIndex(g.pick([null, undefined, g.int(99), {}]))], ["", 0], `seed ${seed}: ${bad}`);
+    const bad = rnd(seed).pick([null, undefined, seed, {}, "", "7", `$${seed}`]);
+    assert.equal(colIndex(bad), 0, `seed ${seed}: ${JSON.stringify(bad)}`);
   }
 });

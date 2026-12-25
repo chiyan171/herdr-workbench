@@ -18,13 +18,13 @@ import {
   formatCountdown, formatRunTime, parseDaysOfMonthText, parseOnceTimestamp,
   parseTimesText, parseWindowsText, permissionNote, validateSchedule,
 } from "./schedule-engine.js";
-import {
-  AGENT_LABELS, buildModelCatalog, detectSessionAgent, findMatchingWriter,
-  probeLocalModelEnv, schedulerAgentToTool, toolToSchedulerAgent,
-} from "./models.js";
+import { AGENT_LABELS, buildModelCatalog, detectSessionAgent, probeLocalModelEnv } from "./models.js";
+import { findMatchingWriter, schedulerAgentToTool, toolToSchedulerAgent } from "./agent-models.js";
 import ModelMenu, { MODEL_PICK_KEY, modelMenuHeight } from "./model-menu.js";
 import { formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
-import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
+import { daemonFetch } from "./daemon-fetch.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { normSlash, pathBase } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -43,22 +43,6 @@ const stateFile = () => `${dataRoot()}/daemon.json`;
 const daemonScript = () => `${appHome()}/mods/scheduler/scheduler-daemon.mjs`;
 
 const findNode = () => findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
-
-function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
-  const opts = {};
-  if (init?.method) opts.method = String(init.method);
-  if (init?.headers && typeof init.headers === "object") {
-    const h = {};
-    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
-    opts.headers = h;
-  }
-  if (init?.body !== undefined) opts.body = init.body;
-  const req = fetch(url, opts);
-  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
-  if (!sleeper || !(ms > 0)) return req;
-  req.catch(() => {});
-  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
-}
 
 function shouldRetryDaemonError(e) {
   const code = e?.httpStatus;

@@ -124,24 +124,6 @@ function finalizeRows(rows, limit, overflowed) {
   };
 }
 
-export function indexDirectorySync(rootDir, maxDocs = 10000, opts = {}) {
-  const limit = Math.max(1, Number(maxDocs) || 10000);
-  const statCap = Math.max(limit * 5, 50000);
-  const { candidates, overflowed } = collectCandidatePaths(rootDir, statCap, opts);
-  const rows = [];
-  for (let i = 0; i < candidates.length; i++) {
-    const { p, name, ci } = candidates[i];
-    try {
-      const st = fs.statSync(path.join(rootDir, p));
-      if (!st.isFile()) continue;
-      const mtime = Number.isFinite(st.mtimeMs) && st.mtimeMs >= 0 ? Math.floor(st.mtimeMs / 1000) : 0;
-      const size = Number.isFinite(st.size) && st.size >= 0 ? st.size : 0;
-      rows.push({ p, ci, mtime, size, nl: name.toLowerCase(), pl: p.toLowerCase() });
-    } catch {}
-  }
-  return finalizeRows(rows, limit, overflowed);
-}
-
 export async function indexDirectoryAsync(rootDir, maxDocs = 10000, opts = {}) {
   const limit = Math.max(1, Number(maxDocs) || 10000);
   const statCap = Math.max(limit * 5, 50000);
