@@ -673,9 +673,12 @@ const SPACE = (() => { try { return fs.readlinkSync("/proc/self/ns/pid"); } catc
 const HERE = sha1(JSON.stringify([os.hostname(), SPACE, [...new Set(CARDS)].sort()])), MINE = `${process.pid} ${HERE}`;
 const lockOf = (repo) => path.join(repo.store, "busy"), BUSY = "这里正在撤回或恢复。等它做完";
 function lock(repo) {
-  if (atIt(repo)) throw new Error(BUSY);
-  remove(lockOf(repo));
-  try { fs.writeFileSync(lockOf(repo), MINE, { flag: "wx" }); } catch (e) { throw e.code === "EEXIST" ? new Error(BUSY) : e; }
+  // Only an old one is removed: of two that find none, the second would remove the lock of the first.
+  for (const last of [false, true]) {
+    try { fs.writeFileSync(lockOf(repo), MINE, { flag: "wx" }); return; } catch (e) { if (e.code !== "EEXIST") throw e; }
+    if (last || atIt(repo)) throw new Error(BUSY);
+    remove(lockOf(repo));
+  }
 }
 function atIt(repo) {
   const held = text(lockOf(repo)), pid = Number(held.split(" ")[0]);
