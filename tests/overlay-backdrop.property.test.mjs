@@ -30,10 +30,11 @@ function makeRng(seed = 0xbaadc0de) {
   };
 }
 
-test("OB1: backingScaleFactor snapping gives exact 0px panel/GPUI parity across zoom 0.7/0.8/1.0/1.25 and fractional sidebars", () => {
-  const zooms = [0.7, 0.8, 1.0, 1.25];
+test("OB1: backingScaleFactor snapping gives exact 0px panel/GPUI parity at any zoom and with any sidebar", () => {
+  const rnd = makeRng(7);
+  const zooms = [0.7, 0.8, 1.0, 1.25, ...Array.from({ length: 8 }, () => 0.5 + rnd() * 1.5)];
   const scales = [1, 2];
-  const sidebars = [268, 283.5, 311.3, 419.7];
+  const sidebars = [268, 283.5, 311.3, 419.7, ...Array.from({ length: 8 }, () => 180 + rnd() * 300)];
   for (const backingScale of scales) {
     for (const uiZoom of zooms) {
       for (const sw of sidebars) {

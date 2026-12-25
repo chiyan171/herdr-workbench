@@ -133,7 +133,8 @@ async function world(rnd) {
 }
 
 test("whatever happens to Herdr, the page and the host: in the end the page on the screen is that of the tab the person looks at, where that tab is, and it is quiet", async () => {
-  for (let seed = 1; seed <= 50; seed++) {
+  // The last three found two tabs that swapped their pages, and a late button.
+  for (const seed of [...Array(45).keys(), 148, 263, 911]) {
     const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], did = [];
     const w = await world(rnd), { host } = w;
     let n = 0, menu = 0, slow = 0;
