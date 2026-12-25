@@ -8,37 +8,37 @@ import { fileURLToPath } from "node:url";
 
 import {
   MACHINE_META_KEY,
-  MUTED_AGENTS_KEY,
   OPEN_ISOLATION_KEY,
+  classifySharedDefaultRisk,
+  isSharedDefaultSession,
+  normalizeMachineMetaMap,
+} from "../overlay/mods/spaces-sidebar/machine-meta.js";
+import {
+  MUTED_AGENTS_KEY,
+  extractMachineFromAddress,
+  isAgentMuted,
+  isMachineMuted,
+  normalizeMutedStore,
+  toggleMutedMachine,
+} from "../overlay/mods/spaces-sidebar/muted-agents.js";
+import {
   PEER_PROBE_RETRY_MS,
   PEER_PROBE_TTL_MS,
   SHARED_DISMISSED_KEY,
   SWITCH_SESSION_KEY,
-  buildAddMachineArgs,
   buildCarryOverResumeArgv,
   buildRemoteCarryOverShellArgv,
   buildSwitchSessionPlan,
-  canonMutedStore,
-  classifySharedDefaultRisk,
-  clearMutedAll,
   collectCarryOverCandidates,
-  defaultIsolatedSessionName,
   detectCarryOverAgentKind,
   extractCarryOverSessionId,
-  extractMachineFromAddress,
-  filterMutedAgents,
   groupCarryOverBySpace,
-  isAgentMuted,
-  isMachineMuted,
-  isSharedDefaultSession,
-  normalizeMachineMetaMap,
-  normalizeMutedStore,
   parseDefaultPeersJson,
-  shouldSuppressToast,
-  toggleMutedAgent,
-  toggleMutedMachine,
-  validateSessionName,
 } from "../overlay/mods/spaces-sidebar/machine-isolation-core.js";
+import { buildAddMachineArgs } from "../overlay/mods/machine-add-isolated/add-args.js";
+import { canonMutedStore, clearMutedAll, filterMutedAgents, toggleMutedAgent } from "../overlay/mods/mark-agents-unread/muted-edit.js";
+import { defaultIsolatedSessionName, validateSessionName } from "../overlay/mods/spaces-sidebar/session-name.js";
+import { shouldSuppressToast } from "../overlay/mods/toast-names/toast-mute.js";
 import {
   buildAgentGroups,
   detectBackgroundFinishAddresses,

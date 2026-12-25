@@ -211,6 +211,24 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "muted-agents.js",
+    source: "overlay/mods/spaces-sidebar/muted-agents.js",
+    mirrors: [
+      "overlay/mods/mark-agents-unread/muted-agents.js",
+      "overlay/mods/toast-names/muted-agents.js",
+    ],
+  },
+  {
+    name: "machine-meta.js",
+    source: "overlay/mods/spaces-sidebar/machine-meta.js",
+    mirrors: ["overlay/mods/mark-agents-unread/machine-meta.js"],
+  },
+  {
+    name: "session-name.js",
+    source: "overlay/mods/spaces-sidebar/session-name.js",
+    mirrors: ["overlay/mods/machine-add-isolated/session-name.js"],
+  },
+  {
     name: "daemon-fetch.js",
     source: "overlay/mods/file-editor/daemon-fetch.js",
     mirrors: [
@@ -260,15 +278,6 @@ export const SHARED_MIRRORS = [
       "overlay/mods/go-to-file/open-external.js",
       "overlay/mods/pane-names/open-external.js",
       "overlay/mods/project-search/open-external.js",
-    ],
-  },
-  {
-    name: "machine-isolation-core.js",
-    source: "overlay/mods/spaces-sidebar/machine-isolation-core.js",
-    mirrors: [
-      "overlay/mods/mark-agents-unread/machine-isolation-core.js",
-      "overlay/mods/toast-names/machine-isolation-core.js",
-      "overlay/mods/machine-add-isolated/machine-isolation-core.js",
     ],
   },
   {

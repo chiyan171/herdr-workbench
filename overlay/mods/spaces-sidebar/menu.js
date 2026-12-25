@@ -31,10 +31,8 @@ import {
   PREFS_KEY, UNGROUPED_SENTINEL, normalizePrefs, resolveCreationMachine,
   setFocusedMachine, setMachineCustomGroup, togglePinMachine,
 } from "./machine-view-core.js";
-import {
-  MACHINE_META_KEY, MUTED_AGENTS_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk,
-  isMachineMuted, normalizeMachineMetaMap, normalizeMutedStore, toggleMutedMachine,
-} from "./machine-isolation-core.js";
+import { MACHINE_META_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk, normalizeMachineMetaMap } from "./machine-meta.js";
+import { MUTED_AGENTS_KEY, isMachineMuted, normalizeMutedStore, toggleMutedMachine } from "./muted-agents.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const FOLD_CMD_KEY = "spaces-sidebar.foldCmd";

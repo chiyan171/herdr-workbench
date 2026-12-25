@@ -56,12 +56,25 @@ import {
   resolveFocusSyncOnSpaceChange, setAllGroupFold, setFocusedMachine, stableMachineKey, toggleFoldGroup, togglePinMachine,
 } from "./machine-view-core.js";
 import {
-  MACHINE_META_KEY, MUTED_AGENTS_KEY, OPEN_ISOLATION_KEY, PEER_PROBE_RETRY_MS, PEER_PROBE_TTL_MS,
-  SHARED_DISMISSED_KEY, SWITCH_SESSION_KEY, buildRemoteCarryOverShellArgv, buildSwitchSessionPlan,
-  classifySharedDefaultRisk, collectCarryOverCandidates, defaultIsolatedSessionName,
-  groupCarryOverBySpace, isAgentMuted, isMachineMuted, isSharedDefaultSession,
-  normalizeMachineMetaMap, normalizeMutedStore, parseDefaultPeersJson,
+  MACHINE_META_KEY,
+  OPEN_ISOLATION_KEY,
+  classifySharedDefaultRisk,
+  isSharedDefaultSession,
+  normalizeMachineMetaMap,
+} from "./machine-meta.js";
+import { MUTED_AGENTS_KEY, isAgentMuted, isMachineMuted, normalizeMutedStore } from "./muted-agents.js";
+import {
+  PEER_PROBE_RETRY_MS,
+  PEER_PROBE_TTL_MS,
+  SHARED_DISMISSED_KEY,
+  SWITCH_SESSION_KEY,
+  buildRemoteCarryOverShellArgv,
+  buildSwitchSessionPlan,
+  collectCarryOverCandidates,
+  groupCarryOverBySpace,
+  parseDefaultPeersJson,
 } from "./machine-isolation-core.js";
+import { defaultIsolatedSessionName } from "./session-name.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "spaces-sidebar";
