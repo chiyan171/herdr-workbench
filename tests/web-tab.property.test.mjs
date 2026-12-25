@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { after, test } from "node:test";
-import { enterOverlay, leaveOverlay, openOverlayAfterWebViewHide } from "../overlay/mods/web-viewer/overlay-guard.js";
+import { openOverlayAfterWebViewHide } from "../overlay/mods/tabs-names/overlay-gate.js";
+import { enterOverlay, leaveOverlay } from "../overlay/mods/web-viewer/overlay-guard.js";
 import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__webTab = {};

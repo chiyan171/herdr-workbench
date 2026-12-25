@@ -37,13 +37,13 @@ test("RS1: git-panel, scheduler, browser-annotator, spaces-sidebar host-task sto
     "git-panel refresh() must clear this.stale = false on early return when !cwd");
 
   const sched = readMod("overlay/mods/scheduler/main.js");
-  assert.match(sched, /function fetchWithTimeout/, "scheduler must define fetchWithTimeout");
+  assert.match(sched, /daemonFetch\(/, "scheduler must ask its daemon with a time limit");
   assert.match(sched, /app\(\)\?\.visible === false/, "scheduler 5s timer must skip when window hidden");
   assert.match(sched, /_refreshing/, "scheduler refresh() must be single-flight");
   assert.ok(!sched.includes("fs.mkdir("), "scheduler must not call uncaught fs.mkdir() on boot");
 
   const ba = readMod("overlay/mods/browser-annotator/main.js");
-  assert.match(ba, /function fetchWithTimeout/, "browser-annotator must define fetchWithTimeout");
+  assert.match(ba, /daemonFetch\(/, "browser-annotator must ask its daemon with a time limit");
   assert.match(ba, /app\(\)\?\.visible === false/, "browser-annotator timer must skip when window hidden");
   assert.match(ba, /_refreshing/, "browser-annotator refresh() must be single-flight");
   assert.ok(!ba.includes("fs.mkdir("), "browser-annotator must not call uncaught fs.mkdir() on boot");
@@ -265,9 +265,4 @@ test("RS6: close() cancels watchers/timers and releases UI handles across major 
   const ss = readMod("overlay/mods/spaces-sidebar/main.js");
   assert.match(ss, /close\s*\(\s*\)\s*\{[\s\S]*this\.watching[\s\S]*\.cancel\?\.\(\)/);
 
-  const sn = readMod("overlay/mods/side-names/spaces.js");
-  assert.match(sn, /close\s*\(\s*\)\s*\{[\s\S]*this\.watching[\s\S]*\.cancel\?\.\(\)/);
-
-  const snMain = readMod("overlay/mods/side-names/main.js");
-  assert.match(snMain, /close\s*\(\s*\)\s*\{[\s\S]*this\.spaces\?\.close\?\.\(\)/);
 });

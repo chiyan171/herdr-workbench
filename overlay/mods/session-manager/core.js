@@ -973,21 +973,6 @@ export function resolveRestoreTarget({
     : { action: "space.new", folder: dir, tab: name };
 }
 
-function argvRunsSession(argv, id) {
-  if (!Array.isArray(argv) || !id) return false;
-  const i = argv.indexOf(id);
-  if (i >= 0) {
-    if (argv.includes("--fork-session") && argv[i - 1] === "--resume") return false;
-    return true;
-  }
-  // Also match `--conversation=<id>` / `--resume=<id>` / `--session=<id>`
-  for (let j = 0; j < argv.length; j++) {
-    const a = String(argv[j] ?? "");
-    if (a.endsWith(`=${id}`)) return true;
-  }
-  return false;
-}
-
 // Scan live Herdr terminals and map sessionId -> terminal in O(T * avg_argv) instead of O(T * S).
 // Eliminates 40,000+ scans per render frame that caused 50ms QuickJS `interrupted` errors.
 export function detectLiveSessionIds(terminalsList, knownIds = null) {
@@ -1888,30 +1873,6 @@ export function buildSessionRows({
 export function canDeleteSession(session, liveIds = null) {
   if (!session) return false;
   return !isLiveInSet(liveIds, session);
-}
-
-export function nextDetailKeyAfterDelete(rows = [], deletedKeys = new Set(), currentDetailKey = null) {
-  if (!currentDetailKey) return null;
-  if (!deletedKeys?.has?.(currentDetailKey)) return currentDetailKey;
-  const sessionKeys = [];
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    if (r?.type === "session" && r.session) sessionKeys.push(sessionItemKey(r.session));
-  }
-  const idx = sessionKeys.indexOf(currentDetailKey);
-  if (idx < 0) {
-    for (let i = 0; i < sessionKeys.length; i++) {
-      if (!deletedKeys.has(sessionKeys[i])) return sessionKeys[i];
-    }
-    return null;
-  }
-  for (let i = idx + 1; i < sessionKeys.length; i++) {
-    if (!deletedKeys.has(sessionKeys[i])) return sessionKeys[i];
-  }
-  for (let i = idx - 1; i >= 0; i--) {
-    if (!deletedKeys.has(sessionKeys[i])) return sessionKeys[i];
-  }
-  return null;
 }
 
 export function mergeUndoState(prevUndo, nextUndo) {

@@ -49,8 +49,6 @@ export const RANGES = [
 export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 export const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-const pad = (n) => (n < 10 ? "0" : "") + n;
-export const dayString = (ms) => { const t = new Date(ms); return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`; };
 export function dayMs(d) {
   const [y, m, dd] = d.split("-").map(Number);
   return new Date(y, m - 1, dd).getTime();

@@ -228,28 +228,6 @@ function readDiskStoreUnlocked(storePath) {
   return { existed: true, store: normalizeStore(res.data) };
 }
 
-export function restoreStoreFromBackup(storePath = DEFAULT_STORE_PATH) {
-  const lock = acquireStoreLock(storePath);
-  try {
-    const bakPath = `${storePath}.bak`;
-    const res = readJsonClassified(bakPath);
-    if (res.status !== "ok") {
-      throw new Error(`Prompt store backup unavailable or invalid (${bakPath})`);
-    }
-    const bakStore = normalizeStore(res.data);
-    // Propagate primary I/O errors (EIO/EACCES); only missing/corrupt/ok primary may proceed to explicit backup restore.
-    const curRes = readJsonClassified(storePath);
-    const primaryRev = curRes.status === "ok" ? (Number(curRes.data?.revision) || 0) : 0;
-    const hwmRev = readRevHwmUnlocked(storePath);
-    // Assign a strictly fresh CAS revision (> high-water mark, primary, and backup) AND preserve healthy .bak!
-    const nextRev = Math.max(hwmRev, primaryRev, Number(bakStore.revision) || 0) + 1;
-    const restored = saveStoreAtomicUnlocked(storePath, { ...bakStore, revision: nextRev }, { skipBackupCopy: true });
-    return { ok: true, store: restored, revision: restored.revision };
-  } finally {
-    releaseStoreLock(lock);
-  }
-}
-
 export function runStoreTx(storePath, { seedStarter = false, mutate }) {
   const lock = acquireStoreLock(storePath);
   try {

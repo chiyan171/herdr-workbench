@@ -58,16 +58,8 @@ import { collectSessions } from "../overlay/mods/session-manager/session-index.m
 import { applySessionOp } from "../overlay/mods/session-manager/session-ops.mjs";
 import { runRemotePython } from "../overlay/mods/session-manager/remote-exec.js";
 import { readSessionDetailsBatch } from "../overlay/mods/session-manager/session-detail.mjs";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const pick = (rng, arr) => arr[Math.floor(rng() * arr.length)];
 
 // SM1: isDirMatch boundary safety + buildSessionRows unique keys & conservation across all 3 scopes
@@ -682,9 +674,9 @@ test("SM14: cleanSessionTitle unwraps USER_REQUEST and session-ops preserves met
   }
 });
 
-// SM15: Zero-CLS delete state machine (canDeleteSession, nextDetailKeyAfterDelete, mergeUndoState, 3-delete -> 1-undo E2E)
-test("SM15: nextDetailKeyAfterDelete auto-advances across 200 random lists, mergeUndoState accumulates deletes, and single restore recovers all 3 files", async () => {
-  const { canDeleteSession, nextDetailKeyAfterDelete, mergeUndoState } = await import("../overlay/mods/session-manager/core.js");
+// SM15: Zero-CLS delete state machine (canDeleteSession, mergeUndoState, 3-delete -> 1-undo E2E)
+test("SM15: canDeleteSession blocks live sessions, mergeUndoState accumulates deletes, and single restore recovers all 3 files", async () => {
+  const { canDeleteSession, mergeUndoState } = await import("../overlay/mods/session-manager/core.js");
 
   // 1. canDeleteSession blocks live sessions and allows non-live sessions
   const liveSet = new Set(["s1"]);
@@ -692,36 +684,7 @@ test("SM15: nextDetailKeyAfterDelete auto-advances across 200 random lists, merg
   assert.equal(canDeleteSession({ id: "s2", agent: "claude" }, liveSet), true);
   assert.equal(canDeleteSession(null, liveSet), false);
 
-  // 2. nextDetailKeyAfterDelete across 200 randomized row lists & delete subsets
-  const rng = makeRng(9115);
-  for (let t = 0; t < 200; t++) {
-    const count = 1 + Math.floor(rng() * 15);
-    const rows = [{ type: "section", key: "sec:today" }];
-    const keys = [];
-    for (let i = 0; i < count; i++) {
-      const s = { id: `d_${i}`, agent: i % 2 === 0 ? "claude" : "codex" };
-      rows.push({ type: "session", key: `sess:${s.agent}:${s.id}`, session: s });
-      keys.push(sessionItemKey(s));
-    }
-    const cur = keys[Math.floor(rng() * keys.length)];
-    const delSet = new Set(keys.filter(() => rng() < 0.45));
-    const next = nextDetailKeyAfterDelete(rows, delSet, cur);
-    if (!delSet.has(cur)) {
-      assert.equal(next, cur, "must keep currentDetailKey when not deleted");
-    } else {
-      assert.equal(delSet.has(next), false, "must NEVER return a deleted key");
-      const remaining = keys.filter((k) => !delSet.has(k));
-      if (!remaining.length) assert.equal(next, null);
-      else assert.ok(remaining.includes(next), "must return a surviving session key");
-    }
-  }
-  // Explicit forward -> backward fallback check
-  const fixedRows = ["a", "b", "c"].map((id) => ({ type: "session", session: { agent: "claude", id } }));
-  assert.equal(nextDetailKeyAfterDelete(fixedRows, new Set(["claude:a"]), "claude:a"), "claude:b");
-  assert.equal(nextDetailKeyAfterDelete(fixedRows, new Set(["claude:c"]), "claude:c"), "claude:b");
-  assert.equal(nextDetailKeyAfterDelete(fixedRows, new Set(["claude:a", "claude:b", "claude:c"]), "claude:b"), null);
-
-  // 3. mergeUndoState accumulates sequential deletes and resets when kind switches
+  // 2. mergeUndoState accumulates sequential deletes and resets when kind switches
   let u = null;
   u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "1" }], label: "已删除 1 条会话" });
   u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "2" }], label: "已删除 1 条会话" });
@@ -789,7 +752,6 @@ test("SM15: nextDetailKeyAfterDelete auto-advances across 200 random lists, merg
   const delIdx = smSrc.indexOf("deleteSessionsImmediate(");
   const delBody = smSrc.slice(delIdx, smSrc.indexOf("executeUndo(", delIdx));
   assert.ok(delBody.indexOf("this.rebuildPrepared()") < delBody.indexOf('runSessionOp("delete"'), "deleteSessionsImmediate must apply optimistic state BEFORE async runSessionOp");
-  assert.equal(delBody.includes("nextDetailKeyAfterDelete("), false, "deleting a session must clear active detailKey to null rather than jumping into another session detail");
   const archIdx = smSrc.indexOf("runBatchArchive(");
   const archBody = smSrc.slice(archIdx, smSrc.indexOf("startRename(", archIdx));
   assert.ok(archBody.includes("{ silent: true }"), "runBatchArchive must persist silently after 1-frame optimistic update");
@@ -1049,7 +1011,8 @@ test("SM20: safe in-place idle CLI reconnect enforces busy/shell-wrapped/no-ctrl
   );
 
   // 2. Mock hc CLI E2E tests for reconnectLiveTerminal
-  const { reconnectLiveTerminal, sanitizeHcEnv, HC_CALLER_ENV_KEYS } = await import("../overlay/mods/session-manager/session-ops.mjs");
+  const { reconnectLiveTerminal } = await import("../overlay/mods/session-manager/session-ops.mjs");
+  const { sanitizeHcEnv, HC_CALLER_ENV_KEYS } = await import("../overlay/mods/session-manager/hc-rpc.mjs");
   // Property fuzz: sanitizeHcEnv always strips caller identity env vars without mutating input or dropping HC_SESSION/HC_SOCKET
   for (let i = 0; i < 100; i++) {
     const dirty = {

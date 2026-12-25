@@ -13,7 +13,8 @@
 import { appHome, exec, home, shared, setShared, readTextFile, writeTextFile, window as app } from "herdr";
 import * as search from "./search.js";
 import * as remote from "./remote.js";
-import { findNodeBin, isWinPlatform, normSlash, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { normSlash, pathBase, pathParent, pathUnder } from "./paths.js";
 
 const KEY = "project-search.request";
 // A request older than this was left by a window that closed before taking it.
@@ -58,6 +59,7 @@ export function take(panel) {
 const PID_FILE = 'f="${TMPDIR:-/tmp}/herdr-project-search.$t"';
 // Python 3 streaming fallback emitting 100% rg --json compatible match + summary lines when rg is absent on remote hosts.
 const PY_FALLBACK = `import fnmatch, json, os, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 limit = int(sys.argv[1])
 args = sys.argv[2:]
 ignore_case = False; fixed = False; word = False; hidden = False; crlf = False; globs = []; pat = None
@@ -116,16 +118,22 @@ links = {"": False}
 def linked(p):
     if p not in links: links[p] = linked(os.path.dirname(p)) or os.path.islink(p)
     return links[p]
-count = 0
-for rel in files:
-    if not allow(rel) or linked(rel): continue
+def read(p):
     try:
-        st = os.stat(rel)
-        if st.st_size == 0 or st.st_size > 4 * 1024 * 1024: continue
-        raw = open(rel, "rb").read()
-        if b"\\x00" in raw[:8192]: continue
-        txt = raw.decode("utf-8", "replace")
-    except OSError: continue
+        st = os.stat(p)
+        if st.st_size == 0 or st.st_size > 4 * 1024 * 1024: return None
+        with open(p, "rb") as f: raw = f.read()
+        return None if b"\\x00" in raw[:8192] else raw.decode("utf-8", "replace")
+    except OSError: return None
+# Many at once: where a virus scanner looks at each file as it is opened, one after another took 10 times as long.
+def texts():
+    want = [p for p in files if allow(p) and not linked(p)]
+    with ThreadPoolExecutor(32) as pool:
+        for k in range(0, len(want), 256):
+            for pair in zip(want[k:k + 256], pool.map(read, want[k:k + 256])): yield pair
+count = 0
+for rel, txt in texts():
+    if txt is None: continue
     # As ripgrep: a line ends at a line feed only, and what ends it is never matched.
     for lno, line in enumerate(txt.split("\\n"), 1):
         subs = []
@@ -149,7 +157,7 @@ else
   rm -f "$f"; exit 127
 fi
 s=$?; rm -f "$f"; exit $s`;
-export { FIND as FIND_SCRIPT, PY_FALLBACK };
+export { PY_FALLBACK };
 const KEEP = 'index($0, "{\\"type\\":\\"match\\"") == 1 { if (++k > n) exit; print; next } index($0, "{\\"data\\":") == 1 { print }';
 // Ends the search whose token is $1: ripgrep and the rest of its pipeline, its shell's
 // children. A search already over has no file, and nothing happens.

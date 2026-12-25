@@ -350,21 +350,6 @@ export function toggleSectionOpen(item, { foldedSet, idleExpandedSet, idleOpen =
 }
 
 /**
- * Auto-unfold only when keyboard/external focus *transitions* onto an agent hidden inside a folded group.
- * Never fights a user manually clicking a header to fold the group containing an already-focused agent.
- */
-export function resolveAutoUnfoldGroup(groups, focusedAddress, lastFocusedAddress, foldedSet, idleOpen) {
-  if (!focusedAddress || focusedAddress === lastFocusedAddress) return null;
-  for (let i = 0; i < (groups?.length ?? 0); i++) {
-    const g = groups[i];
-    if (!g?.members?.some((a) => a.address === focusedAddress)) continue;
-    if (g.idle) return idleOpen ? null : { kind: "idle", id: g.id };
-    return foldedSet?.has?.(g.id) ? { kind: "group", id: g.id } : null;
-  }
-  return null;
-}
-
-/**
  * Resolve all folded ancestors (outer group + adaptive status sub-section) that must unfold
  * when focus transitions onto a hidden agent. Never fights manual folding when focus is unchanged,
  * and never auto-unfolds default-folded Idle spaces or Idle sub-sections in `space-priority`.

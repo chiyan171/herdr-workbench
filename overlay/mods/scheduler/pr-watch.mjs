@@ -28,9 +28,9 @@ export function newsOf({ told, onPass }, seen) {
   return end || news.failing.length || news.conflict || news.passed || news.talk.length ? news : null;
 }
 
-/** All there is to know after `seen`. */
+/** All there is to know after `seen`. Every id a look still shows is kept, however old. */
 const knowing = (seen, { since = seen.newest, seen: ids = [], conflict = null } = {}) => ({
-  since, seen: [...new Set([...ids, ...seen.talk.map((c) => c.id)])].slice(-300),
+  since, seen: [...ids.filter((id) => !seen.talk.some((c) => c.id === id)).slice(-300), ...seen.talk.map((c) => c.id)],
   failing: seen.failing.map((c) => c.id), conflict: seen.conflict ?? conflict, passed: seen.passed,
 });
 
@@ -171,6 +171,9 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
     if (seen.quota?.remaining < SPARE) pausedUntil.set(server(w), seen.quota.resetAt);
     if (!seen.talk) Object.assign(seen, { talk: last.talk, newest: last.newest });
     if (!w.told) w.told = knowing(seen);
+    // A look shows the last ones only. What newer ones pushed out before the agent knew of it is kept; what somebody deleted is not.
+    const pushedOut = (c) => c.at >= w.told.since && !w.told.seen.includes(c.id) && !seen.talk.some((x) => x.id === c.id || x.kind.slice(0, 2) === c.kind.slice(0, 2) && x.at < c.at);
+    seen.talk = [...last?.talk.filter(pushedOut) ?? [], ...seen.talk];
     // What is over may be told again when it comes back.
     w.told.failing = w.told.failing.filter((id) => seen.failing.some((c) => c.id === id));
     if (w.told.conflict === null || !seen.conflict) w.told.conflict = seen.conflict ?? w.told.conflict; // GitHub needs a moment to find out

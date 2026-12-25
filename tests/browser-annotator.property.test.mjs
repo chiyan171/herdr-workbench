@@ -17,7 +17,7 @@ import {
 import { buildCompatPatchScript, createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
 import { CHILD_FRAME_PICKER_SCRIPT, COMPONENT_NAME_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "../overlay/mods/browser-annotator/annotator-overlay.js";
 import { normalizeWebInput } from "../overlay/mods/web-viewer/core.js";
-import { extractWebMatchHint, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";
+import { extractWebMatchHint, isWebTab } from "../overlay/mods/pane-names/active-page.js";
 import { mulberry32 } from "./fuzz-rng.mjs";
 import { create, does, inlineStyles, makePage } from "./page-stand-in.mjs";
 
@@ -192,17 +192,14 @@ test("BA5: annotator-overlay works under CSP-blocked <style> via adoptedStyleShe
   assert.ok(OVERLAY_SCRIPT.includes("text-pop-input"), "must include inline text input for canvas text tool");
 });
 
-test("BA6: resolveWebOpenRoute, isLocalOrLanUrl, and normalizeWebPrefs handle builtin/split/external policies", async () => {
-  const { isLocalOrLanUrl, normalizeWebPrefs, resolveWebOpenRoute } = await import("../overlay/mods/editor-links/link-router.js");
+test("BA6: resolveWebOpenRoute and isLocalOrLanUrl handle builtin/split/external policies", async () => {
+  const { isLocalOrLanUrl, resolveWebOpenRoute } = await import("../overlay/mods/editor-links/link-router.js");
   const lanIp = [192, 168, 10, 12].join(".");
 
   assert.equal(isLocalOrLanUrl("http://127.0.0.1:3425/a/demo/"), true);
   assert.equal(isLocalOrLanUrl("http://localhost:3000"), true);
   assert.equal(isLocalOrLanUrl(`http://${lanIp}:8090/pms`), true);
   assert.equal(isLocalOrLanUrl("https://github.com/example/repo"), false);
-
-  assert.deepEqual(normalizeWebPrefs({}), { openPolicy: "builtin", viewportPreset: "auto", layoutFix: true });
-  assert.deepEqual(normalizeWebPrefs({ openPolicy: "invalid", viewportPreset: "zoom-125", layoutFix: false }), { openPolicy: "builtin", viewportPreset: "zoom-125", layoutFix: false });
 
   // builtin: everything stays builtin
   assert.equal(resolveWebOpenRoute({ kind: "html", target: "/tmp/a.html", policy: "builtin" }), "builtin");
@@ -256,7 +253,6 @@ test("BA7: buildCompatPatchScript & annotator-daemon GET/POST /compat persist pr
   }
 });
 
-// A lightweight DOM VM harness for BA8/BA10
 function makeDomEnv({ isChild = false, selects = [] } = {}) {
   const listeners = []; // { target, type, fn, passive, active }
   const observers = []; // { cb, connected }

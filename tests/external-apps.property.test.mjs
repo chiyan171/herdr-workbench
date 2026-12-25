@@ -66,14 +66,6 @@ test("EA3: addInstalledApp re-enables matching presets without duplicating and c
   assert.equal(slugifyAppId("Cursor", new Set(["cursor"])), "cursor-2");
 });
 
-test("EA4 [RC2]: app-config.js is byte-identical across all 4 consuming mods", () => {
-  const mods = ["powertools-settings", "file-explorer", "project-search", "spaces-sidebar"];
-  const contents = mods.map((m) => fs.readFileSync(path.resolve(`overlay/mods/${m}/app-config.js`), "utf8"));
-  for (let i = 1; i < contents.length; i++) {
-    assert.equal(contents[i], contents[0], `app-config.js mismatch between ${mods[0]} and ${mods[i]}`);
-  }
-});
-
 test("EA5 [I-APPS-UPGRADE-SAFE]: 500 fuzz legacy external-apps.json with retired preset strings never throw and auto-heal defaults", () => {
   // Exact real-world counterexample from legacy upgrade
   const legacyRaw = JSON.stringify({

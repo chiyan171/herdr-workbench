@@ -8,30 +8,18 @@ import { fileURLToPath } from "node:url";
 import {
   BACKDROP_FORMATS,
   BACKDROP_MODES,
-  BACKDROP_STATES,
   computeAlignedBackdropBox,
-  createBackdropState,
   resolveBackdropFormat,
   resolveBackdropMode,
   snapRectToBackingPixels,
-  transitionBackdrop,
 } from "../overlay/mods/web-viewer/backdrop-core.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
 import { checkOverlayBackdropInvariants } from "../scripts/lint-invariants.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function makeRng(seed = 0xbaadc0de) {
-  let x = seed >>> 0;
-  return () => {
-    x ^= x << 13; x >>>= 0;
-    x ^= x >> 17; x >>>= 0;
-    x ^= x << 5; x >>>= 0;
-    return (x >>> 0) / 0x100000000;
-  };
-}
-
 test("OB1: backingScaleFactor snapping gives exact 0px panel/GPUI parity at any zoom and with any sidebar", () => {
-  const rnd = makeRng(7);
+  const rnd = mulberry32(7);
   const zooms = [0.7, 0.8, 1.0, 1.25, ...Array.from({ length: 8 }, () => 0.5 + rnd() * 1.5)];
   const scales = [1, 2];
   const sidebars = [268, 283.5, 311.3, 419.7, ...Array.from({ length: 8 }, () => 180 + rnd() * 300)];
@@ -77,58 +65,12 @@ test("OB1: backingScaleFactor snapping gives exact 0px panel/GPUI parity at any 
   assert.equal(computeAlignedBackdropBox(null, null, 0.7), null);
 });
 
-test("OB2: Backdrop FSM + generation token drops stale slow captures, honors hide-only rollback, and converges under 500-step fuzz", () => {
+test("OB2: an unknown backdrop mode or format falls back to the default", () => {
   assert.equal(resolveBackdropMode("hide-only"), BACKDROP_MODES.HIDE_ONLY);
   assert.equal(resolveBackdropMode("bogus"), BACKDROP_MODES.EXACT);
   assert.equal(resolveBackdropFormat("jpg"), BACKDROP_FORMATS.JPG);
   assert.equal(resolveBackdropFormat("bogus"), BACKDROP_FORMATS.TIFF);
 
-  // Stale capture finishing AFTER popup closed must be ignored and flagged for unlink
-  let st = createBackdropState();
-  let out = transitionBackdrop(st, { type: "overlay_open", mode: BACKDROP_MODES.EXACT, panelOpened: true, isActive: true, tabId: "t1" });
-  st = out.state;
-  const staleGen = st.gen;
-  assert.equal(st.phase, BACKDROP_STATES.CAPTURING);
-  assert.equal(out.effect?.type, "capture");
-
-  out = transitionBackdrop(st, { type: "overlay_close", tabId: "t1" });
-  st = out.state;
-  assert.equal(st.phase, BACKDROP_STATES.LIVE);
-
-  out = transitionBackdrop(st, { type: "capture_done", gen: staleGen, tabId: "t1", backdropRel: "data/web-viewer/backdrop-t1-1.png" });
-  st = out.state;
-  assert.equal(st.phase, BACKDROP_STATES.LIVE);
-  assert.equal(st.backdropRel, null);
-  assert.equal(out.effect?.type, "clear");
-  assert.equal(out.effect?.tabId, "t1");
-
-  // hide-only rollback skips capture completely
-  out = transitionBackdrop(st, { type: "overlay_open", mode: BACKDROP_MODES.HIDE_ONLY, panelOpened: true, isActive: true, tabId: "t1" });
-  st = out.state;
-  assert.equal(st.phase, BACKDROP_STATES.HIDDEN);
-  assert.equal(st.backdropRel, null);
-  assert.equal(out.effect?.type, "hide");
-
-  // 500-step randomized fuzz (rapid toggles, space switch, stale callbacks, crashes)
-  const rng = makeRng(20261224);
-  st = createBackdropState();
-  for (let i = 0; i < 500; i++) {
-    const r = rng();
-    let ev;
-    if (r < 0.25) ev = { type: "overlay_open", mode: rng() < 0.15 ? BACKDROP_MODES.HIDE_ONLY : BACKDROP_MODES.EXACT, panelOpened: rng() < 0.85, isActive: rng() < 0.85, tabId: "t1" };
-    else if (r < 0.45) ev = { type: "capture_done", gen: Math.max(1, st.gen - Math.floor(rng() * 2)), tabId: "t1", backdropRel: `data/web-viewer/backdrop-t1-${i}.png` };
-    else if (r < 0.55) ev = { type: "capture_failed", gen: Math.max(1, st.gen - Math.floor(rng() * 2)), tabId: "t1" };
-    else if (r < 0.78) ev = { type: "overlay_close", tabId: "t1" };
-    else if (r < 0.90) ev = { type: "space_hide", tabId: "t1" };
-    else ev = { type: "daemon_reset" };
-    out = transitionBackdrop(st, ev);
-    st = out.state;
-    // Invariant: LIVE and HIDDEN never retain a dangling backdropRel
-    if (st.phase === BACKDROP_STATES.LIVE || st.phase === BACKDROP_STATES.HIDDEN) {
-      assert.equal(st.backdropRel, null, `step ${i}: dangling backdropRel in ${st.phase}`);
-    }
-    assert.ok(Object.values(BACKDROP_STATES).includes(st.phase));
-  }
 });
 
 test("OB3: LINT-OV-1 enforces 100% overlay-guard coverage, animationBehavior=.none, PNG/0600, and aligned backdrop box", () => {

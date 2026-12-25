@@ -54,7 +54,7 @@ export function normalizeQueueStore(raw, now = Date.now()) {
 
       // Crash/reload recovery: an item persisted as `inFlightItem` was mid-dispatch when the app closed.
       // NEVER drop it and NEVER silently auto-resend it (side effects unknown): restore at head, paused for confirmation.
-      const recoveredInFlight = normalizeQueueItem(entry.inFlightItem);
+      const recoveredInFlight = entry.inFlightItem?.dropped ? null : normalizeQueueItem(entry.inFlightItem);
       if (recoveredInFlight) {
         if (!items.some((x) => x.id === recoveredInFlight.id)) {
           items.unshift({ ...recoveredInFlight, uncertainDispatch: true });
@@ -193,7 +193,7 @@ export function hasQueuedCompact(store, addr, predicate = null) {
 function takeAway(store, ids) {
   let some = false;
   for (const entry of Object.values(store.byTerminal)) {
-    if (ids.includes(entry.inFlightItem?.id)) entry.inFlightItem.dropped = true;
+    if (ids.includes(entry.inFlightItem?.id)) some = entry.inFlightItem.dropped = true;
     const left = entry.items.filter((x) => !ids.includes(x.id));
     some ||= left.length < entry.items.length;
     entry.items = left;
@@ -266,20 +266,29 @@ export function clearQueue(store, addr, ids) {
   if (entry && !entry.items.length && !entry.paused) entry.lastError = null;
 }
 
+/** Where an item goes back to: behind those that were ahead of it and are still there. A place counted from the front is another one once something ahead has gone. */
+const placeOf = (items, ahead = []) => items.reduce((at, x, i) => ahead.includes(x.id) ? i + 1 : at, 0);
+
+/** The ids of what is ahead of the place `at` in a queue, for placeOf() later. What is on its way counts: it may come back. */
+export const aheadOf = ({ items, inFlightItem: flight }, at) => [...items.slice(0, at).map((x) => x.id), ...(flight && placeOf(items, flight.ahead) <= at ? [flight.id] : [])];
+
 /** What an undo needs of the entry, which may go with its last item: whose it was, and that it stood still, and why. */
 export function beforeRemoval({ title, created, gone, goneAt, paused, lastError, restartHold } = {}) {
   return { title, created, gone, goneAt, paused, lastError: lastError || (restartHold && !restartHold.prevPaused ? "会话重启过，队列已暂停，确认后点「恢复队列」" : null) };
 }
 
-/** Puts items that were taken off the queue back at `at`, but none that was sent after all. `was`: beforeRemoval(). */
-export function putBackItems(store, addr, items, at, was) {
+/** Puts items that were taken off the queue back behind `ahead` (aheadOf()), but none that was sent after all. `was`: beforeRemoval(). */
+export function putBackItems(store, addr, items, ahead, was) {
   const known = store.byTerminal[addr], entry = ensureEntry(store, addr);
   if (!known) Object.assign(entry, was);
   else if (was?.lastError) halt(entry, was.lastError); // it may have been sent already
   else if (was?.created && was.created !== (entry.created ??= was.created)) halt(entry, REPLACED);
+  if (items.some((x) => store.unsure?.includes(x.id))) halt(entry, "放回的指令可能已经送到，确认后点「恢复队列」"); // deleted on its way, and nobody knows how that ended
   if (items.some((x) => x.id === entry.inFlightItem?.id)) delete entry.inFlightItem.dropped;
   const there = Object.values(store.byTerminal).flatMap((e) => [...e.items, e.inFlightItem]).map((x) => x?.id).concat(store.sent ?? []); // it may have gone to another terminal
-  entry.items.splice(at, 0, ...items.filter((x) => !there.includes(x.id)));
+  const back = items.filter((x) => !there.includes(x.id)), flight = entry.inFlightItem;
+  if (flight && !ahead?.includes(flight.id)) flight.ahead = [...flight.ahead ?? [], ...back.map((x) => x.id)]; // they were before it
+  entry.items.splice(placeOf(entry.items, ahead), 0, ...back);
 }
 
 /** Gives everything a terminal's queue holds to another terminal, behind what is there. */
@@ -453,11 +462,11 @@ export function claimItem(store, addr, itemId, now = Date.now()) {
   const entry = store?.byTerminal?.[addr];
   const at = entry?.items.findIndex((x) => x.id === itemId) ?? -1;
   if (at < 0 || entry.inFlight || isLockActive(entry.restartHold, now)) return null;
-  const [item] = entry.items.splice(at, 1);
+  const ahead = aheadOf(entry, at), [item] = entry.items.splice(at, 1);
   entry.inFlight = true;
   holdRanOut(entry, now);
   entry.restartHold = null;
-  entry.inFlightItem = { ...item, dispatchedAt: now, at };
+  entry.inFlightItem = { ...item, dispatchedAt: now, ahead };
   entry.idleSince = null;
   if (!entry.paused) entry.lastError = null;
   return item;
@@ -467,8 +476,8 @@ export function claimItem(store, addr, itemId, now = Date.now()) {
 export function requeueInFlight(store, addr) {
   const entry = store?.byTerminal?.[addr];
   if (!entry?.inFlightItem) return;
-  const { dispatchedAt: _when, at, dropped, ...item } = entry.inFlightItem;
-  if (!dropped) entry.items.splice(at ?? 0, 0, item);
+  const { dispatchedAt: _when, ahead, dropped, ...item } = entry.inFlightItem;
+  if (!dropped) entry.items.splice(placeOf(entry.items, ahead), 0, item);
   entry.inFlight = false;
   entry.inFlightItem = null;
   entry.idleSince = null;
@@ -482,10 +491,11 @@ export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null
   entry.inFlightItem = null;
   entry.idleSince = null;
   if (ok && prevItem) store.sent = [...(store.sent ?? []), prevItem.id].slice(-200); // longer than an undo is offered
+  if (!ok && prevItem?.dropped) store.unsure = [...(store.unsure ?? []), prevItem.id].slice(-200);
   if (!ok) {
     const restore = !prevItem?.dropped && (itemToRequeue || prevItem);
     if (restore && !entry.items.some((x) => x.id === restore.id)) {
-      entry.items.splice(prevItem?.at ?? 0, 0, restore);
+      entry.items.splice(placeOf(entry.items, prevItem?.ahead), 0, restore);
     }
     entry.paused = true;
     entry.failedAt = Date.now(); // the same words can come twice, so a click says when it was made

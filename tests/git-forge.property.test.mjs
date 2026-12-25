@@ -28,17 +28,15 @@ import {
 } from "../overlay/mods/git-panel/forge-core.js";
 import {
   buildModelCatalog,
-  buildWriterArgv,
   PROBE_TOOLS_CMD,
-  RUN_WRITER_CMD,
   detectSessionAgent,
   parseAgyModels,
   parseClaudeModels,
   parseCodexModels,
   parseOpenCodeModels,
   parsePiModels,
-  resolveDefaultWriter,
 } from "../overlay/mods/git-panel/models.js";
+import { buildWriterArgv, RUN_WRITER_CMD, resolveDefaultWriter } from "../overlay/mods/git-panel/writer.js";
 import { computeGitLayout } from "../overlay/mods/git-panel/refs-tree.js";
 
 test("GF1: parseRemoteUrl & detectRemotes parse GitHub, GHE, GitLab.com, and nested subgroup self-hosted GitLab", () => {

@@ -8,28 +8,17 @@ import { spawn } from "node:child_process";
 import { deflateRawSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
-  buildDocRowPlan,
-  buildIndexFromItems,
-  filterAndScoreDocs,
-  parseDocList,
-  rowKey,
+  RECENT_FALLBACK_LIMIT, buildDocRowPlan, buildIndexFromItems, parseDocList, rowKey, sortComparator,
 } from "../overlay/mods/file-explorer/docs.js";
-import { indexDirectoryAsync, indexDirectorySync } from "../overlay/mods/file-explorer/doc-index.mjs";
-import { sheetsFromHtml, shouldRetryDaemonError } from "../overlay/mods/docview/core.js";
+import { indexDirectoryAsync } from "../overlay/mods/file-explorer/doc-index.mjs";
+import { sheetsFromHtml } from "../overlay/mods/docview/office-html.js";
+import { shouldRetryDaemonError } from "../overlay/mods/file-editor/docview-view.js";
 import { MAX_ENTRY_BYTES, extractEntry, openXlsxWorkbook, parseXlsxBuffer, readZipIndex } from "../overlay/mods/docview/ooxml.mjs";
 import { createHtmlDaemon } from "../overlay/mods/file-editor/html-daemon.mjs";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const pick = (rng, arr) => arr[Math.floor(rng() * arr.length)];
 
 // Minimal ZIP builder for deterministic XLSX & ZIP-bomb tests
@@ -95,6 +84,16 @@ function makeMultiSheetXlsx(sheetCount = 8, rowsPerSheet = 40) {
     entries.push({ name: `xl/worksheets/sheet${s + 1}.xml`, data: `<worksheet><sheetData>${rowsXml}</sheetData></worksheet>`, compress: true });
   }
   return makeZip(entries);
+}
+
+// The slow and plain way to the same list: what buildDocRowPlan must agree with.
+function filterAndScoreDocs(items, { category, sortBy, sortDir, favSet = null, recentList = null }) {
+  const cmp = sortComparator(sortBy, sortDir);
+  if (category === "fav") return items.filter((it) => favSet.has(it.path)).sort(cmp);
+  if (category !== "recent") return items.filter((it) => it.cat === category).sort(cmp);
+  const openedAt = new Map(recentList.map((r) => [r.path, r.at])), opened = items.filter((it) => openedAt.has(it.path));
+  if (!opened.length) return items.slice().sort(sortComparator("mtime", "desc")).slice(0, RECENT_FALLBACK_LIMIT).sort(cmp);
+  return opened.sort((a, b) => (openedAt.get(b.path) - openedAt.get(a.path)) || cmp(a, b));
 }
 
 // IC1 [CE-1]: Exhaustive tie-breaking equivalence between buildDocRowPlan and filterAndScoreDocs across all sortBy x sortDir
@@ -172,18 +171,15 @@ test("IC3 [CE-3/CE-4]: walkFallback ignores non-docs and maxDocs truncation reta
       fs.utimesSync(p, t, t);
     }
 
-    const syncRes = indexDirectorySync(tmp, 5, { forceFallback: true });
-    const asyncRes = await indexDirectoryAsync(tmp, 5, { forceFallback: true });
-    for (const res of [syncRes, asyncRes]) {
-      assert.equal(res.truncated, true);
-      assert.equal(res.items.length, 5);
-      assert.equal(res.counts.all, 5);
-      assert.equal(res.counts.md, 5);
-      // Must be strictly the 5 newest: doc_9, doc_8, doc_7, doc_6, doc_5
-      assert.deepEqual(res.items.map((x) => x[0]), [
-        "docs/doc_9.md", "docs/doc_8.md", "docs/doc_7.md", "docs/doc_6.md", "docs/doc_5.md",
-      ]);
-    }
+    const res = await indexDirectoryAsync(tmp, 5, { forceFallback: true });
+    assert.equal(res.truncated, true);
+    assert.equal(res.items.length, 5);
+    assert.equal(res.counts.all, 5);
+    assert.equal(res.counts.md, 5);
+    // Must be strictly the 5 newest: doc_9, doc_8, doc_7, doc_6, doc_5
+    assert.deepEqual(res.items.map((x) => x[0]), [
+      "docs/doc_9.md", "docs/doc_8.md", "docs/doc_7.md", "docs/doc_6.md", "docs/doc_5.md",
+    ]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -22,7 +22,10 @@
 import { appHome, exec, focused, home, layout, panes, run, shared, setShared, spaces, window } from "herdr";
 import * as external from "./external-apps.js";
 import { buildRemoteTrashScript, downloadRemoteAndOpenLocal, downloadRemoteToDownloads, parseRemoteTrashOutput, uploadLocalFile } from "./remote-batch.js";
-import { daemonBaseUrl, findNodeBin, isWinPlatform, normSlash, openExternalTarget, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
+import { daemonFetch } from "./daemon-fetch.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { normSlash, pathBase, pathParent, pathUnder } from "./paths.js";
+import { openExternalTarget } from "./open-external.js";
 
 const KEY = "file-explorer.request";
 // A request older than this was left by a window that closed before taking it.
@@ -45,28 +48,20 @@ export const isHtml = (path) => /\.html?$/i.test(String(path ?? ""));
 const DOCVIEW_PREWARM_RE = /\.(pdf|docx?|docm|dotx?|rtf|odt|pptx?|pptm|ppsx?|odp|xlsx?|xlsm|xlsb|ods|hwp|hwpx|hml)$/i;
 const PENDING_WORKSPACE_MS = 1500;
 
-function fetchWithTimeout(url, init, ms = 1200, sleepFn = null) {
-  const ac = typeof AbortController === "function" ? new AbortController() : null;
-  const req = fetch(url, { ...init, ...(ac ? { signal: ac.signal } : {}) });
-  req.catch(() => {});
-  if (typeof sleepFn !== "function" || !(ms > 0)) return req;
-  return Promise.race([req, sleepFn(ms).then(() => { try { ac?.abort(); } catch {} })]);
-}
-
 function speculativePreloadFile(path, on, sp, sleepFn = null) {
   try {
     if (!on && isHtml(path)) {
       const d = shared("web.daemon");
       if (d?.port && d?.token) {
-        fetchWithTimeout(
-          `http://127.0.0.1:${d.port}/preload`,
+        daemonFetch(
+          { port: d.port },
+          "/preload",
           {
             method: "POST",
             headers: { "Content-Type": "application/json", "x-webview-token": String(d.token) },
             body: JSON.stringify({ file: path, ...(sp?.folder ? { readRoot: sp.folder } : {}) }),
           },
-          1200,
-          sleepFn,
+          { timeoutMs: 1200, sleepFn },
         ).catch(() => {});
       }
       return;
@@ -74,15 +69,15 @@ function speculativePreloadFile(path, on, sp, sleepFn = null) {
     if (DOCVIEW_PREWARM_RE.test(String(path ?? ""))) {
       const dv = shared("docview.daemon");
       if (dv?.port && dv?.token) {
-        fetchWithTimeout(
-          `${daemonBaseUrl(dv)}/prewarm`,
+        daemonFetch(
+          dv,
+          "/prewarm",
           {
             method: "POST",
             headers: { "Content-Type": "application/json", "x-docview-token": String(dv.token) },
             body: JSON.stringify({ paths: [on ? { path, on } : path] }),
           },
-          1500,
-          sleepFn,
+          { timeoutMs: 1500, sleepFn },
         ).catch(() => {});
       }
     }

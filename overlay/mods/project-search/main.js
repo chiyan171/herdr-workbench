@@ -23,12 +23,12 @@
 // last replace), and for the panel's own keys: list, tab, back-tab, older, newer.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
-import { appHome, spaces, panes, focused, exec, theme, settings, props, openOverlay, notify, nextCommand, run, shared, setShared, home, checking, layout, window as app } from "herdr";
+import { spaces, panes, focused, exec, theme, settings, props, openOverlay, notify, nextCommand, run, shared, setShared, home, checking, layout, window as app } from "herdr";
 import Menu from "./menu.js";
 import Confirm from "./confirm.js";
 import * as search from "./search.js";
 import * as ops from "./ops.js";
-import { openExternalTarget } from "./platform-runtime.js";
+import { openExternalTarget } from "./open-external.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const PENDING_WORKSPACE_MS = 1500;

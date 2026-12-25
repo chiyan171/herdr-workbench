@@ -13,7 +13,7 @@ import { appHome, closeOverlay, exec, home, keys, notify, panes, run, setShared,
 import * as diff from "./diff.js";
 import * as review from "./review.js";
 import { rankAgentTargets, withPlaces } from "./agent-targets.js";
-import { findToolBin } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 import { sendToAgent } from "./send-to-agent.js";
 import { bindEscape, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { scrollLane } from "./scroll-lane.js";

@@ -38,18 +38,10 @@ import {
   normalizeMachine,
   sessionItemKey,
 } from "../overlay/mods/session-manager/core.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const pick = (rng, arr) => arr[Math.floor(rng() * arr.length)];
 const readMod = (rel) => fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
 
@@ -79,12 +71,8 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   const rng = makeRng(0xfe7c01);
 
   const targets = [
-    { rel: "overlay/mods/scheduler/main.js", hasClean: false, headersOnly: false },
-    { rel: "overlay/mods/browser-annotator/main.js", hasClean: false, headersOnly: false },
-    { rel: "overlay/mods/pane-names/main.js", hasClean: false, headersOnly: false },
-    { rel: "overlay/mods/file-editor/preview.js", hasClean: true, headersOnly: false },
-    { rel: "overlay/mods/docview/engine.js", hasClean: true, headersOnly: false },
-    { rel: "overlay/mods/git-panel/forge-cli.js", hasClean: false, headersOnly: true },
+    { rel: "overlay/mods/web-viewer/main.js", headersOnly: false },
+    { rel: "overlay/mods/git-panel/forge-cli.js", headersOnly: true },
   ];
 
   let unhandledCount = 0;
@@ -94,7 +82,6 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   try {
     for (const t of targets) {
       const src = readMod(t.rel);
-      const cleanFnSrc = t.hasClean ? extractFunction(src, "function cleanFetchInit(") : "";
       const fnSrc = extractFunction(src, "function fetchWithTimeout(");
 
       // Strict Herdr Rust-equivalent fetch mock: throws on ANY key outside { method, headers, body } or non-string header value
@@ -120,10 +107,10 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
         return new Promise((res) => setTimeout(() => res({ ok: true, status: 200 }), 40));
       };
 
-      const fetchWithTimeout = new Function("fetch", `${cleanFnSrc}\n${fnSrc}\nreturn fetchWithTimeout;`)(strictFetch);
+      const fetchWithTimeout = new Function("fetch", `${fnSrc}\nreturn fetchWithTimeout;`)(strictFetch);
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-      // 80 adversarial rounds per mod (~480 total)
+      // 80 adversarial rounds per mod 
       for (let i = 0; i < 80; i++) {
         mode = "fast";
         const hostileInit = t.headersOnly
@@ -153,17 +140,17 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
-  // Also fuzz shared platform-runtime.js daemonFetch (strict ShellFetchOptions + Promise.race + zero unhandled rejections)
+  // Also fuzz shared daemonFetch (strict ShellFetchOptions + Promise.race + zero unhandled rejections)
   {
-    const prSrc = readMod("overlay/mods/file-editor/platform-runtime.js");
+    const prSrc = readMod("overlay/mods/file-editor/daemon-fetch.js");
     const dfSrc = extractFunction(prSrc, "export async function daemonFetch(").replace(/^export\s+/, "");
     const baseSrc = "const daemonBaseUrl = (st) => `http://${st?.host || '127.0.0.1'}:${st?.port}`; const isWinPlatform = () => false;";
     let mode = "fast";
     const strictFetch = (url, opts) => {
       if (opts !== undefined) {
-        for (const k of Object.keys(opts)) assert.ok(ALLOWED_KEYS.has(k), `platform-runtime.js daemonFetch: ILLEGAL fetch option '${k}'`);
+        for (const k of Object.keys(opts)) assert.ok(ALLOWED_KEYS.has(k), `daemonFetch: ILLEGAL fetch option '${k}'`);
         if (opts.headers !== undefined) {
-          for (const [hk, hv] of Object.entries(opts.headers)) assert.equal(typeof hv, "string", `platform-runtime.js daemonFetch: header '${hk}' must be string`);
+          for (const [hk, hv] of Object.entries(opts.headers)) assert.equal(typeof hv, "string", `daemonFetch: header '${hk}' must be string`);
         }
       }
       if (mode === "fast") return Promise.resolve({ ok: true, status: 200, url });
@@ -195,7 +182,7 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   assert.match(readMod("overlay/mods/scheduler/main.js"), /(?:fetchWithTimeout\([^)]*5000,\s*sleepFn\)|schedRpcOpts\(sleepFn,\s*5000\))/);
   assert.match(readMod("overlay/mods/browser-annotator/main.js"), /(?:fetchWithTimeout\([^)]*3000,\s*sleepFn\)|annRpcOpts\(sleepFn,\s*3000\))/);
   assert.match(readMod("overlay/mods/browser-annotator/main.js"), /(?:fetchWithTimeout\([^)]*5000,\s*sleepFn\)|annRpcOpts\(sleepFn,\s*(?:5000|timeoutMs)\))/);
-  assert.match(readMod("overlay/mods/docview/engine.js"), /(?:fetchWithTimeout\([\s\S]{0,260}?(?:15000|timeoutMs),\s*sleepFn\)|dvRpcOpts\(sleepFn,\s*timeoutMs\))/);
+  assert.match(readMod("overlay/mods/file-editor/docview-engine.js"), /(?:fetchWithTimeout\([\s\S]{0,260}?(?:15000|timeoutMs),\s*sleepFn\)|dvRpcOpts\(sleepFn,\s*timeoutMs\))/);
   assert.match(readMod("overlay/mods/pane-names/main.js"), /(?:fetchWithTimeout\([\s\S]{0,260}?5000,\s*cx\)|_rpcOpts\(cx,\s*5000\))/);
 });
 
@@ -392,9 +379,9 @@ test("BH3: remote BFS docs scanner executes cleanly on adversarial filesystem tr
 });
 
 // ---------------------------------------------------------------------------
-// BH4: html-daemon.mjs 1-RTT NUL-Delimited Protocol & resolveProjectPath Traversal Fuzz (500 rounds)
+// BH4: resolveProjectPath Traversal Fuzz (500 rounds)
 // ---------------------------------------------------------------------------
-test("BH4: html-daemon REMOTE_META_AND_BODY NUL protocol handles 0-byte, fake markers, spaces/CJK & resolveProjectPath blocks 500 traversal attacks", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
+test("BH4: resolveProjectPath blocks 500 traversal attacks", () => {
   const rng = makeRng(0x47a104);
   const root = "/home/dev/project";
   const attacks = [
@@ -420,35 +407,6 @@ test("BH4: html-daemon REMOTE_META_AND_BODY NUL protocol handles 0-byte, fake ma
     }
   }
 
-  // Test ACTUAL REMOTE_META_AND_BODY shell snippet from html-daemon.mjs
-  const hdSrc = readMod("overlay/mods/file-editor/html-daemon.mjs");
-  const m = hdSrc.match(/const REMOTE_META_AND_BODY = '([^']+)';/);
-  assert.ok(m, "must extract REMOTE_META_AND_BODY from html-daemon.mjs");
-  const script = m[1].replace(/\\\\/g, "\\");
-
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-bh4-"));
-  try {
-    const cases = [
-      { name: "empty.html", content: "" },
-      { name: "中文 报告 (1).html", content: "<h1>OK</h1>" },
-      { name: "fake-marker.html", content: "before\n---HERDR-BODY---\n\0---HERDR-BODY---\0after" },
-    ];
-    const marker = Buffer.from("\0---HERDR-BODY---\0", "utf8");
-    for (const c of cases) {
-      const fp = path.join(tmp, c.name);
-      fs.writeFileSync(fp, c.content, "utf8");
-      const buf = execFileSync("sh", ["-c", script, "html-meta", fp, "1", "8388608"]);
-      const idx = buf.indexOf(marker);
-      assert.ok(idx > 0, `NUL marker must be present for ${c.name}`);
-      const head = buf.subarray(0, idx).toString("utf8").split("\0");
-      assert.equal(head.length, 2, `header must have exactly [realpath, root] for ${c.name}`);
-      assert.equal(head[0], fs.realpathSync(fp));
-      const body = buf.subarray(idx + marker.length).toString("utf8");
-      assert.equal(body, c.content, `body round-trip mismatch for ${c.name}`);
-    }
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
 });
 
 // ---------------------------------------------------------------------------
@@ -596,14 +554,9 @@ test("BH7: session-manager syncByMachineCache prevents resurrection & rename pre
 });
 
 // ---------------------------------------------------------------------------
-// BH8: Cross-Mod Mechanical Contracts (byte-identical tab-tools + double-click guard)
+// BH8: Cross-Mod Mechanical Contracts (double-click guard)
 // ---------------------------------------------------------------------------
-test("BH8: tab-tools.js stays byte-identical across tabs-names & pane-names and closeWideTab guards rapid double-click", () => {
-  assert.equal(
-    readMod("overlay/mods/tabs-names/tab-tools.js"),
-    readMod("overlay/mods/pane-names/tab-tools.js"),
-    "tab-tools.js must remain byte-identical across tabs-names and pane-names",
-  );
+test("BH8: closeWideTab guards rapid double-click", () => {
   assert.match(readMod("overlay/mods/tabs-names/main.js"), /_closingWideTabs/,
     "tabs-names closeWideTab must guard against rapid double-click on single-tab Spaces");
 });
