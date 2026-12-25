@@ -384,6 +384,11 @@ export default class PromptManager extends View {
     return true;
   }
 
+  /** An answer that is older than this comes too late. What another view has saved meanwhile is there at the next draw. */
+  newestRevision() {
+    return Math.max(Number(this.diskRevision) || 0, cacheState.store?.revision || 0);
+  }
+
   persistStoreSilent(cx, onRollback = null, { conflictDraft = null } = {}) {
     const payload = JSON.stringify(this.store);
     const seq = ++this.saveSeq;
@@ -455,7 +460,7 @@ export default class PromptManager extends View {
         this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.seq > seq);
         this.takeBack = null;
         if (res.staleReceipt) return;
-        const revOk = !Number.isSafeInteger(res.revision) || res.revision >= this.diskRevision;
+        const revOk = !Number.isSafeInteger(res.revision) || res.revision >= this.newestRevision();
         if (this.saveEpoch === epoch && revOk && !checking()) {
           if (cacheState.store?.revision < res.revision) cacheState.store = this.store; // another view had read the file before this save
           cacheState.rev = Math.max(this.rev, cacheState.rev || 0) + 1;
@@ -464,7 +469,7 @@ export default class PromptManager extends View {
         }
       } else if (res?.conflict) {
         const conflictRev = Number(res.store?.revision ?? res.revision) || 0;
-        const isStaleConflict = (this.saveEpoch !== epoch) || (conflictRev < this.diskRevision);
+        const isStaleConflict = (this.saveEpoch !== epoch) || (conflictRev < this.newestRevision());
         if (isStaleConflict) {
           // Stale conflict receipt MUST NEVER regress diskRevision/store/cacheState or overwrite a newer draft for the same key!
           this.restorePendingConflictDraft(epoch, conflictDraft, { fallbackSeq: seq, notifyUser: true, cx });
@@ -523,7 +528,7 @@ export default class PromptManager extends View {
         if (data?.ok && data.store) {
           const incomingRev = Number(data.store.revision) || 0;
           // Drop stale load results if a save/conflict/sync happened while loading or disk revision is older!
-          if (this.saveEpoch !== loadStartEpoch || this.saveSeq !== loadStartSaveSeq || incomingRev < Math.max(Number(this.diskRevision) || 0, cacheState.store?.revision || 0)) { // another view can have saved meanwhile
+          if (this.saveEpoch !== loadStartEpoch || this.saveSeq !== loadStartSaveSeq || incomingRev < this.newestRevision()) {
             return;
           }
           this.saveEpoch++;

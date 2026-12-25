@@ -298,7 +298,7 @@ test("Prompts: deleting the prompt being edited does not ask, and undo brings th
 async function promptsRun(seed, tag) {
   const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], chance = (p) => r() < p;
   const rough = chance(0.5), store = PROMPTS(), realNow = Date.now;
-  let n = 0, now = 1.8e12, failing = false, two = false, trail = [];
+  let n = 0, now = 1.8e12, failing = false, two = false, left = false, trail = [];
   const token = () => `#${++n}#`, tokensIn = (x) => new Set(typeof x === "string" ? x.match(/#\d+#/g) : JSON.stringify(x ?? null).match(/#\d+#/g));
   const live = new Set(), waiting = [], timers = [], views = [], closed = []; // a closed view's saves still go to the disk
   store.prompts = Array.from({ length: 2 + int(4) }, (_, i) => prompt(`P-0${i + 1}`, `title ${token()}`, { prompt: `body ${token()}`, archived: chance(0.3), category: pick(["general", "work"]) }));
@@ -430,6 +430,7 @@ async function promptsRun(seed, tag) {
       } else if (rough && k < 0.92) { failing = !failing; trail.push(failing ? "the disk is full" : "the disk has room"); }
       else if (k < 0.94 && v.has("pm-ed-save") | chance(0.2)) {
         await turn();
+        left = true;
         closed.push(...views.splice(views.indexOf(v), 1));
         await act("closes the view", async () => { await v.close(); }, new Set());
         if (!views.length) await show();
@@ -438,6 +439,7 @@ async function promptsRun(seed, tag) {
       if (chance(0.15)) {
         await quiet();
         if (!two) for (const w of views) if (w.view.diskRevision === S.store.revision) assert.deepEqual(w.view.store.prompts, S.store.prompts, `a view shows what is on disk (${say()})`);
+        if (!rough && !two && !left) assert.ok(!S.notes.some((x) => /外部更新/.test(x.title)), `its own saves are in each other's way (${say()})`);
         if (!rough) for (const w of views) assert.equal(w.view.diskRevision, S.store.revision, `a view is up to date (${say()})`);
       }
     }
@@ -461,7 +463,7 @@ async function promptsRun(seed, tag) {
 }
 
 test("Prompts: whatever is typed, clicked, refused and written meanwhile, a text goes only when the person lets it go", async () => {
-  for (let seed = 5200; seed < 5320; seed++) {
+  for (const seed of [...Array.from({ length: 120 }, (_, i) => 5200 + i), 5335, 5431, 5740, 6021, 6656, 6767, 6776]) {
     const first = S.cx.timer.after;
     Object.assign(globalThis.__herdrPromptManagerCache ?? {}, { store: null, loaded: false, rev: 0 });
     Object.assign(S, { shared: {}, notes: [], files: {}, props: {} });
