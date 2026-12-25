@@ -1,0 +1,5 @@
+#!/bin/sh
+# The first commit on a branch nobody has on record. Later commits end here, before node starts.
+branch=$(git symbolic-ref --short -q HEAD) && [ "$(git reflog show -n 3 --format=%h "$branch" -- | wc -l)" -eq 2 ] || exit 0
+command -v node >/dev/null && node "$(dirname "$0")/../scripts/finish-work.mjs" hook-owner commit
+exit 0

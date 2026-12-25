@@ -27,7 +27,7 @@ function lab(t, { base = "dev" } = {}) {
   const ok = (script, o) => { const r = sh(script, o); assert.equal(r.code, 0, `${script}\n${r.out}`); return r.out.trim(); };
   const write = (rel, text, dir = repo) => { fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.writeFileSync(path.join(dir, rel), text); };
   fs.mkdirSync(repo);
-  for (const rel of ["scripts/finish-work.mjs", ".githooks/post-checkout", ".githooks/reference-transaction", ".githooks/pre-push"]) {
+  for (const rel of ["scripts/finish-work.mjs", ".githooks/post-checkout", ".githooks/post-commit", ".githooks/reference-transaction", ".githooks/pre-push"]) {
     write(rel, fs.readFileSync(path.join(ROOT, rel), "utf8"));
     fs.chmodSync(path.join(repo, rel), 0o755);
   }
@@ -227,6 +227,20 @@ test("FIN7: a branch in the main checkout works the same, and a base recorded th
   assert.equal(L.agent("t1", "git switch -qc empty && git switch -q master && git branch -D empty").code, 0, "its own, with nothing in it");
 });
 
+test("FIN11: a branch made with hooks off belongs to whoever commits on it first", posix, (t) => {
+  const L = lab(t), off = "git -c core.hooksPath=/dev/null worktree add -q -b";
+  L.ok(`${off} quiet ../quiet && ${off} idle ../idle`);
+  assert.equal(L.sh("git config --get-regexp finish").out, "", "nobody yet");
+  for (const as of ["t1", "t2"]) L.ok("git commit -q --allow-empty -m work", { as, dir: L.wt("quiet") });
+  assert.match(L.ok("git config branch.quiet.finishowner"), /^t1@/, "a second committer does not take it over");
+  assert.equal(L.finish("t2", "quiet").code, 1);
+  L.ok("git commit -q --allow-empty -m base", { as: "t1" }); // on the base itself: not a work branch
+  assert.equal(L.sh("git config branch.dev.finishowner").out, "");
+  const r = L.finish("t1", "quiet");
+  assert.equal(r.code, 0, r.out);
+  assert.equal(L.ok("git branch --format='%(refname:short)'"), "dev\nidle");
+});
+
 test("FIN8: Claude is reminded once of committed work it left behind, and not while something still runs", posix, (t) => {
   const L = lab(t);
   L.lane("t1", "done", { "d.txt": "d\n" });
@@ -257,5 +271,5 @@ test("FIN10: both machines and every agent get the rules, and the documented che
   assert.match(read("AGENTS.md"), /CLAUDE\.md/);
   for (const gate of GATES) assert.ok(read("AGENTS.md").includes(`node ${gate}`), gate);
   assert.match(JSON.stringify(JSON.parse(read(".claude/settings.json")).hooks.Stop), /finish-work\.mjs.*hook-stop/);
-  if (process.platform !== "win32") for (const h of ["post-checkout", "reference-transaction", "pre-push"]) assert.ok(fs.statSync(path.join(ROOT, ".githooks", h)).mode & 0o100, h);
+  if (process.platform !== "win32") for (const h of ["post-checkout", "post-commit", "reference-transaction", "pre-push"]) assert.ok(fs.statSync(path.join(ROOT, ".githooks", h)).mode & 0o100, h);
 });

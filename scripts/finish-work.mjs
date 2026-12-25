@@ -84,14 +84,15 @@ function caller() {
 
 // ---- git hooks ----
 
-// post-checkout: a branch an agent just made gets its owner and base on record, and its worktree is locked, so that
-// neither `git worktree prune` on the other machine nor `remove --force` can take it.
-function hookCreated([, , isBranch]) {
+// post-checkout and post-commit: a branch belongs to the session that just made it, or else makes the first commit on
+// it (Claude's own worktrees are made with hooks off, Herdr's by a click). Its owner and base go on record, and its
+// worktree is locked, so that neither `git worktree prune` on the other machine nor `remove --force` can take it.
+function hookOwner(moment) {
   const name = git(["symbolic-ref", "--short", "-q", "HEAD"]).out;
-  if (isBranch !== "1" || !name || !myIds().length || records().get(name)?.owner) return;
+  if (!name || !myIds().length || records().get(name)?.owner) return;
   const log = git(["reflog", "show", "--date=unix", "--format=%gd %gs", name, "--"]).out.split("\n");
-  const born = log.length === 1 && log[0].match(/@\{(\d+)\} branch: Created from/);
-  if (!born || Date.now() / 1000 - Number(born[1]) > 60) return;
+  const born = log.length === (moment === "commit" ? 2 : 1) && log.at(-1).match(/@\{(\d+)\} branch: Created from/);
+  if (!born || (moment !== "commit" && Date.now() / 1000 - Number(born[1]) > 60)) return;
   const [main] = worktrees(), linked = main.path !== path.resolve(root);
   const from = linked ? main.branch : git(["rev-parse", "--abbrev-ref", "@{-1}"]).out;
   const base = records().get(from)?.base || from;
@@ -291,7 +292,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(SELF
   const [cmd, ...rest] = process.argv.slice(2), stdin = () => fs.readFileSync(0, "utf8");
   try {
     root = git(["rev-parse", "--show-toplevel"]).out || stop("not in a git repository");
-    if (cmd === "hook-created") hookCreated(rest);
+    if (cmd === "hook-owner") hookOwner(rest[0]);
     else if (cmd === "hook-refs") guardRefs(stdin());
     else if (cmd === "hook-push") guardPush();
     else if (cmd === "hook-stop") hookStop(stdin());
