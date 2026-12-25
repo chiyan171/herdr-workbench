@@ -1867,7 +1867,7 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
   await Promise.all(Array.from({ length: 14 }, async (_, n) => {
     const { rnd, int, pick } = chance(SEED + n), id = `talk${n}`, cwd = path.join(dir, id), at = (f) => path.join(cwd, f), log = [];
     fs.mkdirSync(path.join(cwd, "ids"), { recursive: true });
-    const max = pick([0, 0, 2]), task = { agent: pick(["claude", "codex"]), name: id, enabled: true, conv: null, turns: 0, runs: 0 };
+    const max = pick([0, 0, 2]), task = { agent: n % 3 ? pick(["claude", "codex"]) : "claude", name: id, enabled: true, conv: null, turns: 0, runs: 0 };
     await b.save("x", { id, cwd, name: id, agent: task.agent, maxTurnsPerSession: max });
     const form = () => ({ id, cwd, name: task.name, agent: task.agent, prompt: "x", schedule: never, maxTurnsPerSession: max });
     const changes = {
@@ -1879,6 +1879,7 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
       choose: async () => { task.conv = `chosen_${int(1e6)}`; task.turns = 0; fs.writeFileSync(at(`ids/${task.conv}`), ""); await b.req("/jobs/save", { ...form(), sessionBindMode: "existing", sessionId: task.conv }); return true; },
     };
     const change = async () => { const what = pick(Object.keys(changes)); log.push(what); seen[what] = (seen[what] ?? 0) + 1; return changes[what](); };
+    if (n % 3 === 0) for (const what of ["choose", "reset"]) { log.push(what); await changes[what](); }
     for (let step = 0; step < 9; step++) {
       for (let i = int(2); i; i--) await change();
       if (max && task.turns >= max) { task.conv = null; task.turns = 0; }
@@ -2015,6 +2016,7 @@ test("SR53: while nothing can be saved nothing runs by itself, the daemon stays 
       for (let step = 0; step < 4; step++) {
         now += 1 + int(8); t.mock.timers.setTime(start + now * 60000);
         try { b.daemon.tick(); } catch (e) { assert.fail(`${what()}: it would end here: ${e.message}`); }
+        assert.ok(!(await b.req("/jobs")).jobs.some((j) => j.running || j.runCount), `${what()}: nothing runs that can't be noted`);
         if (rnd() < 0.5) {
           const { id } = pick(tasks), before = await b.job(id), names = (await b.req("/jobs")).jobs.map((j) => j.id), ep = pick(["save", "save", "toggle", "delete", "reset-session", "new"]);
           const { error } = await b.req(ep === "new" ? "/jobs/save" : `/jobs/${ep}`, { id: ep === "new" ? "more" : id, enabled: false, prompt: "true", schedule: daily("23:00") });

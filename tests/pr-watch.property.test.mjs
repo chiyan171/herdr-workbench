@@ -594,6 +594,7 @@ test("PW25: whatever comes between, each comment made while it is watched is tol
         b.forge.mode = ""; b.set({});
         t.mock.timers.setTime(b.now -= days * MIN);
         await b.later(0.1);
+        if (on) comment();
       }
       if (what === "busy") { b.is("working"); comment(); await b.later(16); b.is("idle"); }
       if (rnd() < 0.4) await b.later(16);

@@ -244,17 +244,18 @@ test("SU7: a look at the limits draws the sidebar once when they are different, 
   const p = await open("agent-usage", { role: "side" });
   await p.calm();
   for (let i = 0; i < 200; i++) {
-    const kind = pick(["same", "claude", "dashboard", "both", "late"]), before = JSON.stringify(p.view.glance.shown), what = `seed ${SEED}, look ${i}: ${kind}`;
+    const kind = pick(["same", "claude", "dashboard", "both", "late"]), pressed = rnd() < 0.3, before = JSON.stringify(p.view.glance.shown), what = `seed ${SEED}, look ${i}: ${kind}${pressed ? ", pressed" : ""}`;
     const said = () => { S.shared["agent-usage.limits"] = { at: now + i + 1, claude: { at: now + i, ...claude.week, fiveHour: null }, codex: codex() }; };
     if (kind === "claude" || kind === "both") claude = week();
     if (kind === "dashboard" || kind === "both") said();
     S.draws = 0;
-    p.timers.forEach((fn) => fn(p.cx));
+    if (pressed) assert.ok(p.click("usage-refresh")); else p.timers.forEach((fn) => fn(p.cx));
     if (kind === "late") said(); // while it looks
     await p.calm();
     const other = JSON.stringify(p.view.glance.shown) !== before;
     seen[other ? "other" : "same"]++;
-    if (!other) assert.equal(S.draws, 0, `${what}: drawn for nothing`);
+    if (pressed) assert.equal(S.draws, 2, `${what}: drawn when it begins and when it ends`);
+    else if (!other) assert.equal(S.draws, 0, `${what}: drawn for nothing`);
     else assert.ok(S.draws >= 1 && S.draws <= (kind === "both" ? 2 : 1), `${what}: drawn ${S.draws} times`);
   }
   assert.ok(seen.same > 20 && seen.other > 20, JSON.stringify(seen));
