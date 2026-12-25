@@ -192,6 +192,8 @@ test("the selected lines go to the agent with their place, and say when they are
     return { text: sends()[0].text, detail: box.info.ask.detail };
   }
   assert.equal((await sent(at("wo"), at("three") + 2, {}, "Why three?")).text, '[editor] a.js — lines 2-3\nfile: /w/src/a.js:2-3 (on this computer)\n\n```\ntwo\n  three\n```\n\nWhy three?');
+  const windows = text.replaceAll("\n", "\r\n");
+  assert.equal((await sent(windows.indexOf("wo"), windows.indexOf("three") + 2, { text: windows }, "Why three?")).text, '[editor] a.js — lines 2-3\nfile: /w/src/a.js:2-3 (on this computer)\n\n```\ntwo\n  three\n```\n\nWhy three?', "a file with CRLF");
   assert.match((await sent(at("two"), at("  three"))).text, /line 2\nfile: \/w\/src\/a\.js:2 [^]*```\ntwo\n```$/, "the line after the last line break is not selected");
   assert.match((await sent(at("four") + 2, at("four") + 2)).text, /a\.js:4 [^]*\n````\nfour ``` four\n````$/, "a cursor is its line, and the text can't end its own block");
   assert.match((await sent(0, 0)).text, /a\.js:1 [^]*```\none\n```$/);
