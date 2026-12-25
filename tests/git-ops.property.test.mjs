@@ -45,6 +45,7 @@ test("GO1: from the first conflict to the last, what is not resolved is never st
       assert.ok(answer.error && [...why].some((x) => answer.error.includes(x)), `${where}: ${JSON.stringify(answer)}, for ${[...why]}`);
       assert.equal(await now(), before, where);
     };
+    const blamed = (a, held, where) => assert.deepEqual([...held].filter((x) => sure(x) && a.error.includes(x)), [], `${where}: resolved, and it says that it is not`);
     const DO = {
       async fix() { const name = d.one(names); if ((await open()).has(name) && files[name] !== "picture") { r.put(name, `kept ${name}\n`); fixed.add(name); } },
       async stage(where) {
@@ -52,7 +53,7 @@ test("GO1: from the first conflict to the last, what is not resolved is never st
         if (!some.length) return;
         if (!bad.length) assert.equal(a.error, undefined, where);
         else {
-          await no(a, before, bad, where);
+          await no(a, before, bad, where); blamed(a, held, where);
           if (d.chance(0.6)) return;
           assert.equal((await perform({ ...at, ...a.confirm.request })).error, undefined, `${where}, and yes`);
         }
@@ -60,8 +61,8 @@ test("GO1: from the first conflict to the last, what is not resolved is never st
         assert.deepEqual(some.filter((x) => left.has(x)), [], `${where}: still in conflict`);
       },
       async "stage all"(where) {
-        const bad = [...await open()].filter((x) => !sure(x)), before = await now(), a = await ask({ op: "stage" });
-        if (bad.length) return no(a, before, bad, where);
+        const held = await open(), bad = [...held].filter((x) => !sure(x)), before = await now(), a = await ask({ op: "stage" });
+        if (bad.length) { blamed(a, held, where); return no(a, before, bad, where); }
         assert.deepEqual([a.error, (await open()).size], [undefined, 0], where);
       },
       async unstage(where) {
@@ -74,7 +75,7 @@ test("GO1: from the first conflict to the last, what is not resolved is never st
       async commit(where) {
         const all = d.chance(0.5), left = await open(), bad = all ? [...left].filter((x) => !sure(x)) : [...left], before = await now();
         if (operation) await no(await ask({ op: "commit", message: "m", all }), before, ["Continue", ...left], where);
-        else if (bad.length) await no(await ask({ op: "commit", message: "m", all }), before, bad, where);
+        else if (bad.length) { const a = await ask({ op: "commit", message: "m", all }); await no(a, before, bad, where); if (all) blamed(a, left, where); }
       },
       async other(where) {
         const o = d.one([{ op: "switch", branch: "main" }, { op: "pull" }, { op: "reset-soft", sha: "HEAD~1" }, { op: "reset-mixed", sha: "HEAD" }, { op: "stash" }, { op: "discard", path: names[0] }, { op: "discard-all" }, { op: "merge", ref: "HEAD~1" }, { op: "rebase", ref: "HEAD~1" }]);
@@ -95,8 +96,9 @@ test("GO1: from the first conflict to the last, what is not resolved is never st
       v.close();
     }
     // All of it resolved: it is finished, with the changes of both sides.
-    for (const name of names) if (conflicts.has(name)) r.put(name, `kept ${name}\n`);
+    for (const name of names) if (conflicts.has(name)) { r.put(name, `kept ${name}\n`); fixed.add(name); }
     let a = await ask({ op: "stage", paths: names });
+    if (a.confirm) blamed(a, conflicts, where);
     if (a.confirm) a = await perform({ ...at, ...a.confirm.request });
     assert.equal(a.error, undefined, where);
     if (state === "Rebase") {

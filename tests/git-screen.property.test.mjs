@@ -89,7 +89,7 @@ test("GS3: a click on a file shows its uncommitted changes, one on its + or − 
   const r = repo(3), seed = 3, d = dice(seed);
   spaces([r.root]);
   const p = await panel(), said = [], asked = [], commits = p.baseCommits.map((c) => c.sha);
-  p.ask = (q) => { asked.push(q); };
+  p.ask = (q, c) => { assert.ok(c?.spawn, "asked with something else than the context, so nothing is done"); asked.push(q); };
   give(p, d, 60);
   p.pane = (_mod, o) => { asked.push(o); };
   for (let step = 0; step < 120; step++) {
@@ -108,13 +108,13 @@ test("GS3: a click on a file shows its uncommitted changes, one on its + or − 
     const request = { op: staged ? "unstage" : "stage", paths: stageable };
     if (d.chance(0.35)) {
       find(p, list.id).pickRight(row.key);
-      if (row.type === "dir") assert.deepEqual(asked.map((q) => ({ op: q.op, paths: sorted(q.paths) })), stageable.length ? [request] : [], `${where}: right click`);
+      if (row.type === "dir") assert.deepEqual(asked.map((q) => ({ op: q.op, paths: sorted(q.paths ?? []) })), stageable.length ? [request] : [], `${where}: right click`);
       continue;
     }
     down.at(-1).set.on_mouse_down[1]({ bounds: { width }, local_position: { x } }, cx);
     find(p, list.id).pick(row.key, cx);
     if (row.type === "section" || (row.type === "dir" && !hit)) assert.deepEqual(asked, [], where);
-    else if (hit) assert.deepEqual(asked.map((q) => ({ op: q.op, paths: sorted(q.paths) })), stageable.length ? [request] : [], where);
+    else if (hit) assert.deepEqual(asked.map((q) => ({ op: q.op, paths: sorted(q.paths ?? []) })), stageable.length ? [request] : [], where);
     else assert.deepEqual(asked.map((o) => [o.source.kind, o.path, o.group]), [["work", row.file.path, row.group]], where);
     if (row.type !== "file") { p.workFolded.clear(); p.treeFolded.clear(); p.treeFoldRev++; p.relist(); }
     said.push(row.type);

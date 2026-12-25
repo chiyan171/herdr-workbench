@@ -17,7 +17,7 @@ async function both(ask, where) {
   const out = [];
   for (const platform of ["macos", "windows"]) {
     W.platform = platform; W.programs = platform === "windows" ? [] : ["sh", "env", "head", "stat"]; W.ran = [];
-    try { out.push(await ask(platform)); } finally { W.platform = "macos"; }
+    try { out.push(await ask(platform)); } catch (e) { if (e.code !== "ERR_ASSERTION") assert.fail(`${where}: on ${platform}: ${e.message}`); throw e; } finally { W.platform = "macos"; }
     if (platform === "windows") assert.deepEqual(W.ran.map(([cmd]) => cmd).filter((cmd) => cmd !== "git" && cmd !== process.execPath), [], `${where}: asked of a program that is not there`);
   }
   assert.deepEqual(out[1], out[0], where);

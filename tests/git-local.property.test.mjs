@@ -67,6 +67,12 @@ test("GL1: after anything that happened in it, in any order, a repository is sho
       assert.ok(!ran.some(({ r }) => /\nHERDR_GIT_\w+:LOG\n/.test(r.stdout)), `${where}, from a folder in it: its history was read again`);
     }
   }
+  // Drawn, the panel also looks for the accounts of the remotes, and is as before.
+  for (const space of [0, 1]) {
+    go(space); p.stale = true; p.refresh(cx); await settle();
+    assert.doesNotThrow(() => p.render(cx)); await settle();
+    assert.deepEqual(shown(p), last.get(space), `seed ${seed}: ${said.join("; ")}, seen here and drawn`);
+  }
   p.close();
 });
 

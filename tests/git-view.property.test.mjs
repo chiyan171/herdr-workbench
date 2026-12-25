@@ -204,7 +204,7 @@ test("GV7: a command acts on the repository that is shown when it comes, also in
     ran.length = 0; W.overlays = fails ? { push() { throw new Error("no room for a dialog"); } } : [];
     const where = `seed ${seed}, ${i}: ${c} in ${at}${fails ? ", which fails" : ""}`;
     assert.ok(W.command, `${where}: nobody waits for it`);
-    W.command(c); await settle();
+    W.command(c); await assert.doesNotReject(settle(), `${where}: it stops listening`);
     if (c === "branches" && !fails) assert.deepEqual(W.overlays.map((o) => o.props.branchPicker?.root), [repos[at].root], where);
     if (["fetch", "pull"].includes(c)) assert.deepEqual(ran.filter((x) => x.words.includes(` ${c} --`)).map((x) => x.cwd), [repos[at].root], where);
     if (c === "refresh") assert.equal(p.root, repos[at].root, where);

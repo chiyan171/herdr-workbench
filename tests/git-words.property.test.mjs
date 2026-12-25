@@ -24,6 +24,7 @@ test("GW1: a repository has one commit message in every view, over restarts too:
   const real = W.exec, plain = W.Text.new, store = path.join(tmp, "data", "git-panel");
   W.Text.new = Field.new;
   t.after(() => { W.exec = real; W.Text.new = plain; fs.rmSync(store, { recursive: true, force: true }); });
+  let undone = 0;
   for (let seed = 1; seed <= 2; seed++) {
     const d = dice(seed), repos = [repo(1), repo(1)], held = [], said = [];
     for (const r of repos) r.put("new.txt", "x");
@@ -61,8 +62,9 @@ test("GW1: a repository has one commit message in every view, over restarts too:
         // Something is typed or another space is shown while it writes.
         for (const other of ["type", "go", "type"]) if (d.chance(0.3)) { said.push(`${other} meanwhile`); await DO[other](d.one(views)); await look(where); }
         held.pop()(text); await settle();
-        if (!mine[r].trim() || mine[r] === v.wrote.get(r)) { mine[r] = text; v.wrote.set(r, text); v.offer.delete(r); } else v.offer.set(r, text);
+        if (!mine[r].trim() || mine[r] === v.wrote.get(r)) { mine[r] = text; v.wrote.set(r, text); v.offer.delete(r); } else { v.offer.set(r, text); }
       },
+      async replace(v, where) { await DO.type(v); await DO.generate(v, where); await DO.take(v, where); },
       async take(v, where) {
         const r = what(at), text = v.offer.get(r), was = mine[r];
         assert.equal(Boolean(find(v.p, "git-use-generated")), Boolean(text), `${where}: what was generated is offered`);
@@ -70,7 +72,7 @@ test("GW1: a repository has one commit message in every view, over restarts too:
         await click(v.p, "git-use-generated");
         mine[r] = text; v.wrote.set(r, text); v.offer.delete(r);
         await look(where);
-        if (d.chance(0.6)) { v.p.input.undo(); mine[r] = was; }
+        if (d.chance(0.6)) { v.p.input.undo(); mine[r] = was; undone++; }
       },
       async restart() { for (const v of views) v.p.close(); W.shared = JSON.parse(JSON.stringify(W.shared)); views = [await open(), await open()]; },
       async commit(v) {
@@ -86,13 +88,14 @@ test("GW1: a repository has one commit message in every view, over restarts too:
       },
     };
     for (let step = 0; step < 18; step++) {
-      const name = d.one(["go", "type", "type", "generate", "generate", "take", "take", "restart", "commit"]), where = `seed ${seed}: ${[...said, name].join(", ")}`;
+      const name = d.one(["go", "type", "type", "generate", "generate", "take", "replace", "replace", "restart", "commit"]), where = `seed ${seed}: ${[...said, name].join(", ")}`;
       said.push(name);
       await DO[name](d.one(views), where);
       await look(where);
     }
     for (const v of views) v.p.close();
   }
+  assert.ok(undone > 1, "no text that was taken was ever undone");
 });
 
 test("GW2: a note that was not saved is there again, however its dialog went, and it only ever goes to an agent, a picture to that one's machine", posix, async () => {
@@ -252,7 +255,7 @@ test("GW6: a title, a description or a comment for a pull request stays with it 
     const show = (n) => { at = n; f.creating = false; f.items = [1, 2].map((k) => ({ key: `github:${k}`, number: k, title: "PR", state: "open", author: "a", repo: "o/r", updatedAt: "2026-01-01T00:00:00Z" })); f.selectedKey = `github:${n}`; f.detail = { ...f.items[n - 1], body: "", files: [], discussions: [] }; view.render(cx); };
     const comment = (text) => { f.commentInput.type(text); comments.set(at, text); };
     for (let i = 0; i < 40; i++) {
-      const what = d.one(["open", "open", "write", "close", "branch", "pull", "comment", "comment", "send"]), where = `seed ${seed}: ${said.join(", ")}`;
+      const what = d.one(["open", "open", "write", "close", "branch", "pull", "comment", "comment", "send", "send", "send"]), where = `seed ${seed}: ${said.join(", ")}`;
       said.push(what);
       if (what === "branch") { go(d.one(["one", "two"])); f.creating = false; }
       else if (what === "close") f.creating = false;
@@ -265,7 +268,8 @@ test("GW6: a title, a description or a comment for a pull request stays with it 
         show(what === "pull" ? 1 + d.n(2) : at);
         assert.equal(f.commentInput.value(), comments.get(at) ?? "", where);
         if (what === "comment") comment(`comment ${i}`);
-        else if (what === "send" && comments.get(at)) {
+        else if (what === "send") {
+          if (!comments.get(at)) comment(`comment ${i}`);
           const text = comments.get(at), to = at, act = d.one(["none", "type", "go", "both"]);
           said.push(`${act} meanwhile`);
           meanwhile = () => { meanwhile = null; if (act === "go" || act === "both") show(3 - at); if (act === "type" || act === "both") comment(`meanwhile ${i}`); };
