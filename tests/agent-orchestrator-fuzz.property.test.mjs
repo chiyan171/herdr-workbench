@@ -616,11 +616,27 @@ test("Controller: what the person types never becomes one message with a prompt 
     await pass(1000);
     if (compact) w.op({ kind: "compact", terminal: "t1", preset: "default" }); else add(w, "t1", "do it");
     await pass(rng() * 9000);
-    Object.assign(t, { draft: "half a thought", key: w.now });
+    Object.assign(t, { draft: ["half a thought", "Ask Claude", 'try "npm test"'][Math.floor(rng() * 3)], key: w.now }); // it can read like an agent's own hint
     await pass(rng() * 130000);
     Object.assign(t, { draft: "", key: rng() < 0.5 ? 0 : w.now }); // sent, or deleted, which is a key too
     await pass(200000);
     assert.ok(t.got.length === 1 || (compact && !t.got.length), `case ${i}: sent ${t.got.length} times; ${JSON.stringify(w.store().t1)}`);
+  });
+});
+
+test("Controller: a prompt that can't be sent at all is tried once, says why, and keeps its place and all behind it", async () => {
+  const rng = mulberry32(513), int = (n) => Math.floor(rng() * n);
+  for (let i = 0; i < 40; i++) await calmWorld(async (w, pass) => {
+    const texts = Array.from({ length: 1 + int(4) }, (_, k) => `prompt ${k}`), bad = int(texts.length), kind = ["unavailable", "failed", "unread", "not_found"][int(4)], send = w.send.bind(w);
+    let tries = 0;
+    w.send = (args, ms) => (args[3] === texts[bad] ? (tries++, w.later(ms, () => ({ code: 1, stdout: "", stderr: JSON.stringify({ error: { kind, message: kind, said: `it says ${kind}` } }) }))) : send(args, ms));
+    await pass(1000);
+    for (const x of texts) add(w, "t1", x);
+    await pass(400000);
+    const q = w.store().t1, said = `case ${i}: ${kind} for ${bad} of ${texts.length}, ${JSON.stringify(q)}`;
+    assert.equal(tries, 1, `it is tried again and again. ${said}`);
+    assert.deepEqual([w.terms.get("t1").got, q.items.map((x) => x.text), q.paused], [texts.slice(0, bad), texts.slice(bad), true], said);
+    assert.ok(w.notes.some((n) => `${n.title} ${n.body}`.includes(`it says ${kind}`)), `nobody is told why. ${said}`);
   });
 });
 

@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const NO_TTY = (() => { try { execFileSync("sh", ["-c", "command -v script && command -v ps"]); return process.platform === "win32" && "no terminal"; } catch { return "needs script and ps"; } })();
 const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-send-")));
@@ -242,4 +243,116 @@ test("a long text arrives whole, and no character in it is a key", async () => {
   fs.rmSync(at("typed"));
   assert.equal((await send(`${"x".repeat(9000)}`, { states: "idle", to: "gone" })).why, "not_found", "the core's own refusal is passed on");
   assert.equal((await send("a\x1b[20\x1b[201~1~b\rc\r\nd\te\x07\x9bf\x7f\u202e")).typed, "a[20[201~1~b\nc\nd\tef\u202e");
+});
+
+// The same script with programs and a table of processes that are made up, so that many of them can be asked about.
+test("whatever is in front and whatever the text is: an agent gets it as it was written, and nothing else gets a letter", { skip: process.platform === "win32" && "stand-ins in sh" }, async () => {
+  fs.rmSync(at("data"), { recursive: true, force: true });
+  fs.mkdirSync(at("fake"), { recursive: true });
+  // Each case has a folder of its own, $CASE. `hc` takes its options as the real one does, and says when it is called as an agent.
+  fs.writeFileSync(at("fake/hc"), `#!/bin/sh
+[ -z "$HC_TERMINAL_ID$HC_SCOPE$HC_TERMINAL_SOCKET" ] || echo tagged > "$CASE/tagged"
+verb=$1; shift
+case $verb in
+get) cat "$CASE/core";;
+exec) shift 3; exec "$@";;
+connect) IFS= read -r line; printf '%s' "$line" > "$CASE/line"; echo '{"jsonrpc":"2.0","id":1,"result":{}}';;
+send)
+  end= to= text=
+  while [ $# -gt 0 ]; do case $end$1 in --json) ;; --if) shift;; --) end=.;; -*) echo '{"error":{"kind":"usage"}}' >&2; exit 2;; *) if [ -z "$to" ]; then to=$1; else text=$1; fi;; esac; shift; done
+  [ \${#text} -lt 32000 ] || { echo '{"error":{"kind":"too_long"}}' >&2; exit 2; } # as much as a command line holds on Windows
+  : > "$CASE/begun"
+  [ -f "$CASE/leaves" ] && sleep 1 > /dev/null 2>&1
+  [ -f "$CASE/waits" ] && exec sleep 9 # the person types
+  printf '%s' "$text" > "$CASE/typed"
+  [ -f "$CASE/turn" ] && { mv "$CASE/turn" "$CASE/core"; exec sleep 9; } # it began, and hc says nothing
+  echo '{}';;
+esac
+`, { mode: 0o755 });
+  fs.writeFileSync(at("fake/ps"), `#!/bin/sh
+case "$*" in
+*tty=*) echo ttys009;;
+*args=*) cat "$CASE/table";;
+*) if [ -f "$CASE/leaves" ] && [ -f "$CASE/begun" ]; then echo 200 100; else echo 200 200; fi;;
+esac
+`, { mode: 0o755 });
+  const AGENTS = [["claude"], ["/opt/bin/codex", "--yolo"], ["node", "/x/node_modules/@openai/codex/bin/run.js"], ["/u/share/claude/versions/2.1.358"], ["python3", "/x/bin/aider"], ["sh", "-c", "claude; true"], ["npx", "-y", "gemini"], ["bun", "run", "/x/bin/opencode"]];
+  const OTHERS = [["-zsh"], ["bash"], ["fish", "-l"], ["python3"], ["python3", "-i", "/x/claude.py"], ["node"], ["node", "/srv/claude-app/server.js"], ["ssh", "dev"], ["tmux", "attach"], ["vim", "claude.md"], ["psql"], ["less", "claude"], ["docker", "exec", "-it", "claude", "sh"]];
+  const PIECES = ["-", "--json", "- a point", "-n", "\r", "\r\n", "\n", "\x1b[201~", "\x1b", "\x07", "\x00", "\x9b", "\x7f", "\t", "$(touch x)", "`x`", "\"", "'", "\\", "正文", "😀", "text", " "];
+  // What may be typed: tabs and line ends stay, a line end is one \n, and no other character is a key.
+  const typable = (text) => [...text.replaceAll("\r\n", "\n").replaceAll("\r", "\n")].filter((c) => c === "\n" || c === "\t" || (c >= " " && !(c >= "\x7f" && c <= "\x9f"))).join("");
+
+  // It looks ten times, half a second apart, whether a turn began.
+  const quick = ["--import", `data:text/javascript,${encodeURIComponent("const { setTimeout: later } = globalThis; globalThis.setTimeout = (fn, ms, ...a) => later(fn, ms === 500 ? 40 : ms, ...a);")}`];
+
+  const one = async (seed, cut = "") => {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], box = at(`case${seed}`);
+    fs.mkdirSync(box);
+    const agent = cut || r() < 0.55, argv = pick(agent ? AGENTS : OTHERS), went = !cut && agent && r() < 0.2, leaves = !cut && agent && !went && r() < 0.15, state = pick(["idle", "idle", "idle", "working", ...(cut ? [] : ["blocked"]), "done"]);
+    // Where ps is missing, as on Windows, the core's word is all there is. It can't tell what a shell or npx has started.
+    const blind = !cut && !went && !leaves && !["sh", "npx"].includes(argv[0]) && r() < 0.25;
+    const long = r() < 0.25 && !leaves && !cut, to = r() < 0.3 ? "m1/t1" : "t1", allowed = cut ? "idle,done,working" : pick(["idle,done", "idle,done,working"]);
+    let text = Array.from({ length: 1 + int(6) }, () => pick(PIECES)).join("") + "end";
+    if (long) text = `${text}\n`.repeat(1 + Math.ceil((8000 + int(40000)) / text.length));
+    const shell = `100 100 ${went ? 100 : 200} -zsh`, group = [`200 200 200 ${argv.join(" ")}`, ...(argv[0] === "sh" ? ["201 200 200 claude"] : argv[0] === "npx" ? ["201 200 200 node /x/bin/gemini"] : [])];
+    fs.writeFileSync(path.join(box, "table"), blind ? "" : `${[shell, ...(went ? [] : group)].join("\n")}\n`);
+    // The core still names what was there a moment ago.
+    const core = (turn, state) => JSON.stringify({ state: "live", pid: 100, turn, status: { state }, foreground: { name: argv[0], pid: 200, argv } });
+    fs.writeFileSync(path.join(box, "core"), core(3, state));
+    if (cut) fs.writeFileSync(path.join(box, cut), core(4, "working"));
+    if (leaves) fs.writeFileSync(path.join(box, "leaves"), "");
+    const file = path.join(box, "long.txt");
+    if (long || text.includes("\0")) fs.writeFileSync(file, text);
+    const given = fs.existsSync(file) ? ["--file", file] : [text];
+    const env = { ...process.env, PATH: `${at("fake")}${path.delimiter}${process.env.PATH}`, CASE: box, HC_TERMINAL_ID: "t9", HC_SCOPE: "s", HC_TERMINAL_SOCKET: "/x" };
+    const { code, stderr } = await new Promise((done) => execFile(process.execPath, [...quick, SEND, at("fake/hc"), cut ? "1500" : "20000", allowed, to, ...given], { env }, (e, _out, stderr) => done({ code: e?.code ?? 0, stderr })));
+    const got = (name) => { try { return fs.readFileSync(path.join(box, name), "utf8"); } catch { return null; } };
+    const typed = got("line") ? JSON.parse(got("line")).params.text : got("typed"), case_ = `seed ${seed}: ${argv.join(" ")}, ${state}${went ? ", it has gone" : leaves ? ", it leaves" : ""}, ${JSON.stringify(text.slice(0, 80))}: ${stderr}`;
+    assert.equal(got("tagged"), null, `hc is not told that an agent calls it (${case_})`);
+    if (cut) {
+      // It was cut off after 1.5 s. Only where no turn began, and one would have, is it certain that nothing arrived.
+      const { kind, said } = JSON.parse(stderr).error, open_ = cut === "waits" && state !== "working";
+      assert.deepEqual([kind, said.startsWith("没有发出")], open_ ? ["held_up", true] : ["timeout", false], `${cut} (${case_})`);
+    } else if (agent && !went && !leaves && allowed.split(",").includes(state)) {
+      assert.equal(typed, typable(text), `it gets the text (${case_})`);
+      assert.equal(code, 0, case_);
+    } else {
+      assert.equal(typed, null, `nothing is typed (${case_})`);
+      const { kind, said } = JSON.parse(stderr).error;
+      assert.equal(kind, leaves && allowed.split(",").includes(state) ? "agent_left" : "status_mismatch", case_);
+      if (!agent) assert.ok(said.includes(argv[0].replace("-", "")), `the person is told what is there (${case_})`);
+    }
+    assert.ok(!fs.existsSync(file), `the file with the text is taken away (${case_})`);
+    fs.rmSync(box, { recursive: true });
+  };
+  for (let i = 0; i < 48; i += 8) await Promise.all(Array.from({ length: 8 }, (_, k) => one(7200 + i + k)));
+  await Promise.all(Array.from({ length: 8 }, (_, k) => one(7248 + k, k % 2 ? "waits" : "turn")));
+});
+
+test("a grey hint in the box is never read as typed, typed text always is, and the paste mode is the last one set", { skip: process.platform === "win32" && "stand-ins in sh" }, async () => {
+  const mod = (name) => fileURLToPath(new URL(`../overlay/mods/${name}`, import.meta.url));
+  // Herdr's core draws the screen once, and then only what changes.
+  fs.mkdirSync(at("fake"), { recursive: true });
+  fs.writeFileSync(at("fake/viewer"), `#!/bin/sh
+[ -z "$HC_TERMINAL_ID$HC_SCOPE$HC_TERMINAL_SOCKET" ] || exit 1
+cat "$CASE"; exec sleep 9
+`, { mode: 0o755 });
+  const GREY = ["2", "90", "2;37", "38;2;128;128;128", "38;5;244", "38;5;8", "48;5;236;38;5;245", "2;3"], PLAIN = ["", "1", "97", "38;2;230;230;230", "38;5;255", "48;2;40;40;40", "38;2;20;20;20", "36"];
+  const one = async (seed) => {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], typed = [], hints = [];
+    const run = (sgr, text) => `\x1b[0m${sgr ? `\x1b[${sgr}m` : ""}${text}`, word = (list) => { const w = `w${seed}x${typed.length + hints.length}`; list.push(w); return w; };
+    let screen = "", modes = "", last = "0";
+    for (let i = int(3); i > 0; i--) { const on = r() < 0.5; last = on ? "1" : "0"; modes += `\x1b[?2004${on ? "h" : "l"}`; }
+    for (let i = 1 + int(4); i > 0; i--) screen += `${run(pick(PLAIN), `${word(typed)} said before`)}\r\n`;
+    screen += run(pick(["", "2", "90"]), "❯ ");
+    if (r() < 0.5) screen += run(pick(PLAIN), word(typed));
+    else { const w = word(hints); if (r() < 0.5) screen += run("7", w[0]) + run(pick(GREY), w.slice(1)); else screen += run(pick(GREY), w); }
+    fs.writeFileSync(at(`view${seed}`), `${modes}\x1b[2J\x1b[H${screen}\x1b[3;5H\x1b[?2026hlater w${seed}y\x1b[?2026l`);
+    const ask = (script) => new Promise((done) => execFile(process.execPath, [mod(script), at("fake/viewer"), "t1"], { env: { ...process.env, CASE: at(`view${seed}`), HC_SCOPE: "s", HC_TERMINAL_ID: "t9" } }, (_e, stdout) => done(stdout)));
+    const [seen, takes] = await Promise.all([ask("agent-orchestrator/typed-screen.mjs"), ask("prompt-manager/paste-mode.mjs")]), case_ = `seed ${seed}: ${JSON.stringify(screen)} is read as ${JSON.stringify(seen)}`;
+    for (const w of typed) assert.ok(seen.includes(w), `${w} was typed (${case_})`);
+    for (const w of hints) assert.ok(!seen.includes(w) && !seen.includes(w.slice(1)), `${w} is a hint (${case_})`);
+    assert.equal(takes, last, `seed ${seed}: ${JSON.stringify(modes)}`);
+  };
+  for (let i = 0; i < 40; i += 8) await Promise.all(Array.from({ length: 8 }, (_, k) => one(7300 + i + k)));
 });

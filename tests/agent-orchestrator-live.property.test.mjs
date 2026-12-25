@@ -114,9 +114,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const bound = []; // the keys that Herdr gives the mod
 const cx = {
   notify() {}, stop_propagation() {}, bind_keys: (b) => { bound.push(...b); }, write_to_clipboard() {}, focus_handle: () => ({ focus() {} }),
-  sleep: (ms) => new Promise((r) => setTimeout(r, ms / 4)),
+  sleep: (ms) => new Promise((r) => (W.fast ? setImmediate(r) : setTimeout(r, ms / 4))),
   spawn: (fn) => { W.jobs.push(fn(cx)); },
-  timer: { after() {}, every: (_ms, fn) => { W.timers.push(setInterval(() => fn(cx), 60)); } },
+  timer: { after() {}, every: (_ms, fn) => { W.timers.push(setInterval(() => fn(cx), W.fast ? 1 : 60)); } },
 };
 const { default: Orchestrator } = await import("../overlay/mods/agent-orchestrator/main.js");
 
@@ -127,7 +127,7 @@ beforeEach((t) => {
   fs.mkdirSync(path.join(appHome, "mods"));
   fs.symlinkSync(fileURLToPath(new URL("../overlay/mods/agent-orchestrator", import.meta.url)), path.join(appHome, "mods/agent-orchestrator"));
   Object.assign(W, {
-    appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], opened: [], closed: [], jobs: [], timers: [], spaces: [], panes: [], at: null, machines: [{ name: null, layout: "ready" }],
+    appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], opened: [], closed: [], jobs: [], timers: [], spaces: [], panes: [], at: null, fast: false, machines: [{ name: null, layout: "ready" }],
     terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true }, cwd: root }, ...W.herdr],
     herdr: [], // the terminals it made
     exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => cmd === "herdr-app" ? herdrDo(args[1], JSON.parse(args[2])) : new Promise((resolve, reject) => {
@@ -1684,4 +1684,254 @@ test("Worktree: what goes with one is named before, no more goes than was named 
     assert.deepEqual(W.runs, [["space.close", { id: "sp-1" }, 1]], `the space stays, or the dialog is still there when Herdr asks its own question. ${said}`);
     assert.equal(W.notes.at(-1).level, branch && r.twice ? "warning" : "success", said);
   }
+});
+
+/** A window with spaces, tabs and terminals on some machines; any of the spaces is on the screen. */
+function manyPlaces(rng) {
+  const int = (n) => Math.floor(rng() * n), machines = [null, "box", "dev"].filter((m) => !m || rng() < 0.7), terms = [];
+  W.machines = machines.map((name) => ({ name, layout: "ready" }));
+  W.spaces = []; W.panes = []; W.herdr = [];
+  for (let s = 0; s < 2 + int(4); s++) {
+    const machine = pick(rng, machines), tabs = Array.from({ length: 1 + int(2) }, (_, t) => ({ id: `tab-${s}-${t}`, active: t === 0 }));
+    W.spaces.push({ id: `sp-${s}`, name: `s${s}`, active: false, folder: `/of/space${s}`, machine, tabs });
+    for (const tab of tabs) {
+      const address = `${machine ? `${machine}/` : ""}t${terms.length}`, cwd = rng() < 0.7 ? `/of/space${s}` : `/other/${terms.length}`;
+      W.panes.push({ pane: `p-${tab.id}`, tab: tab.id, terminal: address, cwd });
+      terms.push({ address, title: `Agent ${address}`, state: "live", status: pick(rng, ["idle", "working"]), program: { agent: true }, cwd, foreground: { cwd }, space: `sp-${s}`, machine });
+    }
+  }
+  pick(rng, W.spaces).active = true;
+  W.terminals = () => [...terms, ...W.herdr];
+  return terms;
+}
+const pick = (rng, list) => list[Math.floor(rng() * list.length)];
+
+test("Handoff: whatever is on the screen, it is about the terminal it was asked for, on that one's machine, and goes to the agent that was opened for it", async () => {
+  W.fast = true;
+  const daemon = open();
+  await daemon.loaded;
+  for (let seed = 3600; seed < 3660; seed++) {
+    const rng = mulberry32(seed), from = pick(rng, manyPlaces(rng)), asked = [], late = `${pick(rng, ["", "box/", "dev/"])}z${seed}`;
+    Object.assign(W, { runs: [], notes: [], opened: [], closed: [], at: null });
+    W.exec = async (cmd, args, { on } = {}) => {
+      if (cmd === "herdr-app") {
+        const made = await herdrDo(args[1], JSON.parse(args[2]));
+        // A machine comes back in that moment, with terminals that are new here too.
+        W.herdr.unshift({ address: late, title: "Another", state: "live", status: "idle", program: { agent: true }, cwd: "/elsewhere" });
+        return made;
+      }
+      if (cmd === "sh" && args[2] === "handoff-git") { asked.push([on ?? null, args.at(-1)]); return { code: 0, stdout: ["IS_GIT\n1", `BRANCH\nbranch-in-${args.at(-1)}`, "STATUS\n M a.js", "END\n"].map((x) => `\n${args[3]}:${x}`).join(""), stderr: "" }; }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    // The Agents menu asks with a terminal and nothing else.
+    daemon.openDialog({ mode: "handoff", terminal: from.address });
+    const view = open({ ...W.opened.at(-1).props, overlay: `h${seed}` }), said = `seed ${seed}: from ${from.address} in ${from.cwd}, on the screen ${W.spaces.find((s) => s.active).id}`;
+    await until(() => !view.busy, said);
+    assert.deepEqual(asked, [[from.machine, from.cwd]], `git is asked there and nowhere else (${said})`);
+    assert.ok(drawn(view).text.includes(`Workspace: ${from.cwd}\n`) && drawn(view).text.includes(`branch-in-${from.cwd}`), said);
+    drawn(view).click("ao-ho-newtab");
+    drawn(view).click("ao-ho-send");
+    await until(() => !view.busy, said);
+    const [, tab] = W.runs.find(([name]) => name === "tab.new") ?? [], made = W.herdr.find((t) => t.address !== late)?.address;
+    assert.deepEqual([tab?.space, tab?.folder], [from.space, from.cwd], `the new agent starts beside it (${said})`);
+    await until(() => W.shared["agent-orchestrator.queues-state"].byTerminal[made]?.items.length, `the new agent gets it (${said})`);
+    assert.equal(W.shared["agent-orchestrator.queues-state"].byTerminal[late], undefined, `nobody else gets it (${said})`);
+  }
+  daemon.close();
+});
+
+test("Worktree: it is made where it was asked for, from the repository that was picked, however slow git is, and no agent starts in half of one", async () => {
+  W.fast = true;
+  const daemon = open();
+  await daemon.loaded;
+  for (let seed = 3700; seed < 3760; seed++) {
+    const rng = mulberry32(seed), yes = (p) => rng() < p, on = pick(rng, [null, null, "box"]), pull = yes(0.6), remote = pull && yes(0.5) ? "upstream" : "origin", repo = { origin: "me/app", upstream: "org/app" }[remote], trail = [];
+    manyPlaces(rng);
+    // git on that machine. The checkout of a large repository takes minutes, and can be cut off.
+    const g = { half: false, there: false, torn: false, fetched: null, moved: pull && yes(0.2), cut: yes(0.5), strays: yes(0.3), refused: false }, spaces = W.spaces.length;
+    const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" }), no = (stderr = "") => ({ code: 128, stdout: "", stderr });
+    Object.assign(W, { runs: [], notes: [], opened: [], closed: [], at: null });
+    W.exec = async (cmd, args, { on: at, timeout } = {}) => {
+      if (cmd === "herdr-app") return herdrDo(args[1], JSON.parse(args[2]));
+      if (cmd !== "git") return ok();
+      trail.push(`${at ?? "here"}: ${args.slice(1).join(" ").slice(0, 90)}`);
+      assert.equal(at ?? null, on, `seed ${seed}: git runs on the machine it was asked for: ${trail.at(-1)}`);
+      const slow = 60000 * (1 + Math.floor(rng() * 9));
+      if (/ (fetch|add|finish)( |$)/.test(` ${args.join(" ")} `) && timeout < slow) throw new Error(`git took longer than ${timeout / 1000} s and was killed`);
+      if (args.includes("list")) return ok("worktree /r/app\nHEAD c0\nbranch refs/heads/main\n");
+      if (args.includes("get-url")) return ok(`https://github.com/${g.moved ? "else/app" : { origin: "me/app", upstream: "org/app" }[args.at(-1)]}.git\n`);
+      if (args.includes("fetch")) { g.fetched = args.at(-2); return ok(); }
+      if (args.includes("symbolic-ref")) return g.there ? ok(`${g.branch}\n`) : no();
+      if (args.includes("rev-parse")) return g.fetched || g.there ? ok("c1\n") : no();
+      if (args.at(-1) === "finish") { const odd = g.half && g.strays && !g.told; g.half = false; g.told = true; return ok(odd ? "b.js\n" : ""); }
+      if (args.includes("add")) {
+        g.there = true; g.branch = args[args.indexOf("add") + 1] === "-b" ? args[args.indexOf("add") + 2] : args.at(-1);
+        if (g.cut) { g.half = true; throw new Error("git was killed"); }
+        return ok();
+      }
+      return no(`what is git ${args.join(" ")}?`);
+    };
+    const said = () => `seed ${seed}: ${JSON.stringify({ on, pull, remote, ...g })}\n${trail.join("\n")}`;
+    // The person gives the task to two agents, or starts one.
+    const view = open({ mode: "worktree-create", overlay: `w${seed}`, folder: "/r/app", on, ...(pull && { prNumber: 42, forgeKind: "github", prRemote: remote, prRepo: repo }) });
+    await until(() => view.wtMain, `the repository is read. ${said()}`);
+    if (!pull) view.inWtBranch.set_value(`feat/${seed}`);
+    drawn(view).click("ao-wt-create-go");
+    await until(() => !view.busy, `made. ${said()}`);
+    const begins = () => W.runs.filter(([, a]) => a.argv?.[0] === "claude");
+    if (g.moved) {
+      assert.deepEqual([g.fetched, g.there, W.spaces.length], [null, false, spaces], `another repository's pull request is not opened. ${said()}`);
+      assert.match(view.error, new RegExp(`${remote} 已经不是 ${repo}`), said());
+      continue;
+    }
+    if (pull) assert.equal(g.fetched, remote, `it comes from the repository that was picked. ${said()}`);
+    if (g.cut) {
+      assert.deepEqual([begins(), W.spaces.length], [[], spaces], `no agent starts in half a worktree. ${said()}`);
+      assert.ok(view.error, `the dialog says so. ${said()}`);
+      continue;
+    }
+    await until(() => begins().length, `the agent starts. ${said()}`);
+    const [[, a]] = begins(), space = W.spaces.find((s) => s.folder.startsWith("/r/app-wt-"));
+    assert.deepEqual([begins().length, space?.machine ?? null, a.folder, a.space ?? space.id], [1, on, space.folder, space.id], `one agent, in a space of that machine. ${said()}`);
+  }
+  // The same, from the list: one that was cut off is finished before its agent starts, and what may be half written is named.
+  for (let seed = 3760; seed < 3790; seed++) {
+    const rng = mulberry32(seed), torn = rng() < 0.5, half = new Set(), told = new Set(), at = (args) => args[args.indexOf("-C") + 1], made = new Map();
+    manyPlaces(rng);
+    Object.assign(W, { runs: [], notes: [], opened: [], closed: [], at: null });
+    let cut = 1 + Math.floor(rng() * 2);
+    const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" }), no = () => ({ code: 128, stdout: "", stderr: "" });
+    W.exec = async (cmd, args) => {
+      if (cmd === "herdr-app") {
+        const a = JSON.parse(args[2]);
+        if (a.argv?.[0] === "claude" || a.folder) assert.ok(!half.has(a.folder), `seed ${seed}: something starts in ${a.folder}, which is not whole`);
+        return herdrDo(args[1], a);
+      }
+      if (cmd !== "git") return ok();
+      if (args.includes("list")) return ok("worktree /r/app\nHEAD c0\nbranch refs/heads/main\n");
+      if (args.includes("symbolic-ref")) return made.has(at(args)) ? ok(`${made.get(at(args))}\n`) : no();
+      if (args.at(-1) === "finish") { const p = at(args), was = half.delete(p); if (was && torn) { told.add(p); return ok("b.js\n"); } return ok(); }
+      if (args.includes("rev-parse")) return args.at(-1).startsWith("HEAD") || args.at(-1).includes("/main^") ? ok("c0\n") : no();
+      if (args.includes("add")) {
+        const [, , branch, path_] = args.slice(args.indexOf("worktree") + 1);
+        made.set(path_, branch);
+        if (--cut === 0) { half.add(path_); throw new Error("git was killed"); }
+      }
+      return ok();
+    };
+    const view = open({ mode: "worktree-create", overlay: `m${seed}`, folder: "/r/app", on: null }), two = view.profilesStore.profiles.slice(0, 2);
+    await until(() => view.wtMain, `seed ${seed}: the repository is read`);
+    view.wtMany = two.map((p) => p.id); view.inWtBranch.set_value(`task-${seed}`); view.inTask.set_value(`the task ${seed}`);
+    drawn(view).click("ao-wt-create-go");
+    const mine = () => worktrees().filter((x) => x.base === `task-${seed}`), lost = () => mine().find((x) => x.error);
+    await until(() => mine().length === 2 && lost() && mine().some((x) => x.step === "done"), `seed ${seed}: one is cut off, the other is through`);
+    assert.ok(!W.runs.some(([, a]) => a.folder === lost().path), `seed ${seed}: nothing is opened for the one that is not whole`);
+    const { id, path: place } = lost();
+    for (let k = 0; k < 1 + torn; k++) {
+      drawn(open({ mode: "worktree-runs", overlay: `l${seed}` })).click(`ao-wr-again-${id}`);
+      await until(() => { const x = mine().find((y) => y.id === id); return x.step === "done" || (k === 0 && torn && /b\.js/.test(x.error ?? "")); }, `seed ${seed}: again: ${JSON.stringify(mine())}`);
+      if (torn && k === 0) assert.ok(!W.runs.some(([, a]) => a.folder === place), `seed ${seed}: it waits until the person has looked`);
+    }
+    assert.equal(W.runs.filter(([name, a]) => name === "space.new" && a.folder === place).length, 1, `seed ${seed}: it is opened once`);
+  }
+  daemon.close();
+});
+
+test("Worktree: a checkout that was cut off anywhere is finished, and no file that is there is touched", POSIX, async () => {
+  const { FINISH_ARGS } = await import("../overlay/mods/agent-orchestrator/worktree-core.js");
+  const base = fs.mkdtempSync(path.join(fs.realpathSync(root), "cut ")), main = path.join(base, "app");
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  const files = Object.fromEntries(["a.js", "deep/b.js", "deep/er/c c.txt", "正文.md", "empty", "z.sh"].map((f, i) => [f, i === 4 ? "" : `all of ${f}\n`.repeat(i + 1)]));
+  git(base, "init", "-q", "-b", "main", main);
+  for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(main, f)), { recursive: true }); fs.writeFileSync(path.join(main, f), text); }
+  git(main, "add", "."); git(main, "commit", "-qm", "all");
+  for (let seed = 3800; seed < 3814; seed++) {
+    const rng = mulberry32(seed), at = path.join(base, `wt${seed}`), whole = rng() < 0.3, want = {}, odd = [], read = (f) => { try { return fs.readFileSync(path.join(at, f), "utf8"); } catch { return null; } };
+    git(main, "worktree", "add", "-q", "-b", `b${seed}`, at);
+    const dir = git(at, "rev-parse", "--absolute-git-dir").trim();
+    // git writes the files in some order and its index last. Whatever is changed after that is somebody's work.
+    for (const [f, text] of Object.entries(files)) {
+      const k = rng();
+      want[f] = text;
+      if (k < 0.35) { fs.rmSync(path.join(at, f)); if (whole) want[f] = null; }
+      else if (k < 0.55 && text) { want[f] = pick(rng, [text.slice(0, 3), "my own words\n"]); fs.writeFileSync(path.join(at, f), want[f]); odd.push(f); }
+    }
+    if (rng() < 0.5) { fs.writeFileSync(path.join(at, "mine"), "keep"); want.mine = "keep"; }
+    if (!whole) {
+      if (rng() < 0.5) fs.renameSync(path.join(dir, "index"), path.join(dir, "index.lock")); else fs.rmSync(path.join(dir, "index"));
+      fs.writeFileSync(path.join(dir, "locked"), "initializing\n");
+    } else if (rng() < 0.4) fs.writeFileSync(path.join(dir, "locked"), "mine, on a stick\n");
+    const kept = whole && fs.existsSync(path.join(dir, "locked")), out = git(at, ...FINISH_ARGS), case_ = `seed ${seed}: ${JSON.stringify({ whole, want, odd, out })}`;
+    for (const [f, text] of Object.entries(want)) assert.equal(read(f), text, `${f} (${case_})`);
+    assert.deepEqual(out.trim().split("\n").filter(Boolean).sort(), whole ? [] : odd.sort(), `what may be half written is named (${case_})`);
+    assert.deepEqual(fs.readdirSync(dir).filter((f) => /lock|herdr/.test(f)), kept ? ["locked"] : [], `nothing is left of it, and a person's lock stays (${case_})`);
+    assert.equal(git(at, "ls-files").split("\n").length, 7, `git knows all its files (${case_})`);
+  }
+});
+
+test("Snapshot: it holds every file as it is this moment, also one that was changed as it was added, and runs no hook", POSIX, async () => {
+  const { snapshot } = await import("../overlay/mods/agent-orchestrator/snapshot.js"), { createHash } = await import("node:crypto");
+  const base = fs.mkdtempSync(path.join(fs.realpathSync(root), "shot "));
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  for (let seed = 3900; seed < 3912; seed++) {
+    const rng = mulberry32(seed), at = path.join(base, `r${seed}`), ran = path.join(base, `ran${seed}`), names = ["a.js", "deep/b.js", "正文.md"], put = (f, text) => { fs.mkdirSync(path.dirname(path.join(at, f)), { recursive: true }); fs.writeFileSync(path.join(at, f), text); };
+    git(base, "init", "-q", "-b", "main", at);
+    put("first", "x"); put(".gitignore", "*.log\n"); git(at, "add", "."); git(at, "commit", "-qm", "base");
+    const hook = path.join(at, ".git/hooks/post-index-change"), past = Date.now() / 1000 - 60, now = { first: "x", ".gitignore": "*.log\n" };
+    for (const f of names) { put(f, "aaaa"); fs.utimesSync(path.join(at, f), past, past); }
+    git(at, "add", ".");
+    // The same length, the same second: only the text tells it apart. Then a while passes.
+    for (const f of names) {
+      const k = rng();
+      now[f] = k < 0.5 ? "bbbb" : k < 0.65 ? "longer text" : k < 0.8 ? null : "aaaa";
+      if (now[f] === null) fs.rmSync(path.join(at, f)); else if (now[f] !== "aaaa") put(f, now[f]);
+      if (now[f]) fs.utimesSync(path.join(at, f), past, past);
+    }
+    fs.utimesSync(path.join(at, ".git/index"), past, past);
+    put("trace.log", "ignored"); if (rng() < 0.5) { put("new one", "n"); now["new one"] = "n"; }
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    for (const h of ["post-index-change", "pre-commit"]) fs.writeFileSync(path.join(path.dirname(hook), h), `#!/bin/sh\ntouch "${ran}"\n`, { mode: 0o755 });
+    const index = fs.readFileSync(path.join(at, ".git/index")), id = await snapshot(at, null);
+    const has = Object.fromEntries(git(at, "-c", "core.quotePath=false", "ls-tree", "-r", id).split("\n").map((l) => { const [, hash, f] = /^\S+ \S+ (\S+)\t(.*)$/.exec(l); return [f, hash]; }));
+    const want = Object.fromEntries(Object.entries(now).filter(([, text]) => text !== null).map(([f, text]) => [f, createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex")]));
+    assert.deepEqual(has, want, `seed ${seed}: ${JSON.stringify(now)}`);
+    assert.deepEqual([fs.existsSync(ran), fs.readFileSync(path.join(at, ".git/index")).equals(index), fs.readdirSync(path.join(at, ".git")).filter((f) => f.includes("herdr"))], [false, true, []], `seed ${seed}: no hook ran, and the index is as it was`);
+  }
+});
+
+test("Dialogs: whatever is queued, adding says what will become of it and moves nothing, and each field takes the cursor from its edge", () => {
+  const rows = (view) => view.render(cx).kids.length;
+  for (let seed = 4000; seed < 4300; seed++) {
+    const rng = mulberry32(seed), status = pick(rng, ["idle", "done", "working", "blocked", "error", ""]), paused = rng() < 0.5, items = Array.from({ length: Math.floor(rng() * 5) }, (_, i) => ({ id: `i${i}`, text: pick(rng, ["one", "two\nlines", "正文 😀"]) + i }));
+    const program = pick(rng, [{ agent: true, key: "claude" }, { agent: true, key: "codex" }, { agent: true, key: "pi" }, { shell: true, key: "zsh" }]), st = program.shell ? "" : status, said = `seed ${seed}: ${JSON.stringify({ st, paused, items: items.length, program })}`;
+    Object.assign(W, { shared: { "agent-orchestrator.queues-state": { byTerminal: items.length || paused ? { t1: { items, paused, inFlight: false, lastError: paused && rng() < 0.5 ? "it broke" : null } } : {} } }, terminals: () => [{ address: "t1", title: "One", state: "live", status: st, program }] });
+    const view = open({ mode: "queue", overlay: "o1", terminal: "t1" }), says = drawn(view).text;
+    assert.equal(says.includes("就绪）"), st === "idle" || st === "done", `it is called ready (${said})`);
+    if (!st) assert.ok(says.includes("未检测到 Agent"), said);
+    const before = rows(view);
+    view.inQueueText.set_value("a new one");
+    drawn(view).click("ao-q-enq");
+    assert.deepEqual([rows(view), drawn(view).text.includes("恢复后才会发送"), drawn(view).text.includes("自动发送")], [before, paused, !paused], `the button moves, or it promises what will not be (${said})`);
+    if (items.length) {
+      const it = pick(rng, items);
+      drawn(view).click(`ao-qe-${it.id}`);
+      assert.deepEqual([view.inEdit.value(), view.inEdit.range, W.focused === view.inEdit], [it.text, { start: it.text.length, end: it.text.length }, true], `one types on behind the text (${said})`);
+    }
+  }
+  // Around each text field is a border with some room, which is no part of the field.
+  const make = { queue: (v) => { v.inQueueText.set_value("x"); }, profiles: (v) => drawn(v).click("ao-prof-new"), handoff() {}, "worktree-create"(v) { v.wtMain = "/r/app"; v.wtMany = v.profilesStore.profiles.slice(0, 2).map((p) => p.id); } };
+  const seen = new Set();
+  for (const [mode, act] of Object.entries(make)) {
+    const view = open({ mode, overlay: "o1", terminal: "t1", folder: root });
+    act(view);
+    const edges = drawn(view).ids.filter((id) => id.startsWith("ao-f-"));
+    assert.ok(edges.length, mode);
+    for (const id of edges) {
+      W.focused = null;
+      drawn(view).click(id);
+      assert.equal(W.focused, view[id.slice(5)], `${mode}: a click on the edge of ${id.slice(5)}`);
+      seen.add(id.slice(5));
+    }
+  }
+  assert.ok(seen.size >= 9, `only ${[...seen]}`);
 });

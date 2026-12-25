@@ -703,3 +703,18 @@ test("AO15: a closed terminal's queue stays for 30 days from when it was closed 
     }
   }
 });
+
+test("AO16: a picker has every profile once, the default first, stands still when one is clicked, and a pick that is gone is the default", () => {
+  const rng = mulberry32(4216);
+  for (let i = 0; i < 300; i++) {
+    let store = loadProfilesStore(null);
+    for (let k = Math.floor(rng() * 20); k > 0; k--) store = upsertProfile(store, { id: `own-${k}`, name: `Own ${k}`, command: "claude", args: [], env: {}, builtin: false }).store;
+    for (let k = Math.floor(rng() * 4); k > 0; k--) store = deleteProfile(store, pick(rng, store.profiles).id).store ?? store;
+    store = { ...store, defaultId: pick(rng, store.profiles).id };
+    const ids = store.profiles.map((p) => p.id), wanted = pick(rng, [...ids, "", "deleted-since"]), got = resolvePickerProfiles(store, wanted), said = `case ${i}: ${wanted || "nothing"} of ${ids.length}, ${store.defaultId} is the default`;
+    assert.deepEqual([got.items.map((p) => p.id).sort(), got.items[0].id], [[...ids].sort(), store.defaultId], said);
+    const meant = ids.includes(wanted) ? wanted : store.defaultId;
+    assert.deepEqual([got.activeId, got.activeProfile?.id], [meant, meant], `one that is not there is picked (${said})`);
+    assert.deepEqual(resolvePickerProfiles(store, pick(rng, ids)).items.map((p) => p.id), got.items.map((p) => p.id), `the others move at a click (${said})`);
+  }
+});
