@@ -461,7 +461,7 @@ export default class WebViewer extends View {
 
   flushSync(cx) {
     if (this.syncInFlight || !this.pendingSync || this.disposed) return;
-    const job = this.pendingSync, going = this.going, ep = (!this.opened || job.forceOpen) ? "/open" : "/sync";
+    const job = this.pendingSync, { going, commands } = this, ep = (!this.opened || job.forceOpen) ? "/open" : "/sync";
     this.pendingSync = null;
     this.syncInFlight = true;
     cx.spawn(async (cx) => {
@@ -504,7 +504,7 @@ export default class WebViewer extends View {
         }
         this.opened = true;
         if (this.going === going) this.going = null;
-        this.lastSyncSig = job.sig;
+        this.lastSyncSig = commands === this.commands ? job.sig : "";
         if (job.visible) {
           this._webPanelLiveAt = Date.now();
           setWebPanelLive("web-viewer", this.tabId, setShared, this._webPanelLiveAt);
@@ -638,6 +638,7 @@ export default class WebViewer extends View {
     } finally {
       // It may have shown the page, and the person is in another tab by now, or has closed this one.
       this.lastSyncSig = "";
+      this.commands = {}; // for a sync that is under way
       if (this.disposed) this.closePage(cx);
     }
   }
