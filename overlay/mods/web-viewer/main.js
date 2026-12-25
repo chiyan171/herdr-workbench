@@ -12,7 +12,7 @@ import { readFile } from "fs/promises";
 import {
   TOOLBAR_HEIGHT, estimateStageRect, normalizeWebInput, rectSignature,
   resolveOwnPane, shouldCaptureOverlayBackdrop, shouldResyncFromDaemonState, shouldRetryWebViewDaemonError,
-  shouldShowLiveWebView, shouldSkipWebSync, webTabLabel,
+  shouldShowLiveWebView, shouldSkipWebSync, stageLeft, webTabLabel,
 } from "./core.js";
 import { askHost } from "./host-files.js";
 import { openTunnel, tunnelTo } from "./port-tunnel.js";
@@ -372,6 +372,9 @@ export default class WebViewer extends View {
       const ap = globalThis.window?.appearance?.();
       if (ap) this.lastAppearance = ap;
     } catch {}
+    // The sidebar or the size of the letters changed by a key: no move of the mouse says where the page is now.
+    const b = this.exactBounds, zoom = Number(settings()?.zoom) || 1, left = stageLeft(layout(), zoom);
+    if (b && (b.left !== left || b.zoom !== zoom)) this.exactBounds = { ...b, x: b.x + left - b.left, y: b.y * zoom / b.zoom, left, zoom };
     return estimateStageRect({
       exactBounds: this.exactBounds,
       stageSize: this.stageSize,
@@ -760,7 +763,8 @@ export default class WebViewer extends View {
             if (prev && Math.abs(prev.x - b.x) < 1 && Math.abs(prev.y - b.y) < 1 && Math.abs(prev.width - b.width) < 1 && Math.abs(prev.height - b.height) < 1) {
               return;
             }
-            this.exactBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
+            const zoom = Number(settings()?.zoom) || 1;
+            this.exactBounds = { x: b.x, y: b.y, width: b.width, height: b.height, left: stageLeft(layout(), zoom), zoom };
             this.scheduleSync(cx, false);
           })
           .when(Boolean(this.cut), (el) => el

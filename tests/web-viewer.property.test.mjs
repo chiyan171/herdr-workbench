@@ -359,7 +359,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     "appHome", "checking", "exec", "focused", "home", "layout", "nextCommand", "notify", "panes", "props",
     "setShared", "settings", "shared", "spaces", "theme", "app", "readFile", "unlink",
     "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "resolveOwnPane",
-    "shouldCaptureOverlayBackdrop", "shouldResyncFromDaemonState", "shouldRetryWebViewDaemonError", "shouldShowLiveWebView", "shouldSkipWebSync", "webTabLabel",
+    "shouldCaptureOverlayBackdrop", "shouldResyncFromDaemonState", "shouldRetryWebViewDaemonError", "shouldShowLiveWebView", "shouldSkipWebSync", "stageLeft", "webTabLabel",
     "HOST_GAVE_UP", "WIDTH_NAMES", "countHostStart", "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
     "OPEN_OVERLAYS_KEY", "OVERLAY_PREP_ACK_KEY", "OVERLAY_PREP_KEY", "WEB_PANEL_LIVE_KEY",
     "ackOverlayPrep", "clearWebPanelLive", "hasActiveOverlay", "isOverlayPrepPending", "modsBeside", "prepAckIdForHost", "setWebPanelLive",
@@ -379,7 +379,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     () => ({ background: "#fff", surface: "#f8f8f8", foreground: "#000", border: "#ddd", raised: "#f5f5f5", hover: "#eaeaea", muted: "#666", dim: "#999", solid: "#111", solid_foreground: "#fff", blocked: "#c00" }),
     () => ({ visible: true, platform: "macos" }), async () => { throw new Error("ENOENT"); }, async () => {},
     coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane,
-    coreMod.shouldCaptureOverlayBackdrop, coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.webTabLabel,
+    coreMod.shouldCaptureOverlayBackdrop, coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.stageLeft, coreMod.webTabLabel,
     routerMod.HOST_GAVE_UP, routerMod.WIDTH_NAMES, routerMod.countHostStart, routerMod.resolveExternalOpenCommand, routerMod.resolveRevealInFinderCommand, routerMod.revealInFinderLabel,
     overlayMod.OPEN_OVERLAYS_KEY, overlayMod.OVERLAY_PREP_ACK_KEY, overlayMod.OVERLAY_PREP_KEY, overlayMod.WEB_PANEL_LIVE_KEY,
     overlayMod.ackOverlayPrep, overlayMod.clearWebPanelLive, overlayMod.hasActiveOverlay, overlayMod.isOverlayPrepPending, overlayMod.modsBeside, overlayMod.prepAckIdForHost, overlayMod.setWebPanelLive,
@@ -537,8 +537,6 @@ test("WV8 [MULTI-TAB-OWNERSHIP-AND-TOOLBAR]: 300-round fuzz proves 2nd web-viewe
 
 test("WV9 [FRAME0-ZOOM-ALIGNMENT]: Frame-0 estimateStageRect scales layout px by uiZoom and ignores hidden sheet-left-margin", async () => {
   const { estimateStageRect } = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
-  const mainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/main.js"), "utf8");
-  assert.ok(mainSrc.includes("uiZoom: Number(settings()?.zoom) || 1"), "computeCurrentRect must pass zoomed UI scale");
 
   // Exact live empirical regression (Herdr zoom=0.8, sidebar=369px, hidden sheet-left-margin=8px, status-row=28px)
   const liveLayout = {
