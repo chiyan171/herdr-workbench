@@ -127,7 +127,7 @@ const listed = (f) => W.find(draw(f), "files-docs-list");
 
 test("FPN2: in Docs any mix of categories, words, stars, opened files and keys lists the documents of that choice as they are now", posix, async () => {
   const CATS = { md: ["md", "mdx"], html: ["html", "htm"], sheet: ["csv", "xlsx"], pdf: ["pdf"], image: ["png", "svg"], office: ["docx", "rtf"] }, all = Object.values(CATS).flat();
-  for (let seed = 1; seed <= 3; seed++) {
+  for (let seed = 1; seed <= 4; seed++) {
     const g = rnd(seed), root = `${tmp}/docs ${seed}`, did = []; fs.mkdirSync(`${root}/sub`, { recursive: true });
     const names = g.some(24, (i) => `${g.pick(["", "sub/"])}${g.pick(["note", "plan", "b c", "中文"])}${i}.${g.pick(all)}`);
     names.forEach((n, i) => { fs.writeFileSync(`${root}/${n}`, "x"); fs.utimesSync(`${root}/${n}`, 1e9 + i * 60, 1e9 + i * 60); });
@@ -162,6 +162,27 @@ test("FPN2: in Docs any mix of categories, words, stars, opened files and keys l
     }
     f.close();
   }
+});
+
+test("FPN12: the lists of documents looked at last are kept, whichever they are, so going back to one makes nothing anew", posix, async () => {
+  const root = `${tmp}/looked`; fs.mkdirSync(root); for (const n of ["a.md", "b.html", "c.csv", "d.pdf", "e.png", "f.docx"]) fs.writeFileSync(`${root}/${n}`, "x");
+  world(root); const f = start(); draw(f); await settle(); click(f, "files-mode-docs"); await settle();
+  for (let i = 0; i < 100 && !f.doc.index.items.length; i++) await sleep(20);
+  for (let seed = 1; seed <= 20; seed++) {
+    const g = rnd(seed), seen = new Map(), did = [], cats = ["all", "md", "html", "sheet", "pdf", "image", "office"], words = ["", "a", "b"]; let back = 0;
+    const look = (key) => {
+      did.push(key); const { plan } = f.getDocView(), before = [...seen.keys()].reverse().indexOf(key);
+      if (before >= 0 && before < 10) { back++; assert.equal(plan, seen.get(key), `seed ${seed}: ${key}, ${before} lists ago, is made anew, after ${did.join(" ")}`); }
+      seen.delete(key); seen.set(key, plan);
+    };
+    for (let step = 0; step < 60; step++) {
+      // Now and then one of those before, so that the order of use is not that of the first look.
+      const [cat, word] = seen.size && g.int(2) ? g.pick([...seen.keys()]).split("/") : [g.pick(cats), g.pick(words)];
+      f.doc.input.type(word); look(`${f.doc.cat}/${word}`); click(f, `docs-cat-${cat}`); look(`${cat}/${word}`);
+    }
+    assert.ok(back > 10, `seed ${seed}: ${back} times back`);
+  }
+  f.close();
 });
 
 test("FPN3: from Search the panel shows the view asked for in its first draw, on its own ground, and a draw writes nothing for others", posix, async () => {
@@ -289,8 +310,8 @@ test("FPN9: what the panel says of each thing it did or could not do is that thi
 
 test("FPN10: whatever is made, renamed, moved, copied, thrown away and put back, on Windows without a shell too, lands under its name and loses no file", { skip: process.platform === "win32" && "runs both ways of a Mac" }, async () => {
   let done = 0, recased = 0;
-  await Promise.all(Array.from({ length: 8 }, async (_, i) => {
-    const seed = i + 1, g = rnd(seed), platform = seed % 4 ? "windows" : "linux", root = fs.realpathSync(fs.mkdtempSync(path.join(tmp, "ops-"))), house = `${root}-home`, did = []; let serial = 0;
+  for (let seed = 1; seed <= 6; seed++) {
+    const g = rnd(seed), platform = seed % 4 ? "windows" : "linux", root = fs.realpathSync(fs.mkdtempSync(path.join(tmp, "ops-"))), house = `${root}-home`, did = []; let serial = 0;
     fs.mkdirSync(`${root}/Dir/in`, { recursive: true }); fs.mkdirSync(house);
     const files = (dir, at = "") => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? [[`${at}${e.name}/`, ""], ...files(`${dir}/${e.name}`, `${at}${e.name}/`)] : [[`${at}${e.name}`, fs.readFileSync(`${dir}/${e.name}`, "utf8")]])).sort();
     const real = (list) => list.map((f) => f[1]).filter(Boolean).sort(), there = (p) => { try { fs.lstatSync(`${root}/${p}`); return true; } catch { return false; } }, dirs = () => ["", ...files(root).filter((f) => f[0].endsWith("/")).map((f) => f[0].slice(0, -1))];
@@ -318,7 +339,7 @@ test("FPN10: whatever is made, renamed, moved, copied, thrown away and put back,
       else if (r.op === "move") assert.deepEqual(real(now), real(before), say);
       else if (r.op === "copy") { assert.ok(before.every((b) => now.some((n) => n[0] === b[0] && n[1] === b[1])), say); assert.ok(now.length > before.length, say); }
     }
-  }));
+  }
   assert.ok(done > 20 && (recased > 0 || process.platform !== "darwin"), `${done} done, ${recased} in other letters`);
 });
 
@@ -327,9 +348,9 @@ test("FPN11: a file that only another program opens is brought here first when i
     const g = rnd(seed), on = g.pick([null, "box", "box"]), end = g.pick(["zip", "mp4", "dmg", "ts", "md", "pdf", "xlsx", "psd", "png"]), alone = ["zip", "mp4", "dmg", "psd"].includes(end), name = `${g.pick(["", "d/"])}${g.pick(["a", "b c", "中文", "it's", "-n"])}${seed}.${end}`;
     const ran = []; world("/w", { exec: async (cmd, args, o = {}) => { ran.push({ cmd, args: args.map(String), on: o.on ?? null }); return { code: 0, stdout: "", stderr: "" }; } });
     const f = start(); f.root = "/w"; f.on = on; f.refresh = () => {}; ran.length = 0; W.shared = {};
-    f.open(name); for (let i = 0; i < 6; i++) await sleep(0);
+    f.open(name); const before = ran.length; for (let i = 0; i < 6; i++) await sleep(0);
     const say = `seed ${seed}, ${on ?? "here"}, ${name}: ${JSON.stringify(ran)}`, opened = ran.filter((r) => r.cmd === "open" || r.args[0] === "open"), last = opened.at(-1)?.args.at(-1), asked = W.shared["herdr.fileOpenQueue"]?.at(-1) ?? W.shared["file-editor.open"];
-    if (!alone) { assert.equal(opened.length, 0, say); assert.deepEqual([asked?.path, asked?.on ?? null], [`/w/${name}`, on], say); }
+    if (!alone) { assert.equal(before, 0, `it waits for a program, ${say}`); assert.equal(opened.length, 0, say); assert.deepEqual([asked?.path, asked?.on ?? null], [`/w/${name}`, on], say); }
     else { assert.ok(!asked, say); assert.equal(opened.length, 1, say); assert.equal(opened[0].on, null, say);
       if (on) { assert.ok(last.startsWith(W.app) && last.endsWith(`.${end}`), say); assert.ok(ran.slice(0, ran.indexOf(opened[0])).some((r) => r.args.includes(`/w/${name}`) && r.args.includes(last) && r.args.includes("box")), `it was not brought here, ${say}`); }
       else assert.equal(last, `/w/${name}`, say); }

@@ -487,3 +487,26 @@ test("LK15: the browser that is chosen opens the page, the system's when that on
     assert.equal(await findTerminalBrowser(run(`${dir}:/bin:/usr/bin`)), bin ?? known, `seed ${seed}`);
   }
 });
+
+test("LK16: whatever is installed and chosen, a press on a web page opens it in one place, and what is installed is looked up once", async () => {
+  let outside = 0, tabs = 0;
+  for (let seed = 1; seed <= 200; seed++) {
+    // Each time a mod that has not looked yet.
+    const g = rnd(seed), { openBuiltinWebOrHtml } = await import(`../overlay/mods/editor-links/link-router.js?one=${seed}`), platform = g.pick(["macos", "macos", "linux"]), has = { native: g.int(3) === 0, terminal: g.int(3) === 0 }, probes = [], opened = [];
+    const shared = { "web.engine": g.pick([null, "auto", "native", "terminal-browser", "external"]), "web.openPolicy": g.pick([null, null, "external"]) }, said = JSON.stringify({ seed, platform, has, shared });
+    const exec = async (cmd, args) => {
+      const line = [cmd, ...args].join(" "), last = args.at(-1);
+      if (line.includes("page-")) { opened.push(last); return { code: 0, stdout: "", stderr: "" }; }
+      probes.push(line.slice(0, 200)); const there = /terminal-browser/.test(line) ? has.terminal : has.native;
+      return { code: there ? 0 : 1, stdout: there ? "/x/program" : "", stderr: "" };
+    };
+    for (let n = 0, m = 1 + g.int(3); n < m; n++) {
+      const kind = g.pick(["web", "html"]), target = kind === "web" ? `https://e.org/page-${seed}-${n}` : `/w/page-${seed}-${n}.html`, ran = []; opened.length = 0;
+      const did = await openBuiltinWebOrHtml({ kind, target, name: "p", space: { id: "s1", tabs: [] }, key: `k${n}`, exec, run: (...a) => ran.push(JSON.stringify(a)), setShared: (k, v) => { shared[k] = v; }, shared: (k) => shared[k] ?? null, appHome: "/app", platform });
+      assert.equal(ran.length + opened.length, 1, `${said}, ${target}: ${did}, ${ran}, ${opened}`); assert.ok([...ran, ...opened][0].includes(target), `${said}: ${ran}${opened}`); assert.notEqual(did, "failed", said);
+      if (ran.length) tabs++; else outside++;
+    }
+    assert.equal(new Set(probes).size, probes.length, `${said}: asked again, ${probes}`);
+  }
+  assert.ok(tabs > 30 && outside > 30, `${tabs} in Herdr, ${outside} outside`);
+});

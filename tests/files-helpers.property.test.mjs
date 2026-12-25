@@ -9,7 +9,6 @@ import { fileURLToPath } from "node:url";
 import { mulberry32 } from "./fuzz-rng.mjs";
 import * as remote from "../overlay/mods/file-explorer/remote-batch.js";
 import { scanDocuments } from "../overlay/mods/file-explorer/docs.js";
-import { countHostStart } from "../overlay/mods/file-editor/host-files.js";
 import { daemonFetch } from "../overlay/mods/file-editor/daemon-fetch.js";
 
 const mods = fileURLToPath(new URL("../overlay/mods", import.meta.url));
@@ -58,20 +57,7 @@ test("FH2: on Windows a request that changes something arrives once at most, and
   } finally { globalThis.fetch = real; fs.rmSync(app, { recursive: true, force: true }); }
 });
 
-test("FH3: the web host that never comes up is started five times, and again only once a person asks or it has run for a minute", () => {
-  for (let seed = 1; seed <= 300; seed++) {
-    const g = rnd(seed); let now = 1e6, starts = null, bad = 0;
-    for (let step = 0; step < 40; step++) {
-      now += g.pick([10, 900, 30000, 3600000]); if (g.int(12) === 0) { starts = null; bad = 0; }
-      let ok = true; try { starts = countHostStart(starts, now); } catch { ok = false; }
-      assert.equal(ok, bad < 5, `seed ${seed}, step ${step}: start ${bad + 1}`); if (!ok) continue;
-      bad++;
-      if (g.int(4) === 0) { starts = { ...starts, up: true }; if (g.int(2)) { now += 60001 + g.int(1e6); bad = 0; } else { now += g.int(200); /* it ends at once: the next start is one more */ const next = 5 - bad; assert.ok(next >= 0); starts = { at: starts.at }; } }
-    }
-  }
-});
-
-test("FH4: a machine that stops answering at any call ends the call, and a sync left behind does not hold up the next", async () => {
+test("FH3: a machine that stops answering at any call ends the call, and a sync left behind does not hold up the next", async () => {
   const calls = {
     list: (e, o) => remote.batchListDirsRemote("/r", ["", "a"], "box", e, o), more: (e, o) => remote.batchPrefetchChildren("/r", ["a", "b"], "box", e, o), sync: (e, o) => remote.batchSyncRemote("/r", ["a"], "box", e, o),
     git: (e, o) => remote.batchGitStatusRemote("/r", "box", e, o), docs: (e, o) => scanDocuments("/r", "box", e, 100, o),

@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__viewer = { zoom: 1, shared: {}, exec: async () => ({ code: 0, stdout: "", stderr: "" }), app: fs.mkdtempSync(path.join(os.tmpdir(), "docs-viewer-")) };
+fs.mkdirSync(path.join(W.app, "data/docview"), { recursive: true });
 after(() => fs.rmSync(W.app, { recursive: true, force: true }));
 W.el = () => {
   const node = { id: null, kids: [], on: {}, said: {} };
@@ -163,7 +164,6 @@ test("VW7: Go to File is as high with no file as with many, and an empty search 
 
 test("VW8: the state file of a document daemon that lives is never removed, whatever it answers, and a dead one is started again", async () => {
   const at = path.join(W.app, "data/docview/daemon.json"), alive = { v: 1, port: 4001, token: "t" }, next = { v: 1, port: 4002, token: "u" }, real = globalThis.fetch;
-  fs.mkdirSync(path.dirname(at), { recursive: true });
   let serial = 0, again = 0;
   try {
     for (let seed = 1; seed <= 400; seed++) {
@@ -274,4 +274,22 @@ test("VW13: a web host that is only slow, as on a busy computer, is never replac
       assert.equal(got?.port, 4101, say); assert.deepEqual(ran, [], say); assert.ok(fs.existsSync(state), say);
     }
   } finally { globalThis.fetch = real; }
+});
+
+test("VW14: the rows of a search are those of its files and what is folded now, and are made once for however many draws", async () => {
+  const { default: Search } = await mod("project-search/main.js");
+  for (let seed = 1; seed <= 200; seed++) {
+    const g = rnd(seed); let walked = 0;
+    const results = (n) => ({ root: "/r", revision: n, files: Array.from({ length: g.int(8) }, (_, i) => { const matches = Array.from({ length: 1 + g.int(4) }, (_, k) => ({ id: `${n}-${i}-${k}` })); return { path: `f${i}`, get matches() { walked++; return matches; } }; }) });
+    const view = of(Search, { result: results(1), folded: new Set(), foldedRev: 0, _rowsCache: null }), did = [];
+    for (let step = 0; step < 15; step++) {
+      const what = g.pick(["fold", "search", "draw", "draw"]), files = view.result.files; did.push(what);
+      if (what === "search") view.result = results(step + 2);
+      if (what === "fold" && files.length) { const f = g.pick(files); view.fold(f, !view.folded.has(f.path)); }
+      const say = `seed ${seed}: ${did.join(", ")}`, rows = view.rows().map((r) => r.m?.id ?? r.f.path), from = walked;
+      for (let i = 0; i < 3; i++) view.rows();
+      assert.equal(walked, from, `walked again, ${say}`);
+      assert.deepEqual(rows, view.result.files.flatMap((f) => [f.path, ...(view.folded.has(f.path) ? [] : f.matches.map((m) => m.id))]), say);
+    }
+  }
 });

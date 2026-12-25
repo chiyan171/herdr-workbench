@@ -492,7 +492,7 @@ test("DN18: whatever the office converter does — answer, refuse, die, or close
     for (const d of [home, lib, `${base}/data/herdr-workbench`]) fs.mkdirSync(d, { recursive: true });
     const program = (at, text) => fs.writeFileSync(at, `#!${process.execPath}\nconst fs = require("fs"), path = require("path"), page = (f) => "<html><body><table><tr><td>" + fs.readFileSync(f, "utf8").split(" ")[0] + "</td></tr></table></body></html>", log = (s) => fs.appendFileSync(${JSON.stringify(log)}, s + "\\n");\n${text}`, { mode: 0o755 });
     program(`${lib}/soffice`, `const a = process.argv.slice(2), out = a[a.indexOf("--outdir") + 1], f = a.at(-1); log("slow"); fs.writeFileSync(path.join(out, path.basename(f).replace(/\\.\\w+$/, "") + "." + a[a.indexOf("--convert-to") + 1].split(":")[0]), page(f));`);
-    program(`${home}/herdr-loconvert`, `log("start " + process.pid); process.stdout.write('{"ready":true}\\n'); let buf = "";
+    program(`${home}/herdr-loconvert`, `log("start " + process.pid); process.on("exit", () => log("end " + process.pid)); process.stdout.write('{"ready":true}\\n'); let buf = "";
 process.stdin.on("data", (c) => { buf += c; let i; while ((i = buf.indexOf("\\n")) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); if (m.op === "quit") process.exit(0);
   const text = fs.readFileSync(m.input, "utf8"), say = (ok) => process.stdout.write(JSON.stringify({ id: m.id, ok }) + "\\n");
   if (/dies$/.test(text)) process.exit(1); if (/refuses$/.test(text)) { say(false); continue; }
@@ -512,7 +512,9 @@ process.stdin.on("end", () => process.exit(0));`);
       }
       const lines = fs.readFileSync(log, "utf8").trim().split("\n"), starts = lines.filter((l) => l.startsWith("start")), made = Object.groupBy(lines.filter((l) => l.startsWith("made")), (l) => l);
       assert.equal(p.exitCode, null, `${kind}: the daemon ended`);
-      if (kind === "fine") { assert.ok(starts.length >= 2, "a new converter takes over"); assert.ok(lines.filter((l) => l === "slow").length < 20, "most go the fast way"); }
+      if (kind === "fine") {
+        assert.ok(starts.length >= 2, "a new converter takes over");
+        const turns = lines.filter((l) => /^(start|end) /.test(l)); turns.forEach((l, i) => assert.equal(l, i % 2 ? turns[i - 1].replace("start", "end") : l.replace("end", "start"), `two converters at once: ${turns.join(", ")}`)); assert.ok(lines.filter((l) => l === "slow").length < 20, "most go the fast way"); }
       else assert.ok(starts.length <= 3, `${kind}: started ${starts.length} times for ${did.join(" ")}`);
       for (const l of Object.values(made)) assert.ok(l.length <= 90, `${kind}: one converter made ${l.length}`);
     } finally { p.kill("SIGKILL"); }
