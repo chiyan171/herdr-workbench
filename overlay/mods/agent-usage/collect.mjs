@@ -45,6 +45,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 const V = 3; // the document
 const STATE_V = 1; // history.json and limits.json
@@ -487,8 +488,14 @@ function slim(agent, text) {
   const p = o.payload && typeof o.payload === 'object' ? o.payload : null;
   if (agent === 'claude') {
     if (o.type === 'assistant') {
-      const m = o.message && typeof o.message === 'object' ? { id: o.message.id, model: o.message.model, usage: o.message.usage } : o.message;
-      return JSON.stringify({ type: o.type, timestamp: o.timestamp, cwd: o.cwd, sessionId: o.sessionId, isSidechain: o.isSidechain, requestId: o.requestId, uuid: o.uuid, message: m });
+      const u = o.message?.usage;
+      const usage = u && typeof u === 'object' ? {
+        input_tokens: u.input_tokens, output_tokens: u.output_tokens, cache_read_input_tokens: u.cache_read_input_tokens, cache_creation_input_tokens: u.cache_creation_input_tokens,
+        cache_creation: u.cache_creation && typeof u.cache_creation === 'object' ? { ephemeral_1h_input_tokens: u.cache_creation.ephemeral_1h_input_tokens } : undefined,
+      } : u;
+      const m = o.message && typeof o.message === 'object' ? { id: o.message.id, model: o.message.model, usage } : o.message;
+      const id = m?.id ? undefined : { requestId: o.requestId, uuid: o.uuid };
+      return JSON.stringify({ type: o.type, timestamp: o.timestamp, cwd: o.cwd, isSidechain: o.isSidechain, ...id, message: m });
     }
     if (o.type === 'cost-state') return text;
     if (o.type === 'ai-title') return JSON.stringify({ type: o.type, aiTitle: o.aiTitle, sessionId: o.sessionId });
@@ -509,6 +516,104 @@ function readFileEntry(agent, size, mtime, content) {
   const lines = [];
   matchLines(content, needles, (s, e) => lines.push(slim(agent, content.toString('utf8', s, e))));
   return { size, mtime, cwd: agent === 'claude' ? firstCwdBuf(content) : null, lines };
+}
+
+// ---------------------------------------------------------------- this machine's transcripts, kept
+//
+// Transcripts only grow, and most never change again. What the collector needs of them is kept in
+// <state>/transcripts.json, and only what was added since is read. Of each file:
+//   end   where its last whole line ended, tail: a hash of the bytes before that. A file that is
+//         shorter, or whose tail differs, was written anew and is read from the start.
+//   lines the slimmed lines ('!': one that does not parse), n: how many there were. Claude writes a
+//         reply once for each of its parts, with the same usage; only the last of a run is kept.
+// All in one file: opening one for each transcript took longer than all the rest.
+// shortcut: a change further back than TAIL that keeps the file as long up to `end` is not seen
+// once the file has grown, upgrade when an agent edits old lines in place.
+const TAIL = 4096;
+const KEPT_FMT = 1; // bump when slim() or what is kept per file changes
+const SAVE_EVERY = 10000; // a first run that is cut off goes on from there
+
+const sameReply = (a, b) => a?.type === 'assistant' && b?.type === 'assistant' && !!a.message?.id && a.message.id === b.message?.id
+  && a.message.model === b.message.model && a.cwd === b.cwd && !!a.message.usage === !!b.message.usage && Date.parse(a.timestamp) <= Date.parse(b.timestamp);
+
+function addLines(agent, data, to) {
+  const needles = (agent === 'claude' ? CLAUDE_NEEDLES : CODEX_NEEDLES).map((n) => Buffer.from(n));
+  matchLines(data, needles, (s, e) => {
+    const text = slim(agent, data.toString('utf8', s, e));
+    const o = text === '!' ? text : JSON.parse(text);
+    if (sameReply(to.lines[to.lines.length - 1], o)) to.lines.pop();
+    to.lines.push(o);
+    to.n++;
+  });
+}
+
+// What is kept of a file, brought up to date: { e, now }, `now` with a last line that has no end yet.
+function readHostFile(file, agent, e) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const st = fs.fstatSync(fd);
+    const at = (from, to) => {
+      const b = Buffer.allocUnsafe(Math.max(0, to - from));
+      let n = 0;
+      while (n < b.length) { const k = fs.readSync(fd, b, n, b.length - n, from + n); if (!k) break; n += k; }
+      return b.subarray(0, n);
+    };
+    const tailOf = (end) => createHash('sha1').update(at(Math.max(0, end - TAIL), end)).digest('hex');
+    if (!e || st.size <= e.end || tailOf(e.end) !== e.tail) e = { end: 0, cwd: null, n: 0, lines: [] };
+    let rest = [];
+    for (let pos = e.end; pos < st.size;) {
+      const chunk = at(pos, Math.min(st.size, pos + (1 << 20)));
+      if (!chunk.length) break;
+      pos += chunk.length;
+      const last = chunk.lastIndexOf(10);
+      rest.push(last < 0 ? chunk : chunk.subarray(0, last + 1));
+      if (last < 0) continue;
+      const data = rest.length > 1 ? Buffer.concat(rest) : rest[0];
+      addLines(agent, data, e);
+      e.end += data.length;
+      rest = last + 1 < chunk.length ? [chunk.subarray(last + 1)] : [];
+    }
+    const cwd = agent === 'claude' ? e.cwd ?? firstCwd(file) : null;
+    if (!rest.length) e.cwd = cwd; // else it may come from the line that has no end yet
+    e.tail = tailOf(e.end);
+    e.mtime = st.mtimeMs;
+    const now = rest.length ? { ...e, cwd, lines: [...e.lines] } : e;
+    if (rest.length) addLines(agent, Buffer.concat(rest), now);
+    return { e, now };
+  } finally { fs.closeSync(fd); }
+}
+
+function scanKept(sources, col, stateDir) {
+  const kfile = path.join(stateDir, 'transcripts.json');
+  const old = readJson(kfile);
+  const had = old && old.fmt === KEPT_FMT && old.files && typeof old.files === 'object' ? old.files : {};
+  const files = {};
+  let saved = Date.now();
+  let changed = false;
+  const save = () => {
+    try { fs.mkdirSync(stateDir, { recursive: true }); writeAtomic(kfile, { fmt: KEPT_FMT, files: { ...had, ...files } }); } catch (x) { process.stderr.write(`collect: transcripts not kept: ${x.message}\n`); }
+    saved = Date.now();
+  };
+  for (const s of sources) {
+    for (const f of s.files) {
+      let now = had[f];
+      try {
+        const st = fs.statSync(f);
+        if (!now || st.size !== now.end || st.mtimeMs !== now.mtime) {
+          const r = readHostFile(f, s.agent, now);
+          now = r.now;
+          files[f] = r.e;
+          changed = true;
+        } else files[f] = now;
+      } catch { continue; } // gone, or not readable: as if it were not there
+      if (s.agent === 'claude') col.heads.set(f, now.cwd);
+      col.lines += now.n - now.lines.length;
+      for (const o of now.lines) col.item(s, f, o);
+      if (changed && Date.now() - saved > SAVE_EVERY) save();
+    }
+  }
+  for (const f of Object.keys(had)) if (!files[f]) { delete had[f]; changed = true; }
+  if (changed) save();
 }
 
 // Copies a folder out of a container. → Map(rel -> entry) or throws.
@@ -704,9 +809,13 @@ class Collector {
   }
 
   line(src, file, s) {
-    this.lines++;
     let o;
-    try { o = JSON.parse(s); } catch { this.bad++; return; }
+    try { o = JSON.parse(s); } catch { o = null; }
+    this.item(src, file, o);
+  }
+
+  item(src, file, o) {
+    this.lines++;
     if (!o || typeof o !== 'object') { this.bad++; return; }
     if (src.agent === 'claude') this.claudeLine(src, file, o);
     else this.codexLine(src, file, o);
@@ -1423,7 +1532,7 @@ function withLock(dir, fn) {
 function writeAtomic(file, value) {
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
   try {
-    fs.writeFileSync(tmp, JSON.stringify(value));
+    fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
     fs.renameSync(tmp, file);
   } catch (e) {
     try { fs.rmSync(tmp, { force: true }); } catch {}
@@ -1596,7 +1705,7 @@ async function main(argv) {
 
   const sources = findSources(home);
   const col = new Collector();
-  const useRg = opt.rg && hasRg();
+  const useRg = !stateDir && opt.rg && hasRg();
   const containers = opt.devcontainers ? readContainers(stateDir, opt.dockerTimeout) : null; // runs while the host is scanned
   if (useRg) {
     const owner = (file) => sources.find((s) => s.roots.some((r) => file.startsWith(r + path.sep)));
@@ -1611,6 +1720,9 @@ async function main(argv) {
       });
     };
     await Promise.all([run('claude', CLAUDE_NEEDLES), run('codex', CODEX_NEEDLES)]);
+  } else if (stateDir) {
+    await containers; // as below
+    scanKept(sources, col, stateDir);
   } else {
     await containers; // the scan below blocks: docker's timeouts would fire late, and wrongly
     for (const s of sources) {
@@ -1669,7 +1781,7 @@ async function main(argv) {
     tz: Intl.DateTimeFormat().resolvedOptions().timeZone || null,
     took: {
       ms: Date.now() - t0,
-      via: useRg ? 'rg' : 'node',
+      via: useRg ? 'rg' : stateDir ? 'kept' : 'node',
       files: sources.reduce((a, s) => a + s.files.length, 0),
       bytes: sources.reduce((a, s) => a + s.bytes, 0),
       lines: col.lines,
