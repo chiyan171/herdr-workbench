@@ -1004,8 +1004,8 @@ test("DV13 [ALL-5-HARDENING]: SWR revalidation, trash/generation retention caps,
   const { checkSharedMirrors, SHARED_MIRRORS } = await import("../scripts/sync-shared.mjs");
   const { runDoctor } = await import("../scripts/doctor.mjs");
 
-  // 1. Item 5: 6 SSOT mirror groups (incl. docview-engine) have 0 drift + doctor checks host compat & disk budget
-  assert.ok(SHARED_MIRRORS.some((g) => g.name === "docview-engine"), "sync-shared must enforce docview-engine SSOT parity");
+  // 1. Item 5: 6 SSOT mirror groups (incl. docview-core) have 0 drift + doctor checks host compat & disk budget
+  assert.ok(SHARED_MIRRORS.some((g) => g.name === "docview-core"), "sync-shared must enforce docview-core SSOT parity");
   assert.deepEqual(checkSharedMirrors(REPO_ROOT), [], "0 drift across all 6 SSOT mirror groups");
   const docReport = await runDoctor();
   assert.ok(docReport.checks.some((c) => c.id === "data-disk-budget"), "doctor must check data-disk-budget");

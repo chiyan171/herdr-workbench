@@ -1019,7 +1019,8 @@ test("SM20: safe in-place idle CLI reconnect enforces busy/shell-wrapped/no-ctrl
   );
 
   // 2. Mock hc CLI E2E tests for reconnectLiveTerminal
-  const { reconnectLiveTerminal, sanitizeHcEnv, HC_CALLER_ENV_KEYS } = await import("../overlay/mods/session-manager/session-ops.mjs");
+  const { reconnectLiveTerminal } = await import("../overlay/mods/session-manager/session-ops.mjs");
+  const { sanitizeHcEnv, HC_CALLER_ENV_KEYS } = await import("../overlay/mods/session-manager/hc-rpc.mjs");
   // Property fuzz: sanitizeHcEnv always strips caller identity env vars without mutating input or dropping HC_SESSION/HC_SOCKET
   for (let i = 0; i < 100; i++) {
     const dirty = {

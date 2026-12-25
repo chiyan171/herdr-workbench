@@ -12,388 +12,65 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+// Each shared module and the mod whose copy is edited. Every other mod that has or imports a file of that name gets the same.
+const SHARED = {
+  "scroll-lane.js": "spaces-sidebar",
+  "agent-state.js": "session-manager",
+  "agent-draft.js": "session-manager",
+  "link-router.js": "file-editor",
+  "link-target.js": "file-editor",
+  "link-scan.js": "file-editor",
+  "open-command.js": "file-editor",
+  "host-files.js": "web-viewer",
+  "port-tunnel.js": "web-viewer",
+  "open-port.js": "spaces-sidebar",
+  "leave-guard.js": "prompt-manager",
+  "turn-ask.js": "git-diff",
+  "app-config.js": "powertools-settings",
+  "git-guard.js": "git-panel",
+  "worktree-loss.js": "agent-orchestrator",
+  "pr-store.js": "git-panel",
+  "agent-targets.js": "git-diff",
+  "agent-send.mjs": "agent-orchestrator",
+  "send-to-agent.js": "agent-orchestrator",
+  "limit-read.js": "agent-usage",
+  "platform-runtime.js": "file-editor",
+  "muted-agents.js": "spaces-sidebar",
+  "machine-meta.js": "spaces-sidebar",
+  "session-name.js": "spaces-sidebar",
+  "daemon-fetch.js": "file-editor",
+  "tool-bin.js": "file-editor",
+  "paths.js": "file-editor",
+  "open-external.js": "file-editor",
+  "overlay-guard.js": "web-viewer",
+  "session-ref.js": "session-manager",
+  "session-text.js": "session-manager",
+  "sidebar.js": "tabs-names",
+  "lib.js": "hopback",
+  "models.js": "git-panel",
+  "shortcut.js": "file-editor",
+  "remote.js": "file-editor",
+  "fieldkeys.js": "file-editor",
+  "external-apps.js": "file-explorer",
+  "alias.js": "spaces-sidebar",
+  "web-panel-guard.js": "web-viewer",
+  "backdrop-core.js": "web-viewer",
+};
+
+const MODS = path.join(REPO_ROOT, "overlay/mods");
+const sources = new Map(fs.readdirSync(MODS).filter((mod) => fs.statSync(path.join(MODS, mod)).isDirectory()).map((mod) => {
+  const files = fs.readdirSync(path.join(MODS, mod)).filter((f) => /\.m?js$/.test(f));
+  return [mod, { files, text: files.map((f) => fs.readFileSync(path.join(MODS, mod, f), "utf8")).join("\n") }];
+}));
+const has = (mod, name) => sources.get(mod).files.includes(name) || sources.get(mod).text.includes(`"./${name}"`);
+
 export const SHARED_MIRRORS = [
-  {
-    name: "scroll-lane.js",
-    source: "overlay/mods/spaces-sidebar/scroll-lane.js",
-    mirrors: [
-      "overlay/mods/agent-orchestrator/scroll-lane.js",
-      "overlay/mods/back-and-forward/scroll-lane.js",
-      "overlay/mods/browser-annotator/scroll-lane.js",
-      "overlay/mods/file-editor/scroll-lane.js",
-      "overlay/mods/file-explorer/scroll-lane.js",
-      "overlay/mods/git-diff/scroll-lane.js",
-      "overlay/mods/git-panel/scroll-lane.js",
-      "overlay/mods/go-to-file/scroll-lane.js",
-      "overlay/mods/mark-agents-unread/scroll-lane.js",
-      "overlay/mods/powertools-settings/scroll-lane.js",
-      "overlay/mods/project-search/scroll-lane.js",
-      "overlay/mods/prompt-manager/scroll-lane.js",
-      "overlay/mods/quick-actions/scroll-lane.js",
-      "overlay/mods/scheduler/scroll-lane.js",
-      "overlay/mods/session-manager/scroll-lane.js",
-      "overlay/mods/side-names/scroll-lane.js",
-      "overlay/mods/tabs-names/scroll-lane.js",
-      "overlay/mods/workbench-new-menu/scroll-lane.js",
-    ],
-  },
-  {
-    name: "agent-state.js",
-    source: "overlay/mods/session-manager/agent-state.js",
-    mirrors: [
-      "overlay/mods/mark-agents-unread/agent-state.js",
-      "overlay/mods/spaces-sidebar/agent-state.js",
-      "overlay/mods/hide-names/agent-state.js",
-      "overlay/mods/tabs-names/agent-state.js",
-    ],
-  },
-  {
-    name: "agent-draft.js",
-    source: "overlay/mods/session-manager/agent-draft.js",
-    mirrors: [
-      "overlay/mods/agent-orchestrator/agent-draft.js",
-      "overlay/mods/pane-names/agent-draft.js",
-      "overlay/mods/spaces-sidebar/agent-draft.js",
-      "overlay/mods/tabs-names/agent-draft.js",
-    ],
-  },
-  {
-    name: "link-router.js",
-    source: "overlay/mods/file-editor/link-router.js",
-    mirrors: [
-      "overlay/mods/editor-links/link-router.js",
-      "overlay/mods/git-panel/link-router.js",
-      "overlay/mods/spaces-sidebar/link-router.js",
-    ],
-  },
-  {
-    name: "link-target.js",
-    source: "overlay/mods/file-editor/link-target.js",
-    mirrors: [
-      "overlay/mods/editor-links/link-target.js",
-      "overlay/mods/git-panel/link-target.js",
-    ],
-  },
-  {
-    name: "link-scan.js",
-    source: "overlay/mods/file-editor/link-scan.js",
-    mirrors: ["overlay/mods/git-panel/link-scan.js"],
-  },
-  {
-    name: "open-command.js",
-    source: "overlay/mods/file-editor/open-command.js",
-    mirrors: [
-      "overlay/mods/editor-links/open-command.js",
-      "overlay/mods/git-panel/open-command.js",
-      "overlay/mods/spaces-sidebar/open-command.js",
-      "overlay/mods/web-viewer/open-command.js",
-    ],
-  },
-  {
-    name: "host-files.js",
-    source: "overlay/mods/web-viewer/host-files.js",
-    mirrors: ["overlay/mods/file-editor/host-files.js"],
-  },
-  {
-    name: "port-tunnel.js",
-    source: "overlay/mods/web-viewer/port-tunnel.js",
-    mirrors: [
-      "overlay/mods/editor-links/port-tunnel.js",
-      "overlay/mods/spaces-sidebar/port-tunnel.js",
-    ],
-  },
-  {
-    name: "open-port.js",
-    source: "overlay/mods/spaces-sidebar/open-port.js",
-    mirrors: ["overlay/mods/editor-links/open-port.js"],
-  },
-  {
-    name: "leave-guard.js",
-    source: "overlay/mods/prompt-manager/leave-guard.js",
-    mirrors: [
-      "overlay/mods/agent-orchestrator/leave-guard.js",
-      "overlay/mods/git-diff/leave-guard.js",
-      "overlay/mods/powertools-settings/leave-guard.js",
-      "overlay/mods/quick-actions/leave-guard.js",
-      "overlay/mods/scheduler/leave-guard.js",
-    ],
-  },
-  {
-    name: "turn-ask.js",
-    source: "overlay/mods/git-diff/turn-ask.js",
-    mirrors: ["overlay/mods/agent-orchestrator/turn-ask.js"],
-  },
-  {
-    name: "app-config.js",
-    source: "overlay/mods/powertools-settings/app-config.js",
-    mirrors: [
-      "overlay/mods/file-explorer/app-config.js",
-      "overlay/mods/project-search/app-config.js",
-      "overlay/mods/spaces-sidebar/app-config.js",
-    ],
-  },
-  {
-    name: "docview-core",
-    source: "overlay/mods/docview/core.js",
-    mirrors: [
-      "overlay/mods/file-editor/docview-core.js",
-    ],
-  },
-  {
-    name: "git-guard.js",
-    source: "overlay/mods/git-panel/git-guard.js",
-    mirrors: [
-      "overlay/mods/git-diff/git-guard.js",
-    ],
-  },
-  {
-    name: "worktree-loss.js",
-    source: "overlay/mods/agent-orchestrator/worktree-loss.js",
-    mirrors: [
-      "overlay/mods/git-panel/worktree-loss.js",
-    ],
-  },
-  {
-    name: "pr-store.js",
-    source: "overlay/mods/git-panel/pr-store.js",
-    mirrors: [
-      "overlay/mods/git-diff/pr-store.js",
-    ],
-  },
-  {
-    name: "agent-targets.js",
-    source: "overlay/mods/git-diff/agent-targets.js",
-    mirrors: [
-      "overlay/mods/git-panel/agent-targets.js",
-    ],
-  },
-  {
-    name: "agent-send.mjs",
-    source: "overlay/mods/agent-orchestrator/agent-send.mjs",
-    mirrors: [
-      "overlay/mods/browser-annotator/agent-send.mjs",
-      "overlay/mods/git-diff/agent-send.mjs",
-      "overlay/mods/git-panel/agent-send.mjs",
-      "overlay/mods/scheduler/agent-send.mjs",
-    ],
-  },
-  {
-    name: "send-to-agent.js",
-    source: "overlay/mods/agent-orchestrator/send-to-agent.js",
-    mirrors: [
-      "overlay/mods/git-diff/send-to-agent.js",
-      "overlay/mods/git-panel/send-to-agent.js",
-    ],
-  },
-  {
-    name: "limit-read.js",
-    source: "overlay/mods/agent-usage/limit-read.js",
-    mirrors: ["overlay/mods/agent-orchestrator/limit-read.js"],
-  },
-  {
-    name: "platform-runtime.js",
-    source: "overlay/mods/file-editor/platform-runtime.js",
-    mirrors: [
-      "overlay/mods/agent-orchestrator/platform-runtime.js",
-      "overlay/mods/agent-usage/platform-runtime.js",
-      "overlay/mods/browser-annotator/platform-runtime.js",
-      "overlay/mods/editor-links/platform-runtime.js",
-      "overlay/mods/file-explorer/platform-runtime.js",
-      "overlay/mods/git-diff/platform-runtime.js",
-      "overlay/mods/git-panel/platform-runtime.js",
-      "overlay/mods/go-to-file/platform-runtime.js",
-      "overlay/mods/pane-names/platform-runtime.js",
-      "overlay/mods/powertools-settings/platform-runtime.js",
-      "overlay/mods/project-search/platform-runtime.js",
-      "overlay/mods/prompt-manager/platform-runtime.js",
-      "overlay/mods/scheduler/platform-runtime.js",
-      "overlay/mods/session-manager/platform-runtime.js",
-      "overlay/mods/spaces-sidebar/platform-runtime.js",
-      "overlay/mods/web-viewer/platform-runtime.js",
-    ],
-  },
-  {
-    name: "muted-agents.js",
-    source: "overlay/mods/spaces-sidebar/muted-agents.js",
-    mirrors: [
-      "overlay/mods/mark-agents-unread/muted-agents.js",
-      "overlay/mods/toast-names/muted-agents.js",
-    ],
-  },
-  {
-    name: "machine-meta.js",
-    source: "overlay/mods/spaces-sidebar/machine-meta.js",
-    mirrors: ["overlay/mods/mark-agents-unread/machine-meta.js"],
-  },
-  {
-    name: "session-name.js",
-    source: "overlay/mods/spaces-sidebar/session-name.js",
-    mirrors: ["overlay/mods/machine-add-isolated/session-name.js"],
-  },
-  {
-    name: "daemon-fetch.js",
-    source: "overlay/mods/file-editor/daemon-fetch.js",
-    mirrors: [
-      "overlay/mods/browser-annotator/daemon-fetch.js",
-      "overlay/mods/file-explorer/daemon-fetch.js",
-      "overlay/mods/pane-names/daemon-fetch.js",
-      "overlay/mods/scheduler/daemon-fetch.js",
-      "overlay/mods/spaces-sidebar/daemon-fetch.js",
-    ],
-  },
-  {
-    name: "tool-bin.js",
-    source: "overlay/mods/file-editor/tool-bin.js",
-    mirrors: [
-      "overlay/mods/agent-orchestrator/tool-bin.js",
-      "overlay/mods/git-diff/tool-bin.js",
-      "overlay/mods/git-panel/tool-bin.js",
-      "overlay/mods/prompt-manager/tool-bin.js",
-    ],
-  },
-  {
-    name: "paths.js",
-    source: "overlay/mods/file-editor/paths.js",
-    mirrors: [
-      "overlay/mods/agent-orchestrator/paths.js",
-      "overlay/mods/file-explorer/paths.js",
-      "overlay/mods/git-diff/paths.js",
-      "overlay/mods/git-panel/paths.js",
-      "overlay/mods/go-to-file/paths.js",
-      "overlay/mods/pane-names/paths.js",
-      "overlay/mods/project-search/paths.js",
-      "overlay/mods/scheduler/paths.js",
-      "overlay/mods/spaces-sidebar/paths.js",
-    ],
-  },
-  {
-    name: "open-external.js",
-    source: "overlay/mods/file-editor/open-external.js",
-    mirrors: [
-      "overlay/mods/editor-links/open-external.js",
-      "overlay/mods/file-explorer/open-external.js",
-      "overlay/mods/git-panel/open-external.js",
-      "overlay/mods/go-to-file/open-external.js",
-      "overlay/mods/pane-names/open-external.js",
-      "overlay/mods/project-search/open-external.js",
-    ],
-  },
-  {
-    name: "overlay-guard.js",
-    source: "overlay/mods/web-viewer/overlay-guard.js",
-    mirrors: [
-      "overlay/mods/agent-usage/overlay-guard.js",
-      "overlay/mods/back-and-forward/overlay-guard.js",
-      "overlay/mods/browser-annotator/overlay-guard.js",
-      "overlay/mods/file-editor/overlay-guard.js",
-      "overlay/mods/file-explorer/overlay-guard.js",
-      "overlay/mods/git-panel/overlay-guard.js",
-      "overlay/mods/hopback/overlay-guard.js",
-      "overlay/mods/hopback-continue/overlay-guard.js",
-      "overlay/mods/machine-add-isolated/overlay-guard.js",
-      "overlay/mods/mark-agents-unread/overlay-guard.js",
-      "overlay/mods/menu-names/overlay-guard.js",
-      "overlay/mods/pane-names/overlay-guard.js",
-      "overlay/mods/powertools-settings/overlay-guard.js",
-      "overlay/mods/project-search/overlay-guard.js",
-      "overlay/mods/quick-actions/overlay-guard.js",
-      "overlay/mods/side-names/overlay-guard.js",
-      "overlay/mods/spaces-sidebar/overlay-guard.js",
-      "overlay/mods/tabs-names/overlay-guard.js",
-      "overlay/mods/workbench-new-menu/overlay-guard.js",
-    ],
-  },
-  {
-    name: "session-ref.js",
-    source: "overlay/mods/session-manager/session-ref.js",
-    mirrors: [
-      "overlay/mods/mark-agents-unread/session-ref.js",
-      "overlay/mods/pane-names/session-ref.js",
-      "overlay/mods/scheduler/session-ref.js",
-    ],
-  },
-  {
-    name: "session-text.js",
-    source: "overlay/mods/session-manager/session-text.js",
-    mirrors: [
-      "overlay/mods/mark-agents-unread/session-text.js",
-      "overlay/mods/pane-names/session-text.js",
-    ],
-  },
-  {
-    name: "sidebar.js",
-    source: "overlay/mods/tabs-names/sidebar.js",
-    mirrors: ["overlay/mods/side-names/sidebar.js"],
-  },
-  {
-    name: "lib.js",
-    source: "overlay/mods/hopback/lib.js",
-    mirrors: ["overlay/mods/hopback-continue/lib.js"],
-  },
-  {
-    name: "models.js",
-    source: "overlay/mods/git-panel/models.js",
-    mirrors: ["overlay/mods/scheduler/models.js"],
-  },
-  {
-    name: "shortcut.js",
-    source: "overlay/mods/file-editor/shortcut.js",
-    mirrors: [
-      "overlay/mods/file-explorer/shortcut.js",
-      "overlay/mods/mark-agents-unread/shortcut.js",
-      "overlay/mods/spaces-sidebar/shortcut.js",
-    ],
-  },
-  {
-    name: "remote.js",
-    source: "overlay/mods/file-editor/remote.js",
-    mirrors: ["overlay/mods/project-search/remote.js"],
-  },
-  {
-    name: "fieldkeys.js",
-    source: "overlay/mods/file-editor/fieldkeys.js",
-    mirrors: [
-      "overlay/mods/go-to-file/fieldkeys.js",
-      "overlay/mods/project-search/fieldkeys.js",
-    ],
-  },
-  {
-    name: "external-apps.js",
-    source: "overlay/mods/file-explorer/external-apps.js",
-    mirrors: [
-      "overlay/mods/project-search/external-apps.js",
-      "overlay/mods/spaces-sidebar/external-apps.js",
-    ],
-  },
-  {
-    name: "alias.js",
-    source: "overlay/mods/spaces-sidebar/alias.js",
-    mirrors: [
-      "overlay/mods/agent-usage/alias.js",
-      "overlay/mods/back-and-forward/alias.js",
-      "overlay/mods/hide-names/alias.js",
-      "overlay/mods/mark-agents-unread/alias.js",
-      "overlay/mods/pane-names/alias.js",
-      "overlay/mods/side-names/alias.js",
-      "overlay/mods/tabs-names/alias.js",
-      "overlay/mods/toast-names/alias.js",
-    ],
-  },
-  {
-    name: "web-panel-guard.js",
-    source: "overlay/mods/web-viewer/web-panel-guard.js",
-    mirrors: [
-      "overlay/mods/file-editor/web-panel-guard.js",
-      "overlay/mods/tabs-names/web-panel-guard.js",
-    ],
-  },
-  {
-    name: "backdrop-core.js",
-    source: "overlay/mods/web-viewer/backdrop-core.js",
-    mirrors: [
-      "overlay/mods/file-editor/backdrop-core.js",
-    ],
-  },
+  ...Object.entries(SHARED).map(([name, home]) => ({
+    name,
+    source: `overlay/mods/${home}/${name}`,
+    mirrors: [...sources.keys()].filter((mod) => mod !== home && has(mod, name)).map((mod) => `overlay/mods/${mod}/${name}`),
+  })),
+  { name: "docview-core", source: "overlay/mods/docview/core.js", mirrors: ["overlay/mods/file-editor/docview-core.js"] },
 ];
 
 const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex").slice(0, 12);

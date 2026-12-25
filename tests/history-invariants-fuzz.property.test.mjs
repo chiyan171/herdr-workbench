@@ -20,7 +20,7 @@ import { columnName } from "../overlay/mods/file-editor/docview-view.js";
 import { colIndex, resolveZipPath } from "../overlay/mods/docview/ooxml.mjs";
 import { extractVariables, renderPromptTemplate } from "../overlay/mods/prompt-manager/core.js";
 import { computeNextRuns, parseCronField } from "../overlay/mods/scheduler/schedule-engine.js";
-import { HC_CALLER_ENV_KEYS, sanitizeHcEnv } from "../overlay/mods/session-manager/session-ops.mjs";
+import { HC_CALLER_ENV_KEYS, sanitizeHcEnv } from "../overlay/mods/session-manager/hc-rpc.mjs";
 import {
   buildInPlaceReconnectCommand,
   buildSpaceOriginLookup,

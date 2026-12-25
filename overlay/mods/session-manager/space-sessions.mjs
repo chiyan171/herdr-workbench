@@ -28,11 +28,12 @@ import {
 import {
   buildShellRestartCommand, detectBrandNewEmptyAgent, detectTargetShell, detectUnsentDraftHeuristic, printedResume,
 } from "./restart-core.js";
+import { buildSafeEnv } from "./hc-rpc.mjs";
 import { runRemotePython } from "./remote-exec.js";
 import { collectSessions } from "./session-index.mjs";
 import { cleanWorkbenchMetadataForSession, isSafeSessionId, purgeLocalSession, runningClaude } from "./session-ops.mjs";
 import {
-  buildSafeEnv, makeHcRunner, readJsonSafe, runSendBatchAction, terminateAgentTerminal, writeJsonAtomic,
+  makeHcRunner, readJsonSafe, runSendBatchAction, terminateAgentTerminal, writeJsonAtomic,
 } from "./session-suspend.mjs";
 import { withFileLock } from "./state-file.mjs";
 

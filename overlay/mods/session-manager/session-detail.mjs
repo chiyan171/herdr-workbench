@@ -10,17 +10,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractPreviewTurnsFromLines, sessionItemKey } from "./core.js";
+import { getSqlite } from "./state-file.mjs";
 
 const HOME = os.homedir();
 const HEAD_BYTES = 98304;
 const TAIL_BYTES = 98304;
-
-let sqliteMod = null;
-async function getSqlite() {
-  if (sqliteMod !== null) return sqliteMod;
-  try { sqliteMod = await import("node:sqlite"); } catch { sqliteMod = false; }
-  return sqliteMod;
-}
 
 function readBoundedHeadTail(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return { text: "", fileSize: 0 };

@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SHELL_NAMES } from "./agent-state.js";
-import { createFastHcRunner } from "./hc-rpc.mjs";
+import { buildSafeEnv, createFastHcRunner, sanitizeHcEnv } from "./hc-rpc.mjs";
 import {
   isLiveBackAtShell,
   isConfirmedShell,
@@ -37,35 +37,6 @@ import { readRecords, withFileLock, writeJsonAtomic } from "./state-file.mjs";
 export { writeJsonAtomic };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
-
-export const HC_CALLER_ENV_KEYS = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
-
-export function sanitizeHcEnv(envObj) {
-  const out = { ...(envObj || {}) };
-  for (const k of HC_CALLER_ENV_KEYS) delete out[k];
-  return out;
-}
-
-export function buildSafeEnv(homeDir = os.homedir(), baseEnv = process.env) {
-  const dirs = process.platform === "win32"
-    ? [
-      path.join(homeDir, "AppData", "Local", "Programs", "herdr-core"),
-      path.join(homeDir, "AppData", "Local", "Programs", "nodejs"),
-      path.join(homeDir, ".cargo", "bin"),
-      path.join(homeDir, ".local", "bin"),
-    ]
-    : [
-      "/opt/homebrew/bin",
-      "/usr/local/bin",
-      `${homeDir}/.cargo/bin`,
-      `${homeDir}/.local/bin`,
-      "/usr/bin",
-      "/bin",
-    ];
-  const extra = dirs.join(path.delimiter);
-  const cur = baseEnv?.PATH || baseEnv?.Path || "";
-  return sanitizeHcEnv({ ...baseEnv, PATH: cur ? `${cur}${path.delimiter}${extra}` : extra });
-}
 
 function resolveBin(bin, mockBinDir = process.env.HERDR_SUSPEND_MOCK_BIN_DIR || "") {
   if (!mockBinDir) return bin;

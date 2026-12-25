@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { pruneTrashDir, runningClaude, trashedClaudeOrigin } from "./session-ops.mjs";
-import { readRecords } from "./state-file.mjs";
+import { getSqlite, readRecords } from "./state-file.mjs";
 import {
   applySessionOverrides,
   cleanSessionTitle,
@@ -32,13 +32,6 @@ const HOME = os.homedir();
 const CLAUDE_PARSER_VER = 6;
 const PI_PARSER_VER = 1;
 const INDEX_PARSER_VER = 8;
-let sqliteMod = null;
-async function getSqlite() {
-  if (sqliteMod !== null) return sqliteMod;
-  try { sqliteMod = await import("node:sqlite"); } catch { sqliteMod = false; }
-  return sqliteMod;
-}
-
 function statKey(p) {
   try {
     const st = fs.statSync(p);

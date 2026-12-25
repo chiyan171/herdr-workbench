@@ -588,8 +588,12 @@ for (const mod of mods) {
         fail(rel, lineAt(src, m.index), "LINT-HC-1", "Direct hc/exec(\"hc\", [\"send\", ...]) inherits Herdr.app's HC_TERMINAL_ID and triggers <hc from=...> wrapping; use env -u HC_TERMINAL_ID -u HC_SCOPE -u HC_TERMINAL_SOCKET");
       }
     } else if (file.endsWith(".mjs") && /\[\s*["']send["']\s*,/.test(codeNoComments)) {
+      // The keys are in the file itself, or in the hc-rpc.mjs beside it whose sanitizeHcEnv the file calls.
+      const rpc = path.join(path.dirname(abs), "hc-rpc.mjs");
+      const viaRpc = /\bsanitizeHcEnv\(/.test(codeNoComments) && /import \{[^}]*\bsanitizeHcEnv\b[^}]*\} from "\.\/hc-rpc\.mjs"/.test(codeNoComments) && fs.existsSync(rpc);
+      const stripping = viaRpc ? codeNoComments + (/HC_CALLER_ENV_KEYS = \[[^\]]*\]/.exec(fs.readFileSync(rpc, "utf8"))?.[0] ?? "") : codeNoComments;
       for (const key of ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"]) {
-        if (!codeNoComments.includes(key)) {
+        if (!stripping.includes(key)) {
           fail(rel, 1, "LINT-HC-1", `.mjs helper calling hc send must strip ${key} from child env to prevent <hc from=...> tag injection`);
         }
       }

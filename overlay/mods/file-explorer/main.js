@@ -508,7 +508,6 @@ export default class Files extends View {
 
   docProjKey(root = this.root, on = this.on) { return `${on ?? ""}\n${root ?? ""}`; }
   docFavList(pk = this.docProjKey()) { return this.doc.favs[pk] ?? []; }
-  docFavSet(pk = this.docProjKey()) { return new Set(this.docFavList(pk)); }
   docRecentList(pk = this.docProjKey()) { return this.doc.recents[pk] ?? []; }
   isDocFav(path) { return Boolean(path && this.docFavList().includes(path)); }
 
