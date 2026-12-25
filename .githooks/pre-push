@@ -1,4 +1,14 @@
 #!/bin/sh
 # Agents do not push; the user does.
-command -v node >/dev/null || exit 0
+if ! command -v node >/dev/null 2>&1; then
+  for cand in /opt/homebrew/bin/node /usr/local/bin/node; do
+    [ -x "$cand" ] && PATH="$(dirname "$cand"):$PATH" && break
+  done
+fi
+if ! command -v node >/dev/null 2>&1; then
+  for v in "${CLAUDE_CODE_SESSION_ID:-}" "${CODEX_THREAD_ID:-}" "${CURSOR_AGENT:-}" "${CLAUDECODE:-}" "${ANTIGRAVITY_CONVERSATION_ID:-}"; do
+    [ -n "$v" ] && { echo "node missing; refusing agent push. See CLAUDE.md." >&2; exit 1; }
+  done
+  exit 0
+fi
 node "$(dirname "$0")/../scripts/finish-work.mjs" hook-push

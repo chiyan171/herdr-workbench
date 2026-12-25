@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const SELF = fileURLToPath(import.meta.url);
 const CMD = "node scripts/finish-work.mjs";
 export const GATES = ["scripts/lint-invariants.mjs", "scripts/check-privacy.mjs"];
-const AGENTS = new Set(["claude", "codex", "agy", "antigravity", "antigravity-cli", "gemini", "opencode", "pi", "cursor-agent", "kiro", "kiro-cli", "grok", "copilot", "amp", "droid", "goose", "qwen", "kimi", "aider"]);
+const AGENTS = new Set(["claude", "codex", "agy", "antigravity", "antigravity-cli", "gemini", "opencode", "pi", "cursor-agent", "kiro", "kiro-cli", "grok", "copilot", "amp", "droid", "goose", "qwen", "kimi", "aider", "openbot"]);
 
 class Stop extends Error {}
 const stop = (msg) => { throw new Stop(msg); };
@@ -54,18 +54,38 @@ function records() {
   }
   return all;
 }
-const myIds = () => [process.env.HC_SCOPE, process.env.CLAUDE_CODE_SESSION_ID].filter(Boolean);
+const myIds = () => [process.env.HC_SCOPE, process.env.CLAUDE_CODE_SESSION_ID, process.env.CODEX_THREAD_ID, process.env.ANTIGRAVITY_CONVERSATION_ID, process.env.CURSOR_AGENT].filter(Boolean);
 const isMine = (rec) => !!rec?.owner && rec.owner.split(" ").slice(1).some((id) => myIds().includes(id));
 const ownerName = (rec) => rec?.owner?.split(" ")[0] || "nobody on record";
 
 // Is an agent running us? Environment variables would also be there in a Herdr window an agent once started, and
 // then the person's own push would be refused. The chain of parents tells the two apart.
 export function agentIn(table, pid) {
+  const base = (s = "") => s.split(/[\\/]/).pop().replace(/\.(js|mjs|cjs|exe|py)$/i, "").toLowerCase();
+  const matchCmd = (cmd) => {
+    const t = cmd.trim();
+    if (!t) return "";
+    if (/\/claude\/versions\/[\w.-]+(?:\s|$)/i.test(t)) return "claude";
+    // Handle executable paths with spaces (e.g. ~/Library/Application Support/OpenBot/.../antigravity)
+    const spaceHit = t.match(/^(?:\/.+?\/)?(antigravity(?:-cli)?|opencode|claude|codex|cursor-agent|kiro(?:-cli)?|gemini|openbot)(?:\.(?:js|mjs|cjs|exe))?(?=\s|$)/i);
+    if (spaceHit && AGENTS.has(spaceHit[1].toLowerCase())) return spaceHit[1].toLowerCase();
+    const words = t.split(/\s+/);
+    let idx = 0;
+    const wrappers = new Set(["env", "node", "bun", "deno", "python", "python3"]);
+    if (wrappers.has(base(words[idx]))) {
+      idx++;
+      while (idx < words.length && (words[idx].startsWith("-") || /^[A-Za-z_]\w*=/.test(words[idx]))) idx++;
+    }
+    const cand = base(words[idx] || "");
+    if (AGENTS.has(cand)) return cand;
+    // Last-resort check for known sub-runtime binaries anywhere in an absolute path argument
+    const embedded = t.match(/\/(?:bin|MacOS)\/(antigravity(?:-cli)?|opencode|claude|codex|openbot)(?=\s|$)/i);
+    return embedded ? embedded[1].toLowerCase() : "";
+  };
   for (let i = 0; i < 64 && table.has(pid); i++) {
     const { ppid, args } = table.get(pid);
-    const words = args.split(/\s+/), base = (s = "") => s.split(/[\\/]/).pop().replace(/\.(js|mjs|cjs|exe)$/i, "").toLowerCase();
-    const name = ["node", "bun", "deno"].includes(base(words[0])) ? base(words[1]) : base(words[0]);
-    if (AGENTS.has(name)) return name;
+    const hit = matchCmd(args || "");
+    if (hit) return hit;
     pid = ppid;
   }
   return "";
@@ -213,7 +233,10 @@ function takeLock() {
 function finish(names) {
   const main = worktrees()[0].path;
   process.chdir(root = main); // the worktree we were called from may be about to go
-  if (!git(["config", "core.hooksPath"]).out && fs.existsSync(path.join(main, ".githooks"))) must(["config", "core.hooksPath", ".githooks"]);
+  const hooksPath = git(["config", "core.hooksPath"]).out;
+  const resolvedHooks = hooksPath ? path.resolve(main, hooksPath) : "";
+  const hooksOk = !!resolvedHooks && fs.existsSync(resolvedHooks) && fs.statSync(resolvedHooks).isDirectory() && fs.existsSync(path.join(resolvedHooks, "pre-push"));
+  if (!hooksOk && fs.existsSync(path.join(main, ".githooks"))) must(["config", "core.hooksPath", ".githooks"]);
   const recs = records(), wts = worktrees();
   const jobs = [...new Set(names)].map((name) => {
     const tip = tipOf(name) || stop(`there is no branch ${name}`), rec = recs.get(name), wt = wts.find((w) => w.branch === name);
