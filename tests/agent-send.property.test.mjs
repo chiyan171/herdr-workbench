@@ -61,8 +61,8 @@ async function agent(how) {
 const AGENT = `"${at("claude")}" -e 'setInterval(() => {}, 1000)'`;
 const core = (status, name, pid, more) => fs.writeFileSync(at("core"), JSON.stringify({ state: "live", pid: Number(root), status: status && { state: status }, foreground: { name, pid: Number(pid), argv: [name] }, ...more }));
 let said = ""; // what the last failure says to a person
-const send = (text, { states = "idle,done,working", to = "t1", ms = 5000 } = {}) => new Promise((resolve) => {
-  execFile(process.execPath, [SEND, at("hc"), String(ms), states, to, text], (e, stdout, stderr) => resolve({ ok: !e, why: /"kind":"(\w+)"/.exec(stderr)?.[1] ?? "", typed: read("typed") }, said = /"said":"(.*?)"/.exec(stderr)?.[1] ?? ""));
+const send = (text, { states = "idle,done,working", to = "t1", ms = 5000, node = [], env } = {}) => new Promise((resolve) => {
+  execFile(process.execPath, [...node, SEND, at("hc"), String(ms), states, to, text], { env: { ...process.env, ...env } }, (e, stdout, stderr) => resolve({ ok: !e, why: /"kind":"(\w+)"/.exec(stderr)?.[1] ?? "", typed: read("typed") }, said = /"said":"(.*?)"/.exec(stderr)?.[1] ?? ""));
 });
 const NOTHING = { ok: false, why: "status_mismatch", typed: "" };
 
@@ -217,6 +217,19 @@ test("where the system can't be asked, as on Windows, the core's own word decide
   assert.equal((await send(".")).ok, true, "the core names no program in front: the terminal's own");
   core("idle", "x", 0, { pid: 0, foreground: null });
   assert.deepEqual([(await send(".")).ok, said], [false, "没有发出：看不到终端里在运行什么，请先看它"]);
+});
+
+test("on Windows neither sh nor ps is asked, and the same programs get the text", { skip: process.platform === "win32" && "stand-ins in sh" }, async () => {
+  fs.mkdirSync(at("posix"), { recursive: true });
+  for (const tool of ["sh", "ps"]) fs.writeFileSync(at(`posix/${tool}`), `#!/bin/sh\necho ${tool} >> '${at("posix/ran")}'\nexit 1\n`, { mode: 0o755 });
+  const env = { PATH: `${at("posix")}${path.delimiter}${process.env.PATH}` };
+  const windows = { env, node: ["--import", "data:text/javascript,Object.defineProperty(process,'platform',{value:'win32'})"] };
+  core("idle", "claude.exe", 901, { pid: 900, foreground: { name: "claude.exe", pid: 901, argv: ["C:\\npm\\claude.exe"] } });
+  assert.deepEqual([(await send("one", windows)).ok, read("typed"), read("posix/ran")], [true, "one", ""]);
+  core("idle", "powershell.exe", 900, { pid: 900 });
+  assert.deepEqual([(await send("two", windows)).why, read("typed"), read("posix/ran")], ["status_mismatch", "one", ""]);
+  await send("three", { env });
+  assert.notEqual(read("posix/ran"), "", "elsewhere they are");
 });
 
 test("a long text arrives whole, and no character in it is a key", async () => {
