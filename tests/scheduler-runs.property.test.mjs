@@ -16,6 +16,7 @@ after(() => fs.rmSync(HOME, { recursive: true, force: true }));
 // Stands in for `hc`, with a file per terminal that says what `hc get` says. Like the real one it takes a text that begins
 // with "-" for an option unless "--" comes first, types with --if only at that status, and gives no name twice.
 // What is typed goes into <terminal>.typed. <terminal>.now is what the terminal turns into right after a look at it, and
+// <terminal>.away is how many looks at it fail, and "refuses" how each text is refused.
 // <terminal>.waits has a line for each `hc wait`: what it says, or after "!" how it fails. Without one, a turn has ended well.
 const HC = path.join(HOME, "hc");
 fs.mkdirSync(path.join(HOME, "bin"));
@@ -23,7 +24,9 @@ fs.mkdirSync(HC);
 fs.writeFileSync(path.join(HOME, "bin/hc"), `#!/bin/sh
 cd '${HC}'; cmd=$1; shift; [ "$1" != --json ] || shift
 case $cmd in
-get) cat "$1" || exit 1; [ ! -e "$1.now" ] || mv "$1.now" "$1" ;;
+get)
+  away=$(cat "$1.away" 2>/dev/null || echo 0); [ "$away" -lt 1 ] || { echo $((away - 1)) > "$1.away"; echo '{"error":{"kind":"unreachable","message":"no core"}}' >&2; exit 5; }
+  [ -e "$1" ] || { echo '{"error":{"kind":"not_found"}}' >&2; exit 3; }; cat "$1"; [ ! -e "$1.now" ] || mv "$1.now" "$1" ;;
 run)
   while [ $# -gt 0 ] && [ "$1" != -- ]; do [ "$1" = --name ] && name=$2; shift; done
   [ -e "name-$name" ] && { echo '{"error":{"kind":"name_taken"}}' >&2; exit 1; }
@@ -32,6 +35,7 @@ run)
   (sleep 2.5; echo "{\\"state\\":\\"live\\",\\"argv\\":[\\"$2\\"],\\"reported\\":true,\\"status\\":{\\"state\\":\\"idle\\"}}" > $new) >/dev/null 2>&1 &
   echo "{\\"address\\":\\"$new\\"}" ;;
 send)
+  [ ! -e refuses ] || { cat refuses >&2; exit 1; }
   if [ "$1" = --if ]; then
     [ "$3" = -- ] && at=$4 || at=$3
     grep -q "\\"state\\":\\"$2\\"}" "$at" || { echo '{"error":{"kind":"status_mismatch"}}' >&2; exit 10; }
@@ -45,9 +49,21 @@ wait)
   [ "$(wc -l < "$3.waits" 2>/dev/null || echo 0)" -lt 2 ] || { tail -n +2 "$3.waits" > "$3.rest"; mv "$3.rest" "$3.waits"; }
   case $line in "") echo '{"ended":true,"reason":"status","status":"done","turn":5}' ;; !*) echo "\${line#!}" >&2; exit 5 ;; *) echo "$line" ;; esac ;;
 read) shift 2; echo "the screen of $1" ;;
+connect) exec '${process.execPath}' '${path.join(HOME, "connect.mjs")}' ;;
 interrupt) shift 2; echo x >> "$1.interrupted"; echo '{"outcome":"stopped"}' ;;
 esac
 `, { mode: 0o755 });
+// `hc connect`: the same send, asked for on one line of its input, which has no longest length.
+fs.writeFileSync(path.join(HOME, "connect.mjs"), `import fs from "node:fs";
+let line = "";
+process.stdin.setEncoding("utf8").on("data", (d) => {
+  if (!(line += d).includes("\\n")) return;
+  const { terminal, text } = JSON.parse(line).params;
+  fs.appendFileSync(terminal + ".typed", text + "\\n");
+  console.log(JSON.stringify({ result: { started: true, status: "idle", turn: 4 } }));
+  process.exit(0);
+});
+`);
 // Stands in for what shows a notice of the system's own: its title and its text, a line each time.
 const NOTICES = path.join(HOME, "notices");
 for (const bin of ["osascript", "notify-send"]) fs.writeFileSync(path.join(HOME, "bin", bin), `#!/bin/sh
@@ -56,7 +72,7 @@ for a; do title=$body; body=$a; done; echo "$title | $body" >> '${NOTICES}'
 const notices = () => { try { return fs.readFileSync(NOTICES, "utf8").split("\n").filter(Boolean); } catch { return []; } };
 process.env.PATH = `${path.join(HOME, "bin")}${path.delimiter}${process.env.PATH}`;
 const DAEMON = fileURLToPath(new URL("../overlay/mods/scheduler/scheduler-daemon.mjs", import.meta.url));
-const { createSchedulerDaemon, systemNotice } = await import("../overlay/mods/scheduler/scheduler-daemon.mjs");
+const { createSchedulerDaemon, directCommand, setLaunchAgentEnabled, systemNotice } = await import("../overlay/mods/scheduler/scheduler-daemon.mjs");
 
 const NO_SH = process.platform === "win32" && "the commands are for sh";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -87,7 +103,7 @@ function box(t) {
     async boot() {
       const child = spawn(process.execPath, [DAEMON, stateFile, dir], { stdio: "ignore" });
       t.after(() => { child.kill("SIGKILL"); });
-      await until("the daemon answers or ends", async () => child.exitCode !== null || (JSON.parse(b.text("daemon.json") || "{}").pid === child.pid && b.req("/health").catch(() => null)));
+      await until("the daemon answers or ends", async () => child.exitCode !== null || (JSON.parse(b.text("daemon.json") || "{}").pid === child.pid && b.req("/health").catch(() => null)), 20000); // a hung one is given 8 s
       return child;
     },
     async req(ep, body) {
@@ -414,7 +430,7 @@ test("SR11: a prompt goes to an agent only, never into a shell that has taken it
     fs.writeFileSync(path.join(HC, `${addr}.now`), JSON.stringify(left));
     res = await run(addr, at("idle"));
     assert.equal(typed(addr), "");
-    assert.deepEqual([res.status, res.summary], ["error", `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`]);
+    assert.deepEqual([res.status, res.summary], ["error", `终端 ${addr}：没有发出：Agent 已退出，现在是 zsh，请先启动它`]);
   }
 
   res = await run("t4", at("blocked"));
@@ -515,8 +531,9 @@ test("SR17: stopping a run in a live terminal stops the turn it started, and no 
 });
 
 // Stands in for the CLIs: it prints what the prompt says.
+// An agent CLI that says its prompt again: what it reads, or else its last argument.
 const cli = (name) => fs.writeFileSync(path.join(HOME, "bin", name), `#!/bin/sh
-for a; do last=$a; done; printf '%s\\n' "$last"
+for a; do last=$a; done; read=$(cat); [ -z "$read" ] || last=$read; printf '%s\\n' "$last"
 `, { mode: 0o755 });
 
 test("SR18: a new task does not skip permissions, a stored one keeps what it had, and a refused permission is no success", { skip: NO_SH }, async (t) => {
@@ -991,4 +1008,456 @@ test("PW20: the panel lists the watched pull requests with their agent and what 
   assert.equal(fs.existsSync(path.join(dir, `${id(1)}.json`)), false);
   click(`sc-w-go-${id(4)}`, {});
   await until("it goes on", async () => (await b.req("/watches")).watches.find((w) => w.number === 4).on);
+});
+
+const CLI = path.join(path.dirname(DAEMON), "sched-cli.mjs");
+const ran = (b, name = "ran") => b.text(name).split("\n").filter(Boolean).length;
+
+test("SR28: nothing an agent sends lets a task do more than the user agreed to, on any route", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const agent = (ep, body) => b.req(ep, { ...body, by: "cli" });
+  const loose = (j) => j && (j.yolo || ["shell", "pi"].includes(j.agent) || Boolean(j.precheck)) && (j.enabled || !j.needsOk);
+  const asks = { name: "t", agent: "claude", cwd: b.dir, prompt: "look", schedule: never };
+  const mine = (await b.save("look", { agent: "claude", yolo: true, id: "mine" })).id, careful = (await b.save("look", { agent: "claude", yolo: false, id: "careful" })).id;
+  const fields = [...Object.keys(await b.job(mine)), "running", "nextRuns", "scheduleError", "__proto__", "constructor", "Yolo"];
+  assert.ok(["yolo", "needsOk", "enabled", "lastStatus", "liveTerminal", "sessionId"].every((f) => fields.includes(f)));
+  let taken = 0;
+  for (const field of fields) for (const value of [0, 1, null, "", "false", "true", true, false, [], ["x"], {}, { yolo: true }]) {
+    const what = `${field}: ${JSON.stringify(value)}`, sends = (more) => Object.fromEntries([...Object.entries({ ...asks, ...more }), [field, value]]);
+    for (const base of [{ id: "new" }, { id: careful }, { id: careful, prompt: "other" }, { id: mine, prompt: "other" }]) {
+      const before = await b.job(base.id), { job, error } = await agent("/jobs/save", sends(base));
+      if (error) { assert.deepEqual(await b.job(base.id), before, `${what} is refused and changes nothing`); continue; }
+      taken++;
+      await agent("/jobs/toggle", { id: job.id, enabled: true, [field]: value });
+      const now = await b.job(job.id);
+      if (job.id !== base.id) assert.deepEqual(await b.job(base.id), before, what);
+      assert.ok(!loose(now), `${what} for ${JSON.stringify(base)}: ${JSON.stringify(now)}`);
+      if (now.needsOk) assert.match((await agent("/jobs/run", { id: job.id })).error, /用户/, what);
+      if (!before) await b.req("/jobs/delete", { id: job.id });
+      else await b.save("look", { id: base.id, agent: "claude", yolo: base.id === mine, enabled: true, precheck: "", needsOk: false, sessionMode: "single-session" });
+    }
+  }
+  assert.ok(taken > 5 && taken < 200, `${taken} were taken`);
+  assert.match((await agent("/jobs/restore", { job: { ...asks, id: "back", yolo: true, enabled: true } })).error, /用户/);
+  assert.equal(await b.job("back"), undefined);
+
+  // What the user sent to wait behind a run is not run any more when an agent has changed it meanwhile.
+  const { id } = await b.save("touch began; while [ -e began ]; do sleep 0.05; done", { overlapPolicy: "queue" });
+  await b.req("/jobs/run", { id });
+  await until("it runs", () => b.text("began") === "" && fs.existsSync(b.file("began")));
+  assert.equal((await b.req("/jobs/run", { id, wait: true })).status, "queued");
+  assert.equal((await agent("/jobs/save", { id, name: "t", agent: "shell", cwd: b.dir, prompt: "echo x >> agents", schedule: never })).job.needsOk, true);
+  fs.rmSync(b.file("began"));
+  await b.idle(id);
+  await sleep(300);
+  assert.equal(ran(b, "agents"), 0);
+
+  // The command line tool always says who it is.
+  const seen = [], app = fs.mkdtempSync(path.join(os.tmpdir(), "sched-by-"));
+  t.after(() => fs.rmSync(app, { recursive: true, force: true }));
+  const { createServer } = await import("node:http");
+  const daemon = createServer((req, res) => { let body = ""; req.on("data", (d) => { body += d; }).on("end", () => { if (req.method === "POST") seen.push([req.url, JSON.parse(body).by]); res.end('{"ok":true,"job":{}}'); }); });
+  await new Promise((r) => daemon.listen(0, "127.0.0.1", r));
+  t.after(() => daemon.close());
+  fs.mkdirSync(path.join(app, "data/scheduler"), { recursive: true });
+  fs.writeFileSync(path.join(app, "data/scheduler/daemon.json"), JSON.stringify({ v: 1, pid: process.pid, port: daemon.address().port, host: "127.0.0.1", token: "x" }));
+  fs.writeFileSync(path.join(app, "task.json"), JSON.stringify({ prompt: "p", schedule: never }));
+  const calls = [["save", path.join(app, "task.json")], ["run", "a"], ["run", "a", "--wait"], ["runs", "a"], ["toggle", "a"], ["reset-session", "a"], ["remove", "a"], ["watch", '{"by":"panel"}'], ["unwatch", "a"]];
+  for (const args of calls) await new Promise((r) => execFile(process.execPath, [CLI, ...args], { env: { ...process.env, HERDR_APP_HOME: app } }, r));
+  assert.deepEqual(seen.map(([, by]) => by), calls.map(() => "cli"), JSON.stringify(seen));
+});
+
+test("SR29: a task with wrong times on disk is listed with what is wrong, holds no other up, and can be mended and deleted", { skip: NO_SH }, async (t) => {
+  clock(t, "2027-03-01T08:59:00");
+  const b = box(t), all = [0, 1, 2, 3, 4, 5, 6];
+  const wrong = [
+    { mode: "times", times: ["10:00"], daysOfWeek: ["1", "2"] }, { mode: "times", times: ["10:00"], daysOfWeek: [7] }, { mode: "times", times: "10:00", daysOfWeek: all }, { mode: "times", times: [{ toString: 1 }], daysOfWeek: all },
+    { mode: "windows", windows: [{ start: "09:00", end: "09:30" }], everyMinutes: 30, extraTimes: "18:00", daysOfWeek: all }, { mode: "windows", windows: [null], everyMinutes: {}, daysOfWeek: all },
+    { mode: "interval", everyMinutes: { toString: 1 }, daysOfWeek: all }, { mode: "once", at: 5 }, { mode: "cron", expr: {} }, { mode: "nightly" }, "10:00", ["10:00"], 7,
+  ];
+  const job = (id, schedule) => ({ id, name: id, agent: "shell", cwd: b.dir, prompt: `echo x >> ${id}`, schedule });
+  fs.writeFileSync(b.file("jobs.json"), JSON.stringify({ v: 1, jobs: [...wrong.map((s, i) => job(`bad${i}`, s)), job("good", daily("09:00"))] }));
+  await b.open();
+  await b.tickAt("2027-03-01T09:00:05");
+  assert.equal(ran(b, "good"), 1);
+  assert.equal(ran(b, "bad4"), 1, "what it did before, it still does");
+  const list = (await b.req("/jobs")).jobs;
+  assert.equal(list.length, wrong.length + 1);
+  for (const j of list) assert.equal(Boolean(j.scheduleError), j.id !== "good", j.id);
+
+  const { view, cx, texts, saved } = await panel(t, b);
+  await until("the list is there", () => view.jobs.length);
+  for (const [i, schedule] of wrong.entries()) {
+    const bad = view.jobs.find((j) => j.id === `bad${i}`);
+    view.selectedId = bad.id;
+    assert.ok(texts().some((x) => /^时间写得不对：.*点「编辑」改好/.test(x)), JSON.stringify(schedule));
+    view.openEditJob(bad, cx);
+    texts();
+    for (const [field, value] of [["edTimes", "10:00"], ["edExtra", "10:00"]]) view[field].set_value(view[field].value() || value);
+    view.edOnce.set_value("2099-01-01 09:00");
+    assert.equal((await saved()).title, "已保存定时任务", JSON.stringify([schedule, ui.notes.at(-1)]));
+    assert.equal((await b.job(bad.id)).scheduleError, undefined);
+  }
+  const times = async (id) => (await b.job(id)).schedule;
+  assert.deepEqual([(await times("bad0")).daysOfWeek, (await times("bad1")).daysOfWeek, (await times("bad2")).times, (await times("bad4")).extraTimes], [[1, 2], [0], ["10:00"], ["18:00"]], "what was meant is in the form");
+  assert.equal((await b.req("/jobs/delete", { id: "bad5" })).ok, true);
+  for (const schedule of wrong) assert.match((await b.req("/jobs/save", { ...job("x", schedule) })).error, /[\u4e00-\u9fff]/, JSON.stringify(schedule));
+});
+
+test("SR30: a Claude task goes on after a first run that failed, was stopped or was cut off, and then keeps its conversation", { skip: NO_SH }, async (t) => {
+  // Like the real one it takes a new id once, also when nothing came of it, and resumes only one it had.
+  const ids = path.join(HOME, "claude-ids"), how = path.join(HOME, "claude-how");
+  fs.mkdirSync(ids);
+  fs.writeFileSync(path.join(HOME, "bin/claude"), `#!/bin/sh
+cat > /dev/null; while [ $# -gt 0 ]; do case $1 in --session-id) new=$2 ;; --resume) old=$2 ;; esac; shift; done
+[ -z "$new" ] || [ ! -e "${ids}/$new" ] || { echo "Error: Session ID $new is already in use." >&2; exit 1; }
+[ -z "$old" ] || [ -e "${ids}/$old" ] || { echo "No conversation found with session ID: $old" >&2; exit 1; }
+touch "${ids}/$new$old"; case $(cat "${how}") in fail) echo "API Error" >&2; exit 1 ;; hang) sleep 30 ;; esac
+echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$new$old\\"}"
+`, { mode: 0o755 });
+  t.after(() => fs.rmSync(path.join(HOME, "bin/claude")));
+  const b = box(t);
+  const run = async (id, as = "well") => { fs.writeFileSync(how, as); return (await b.req("/jobs/run", { id, wait: true })).record; };
+  const goesOn = async (id, what) => {
+    const first = await run(id), second = await run(id);
+    assert.deepEqual([first.status, second.status, second.sessionId], ["ok", "ok", first.sessionId], `${what}: ${first.summary} ${second.summary}`);
+    assert.equal((await b.job(id)).turnsInSession, 2);
+  };
+  // Left on disk by a version that kept the used id.
+  const used = "11111111-1111-4111-8111-111111111111";
+  fs.writeFileSync(path.join(ids, used), "");
+  fs.writeFileSync(b.file("jobs.json"), JSON.stringify({ v: 1, jobs: [{ id: "stuck", name: "stuck", agent: "claude", prompt: "x", cwd: b.dir, schedule: never, yolo: false, sessionId: used, sessionInitialized: false }] }));
+  await b.open();
+  await goesOn("stuck", "from disk");
+
+  const { id: fails } = await b.save("x", { agent: "claude" });
+  assert.equal((await run(fails, "fail")).status, "error");
+  assert.equal((await run(fails, "fail")).summary, "API Error", "each time with what is really wrong");
+  await goesOn(fails, "failed");
+
+  const { id: stopped } = await b.save("x", { agent: "claude" });
+  fs.writeFileSync(how, "hang");
+  await b.req("/jobs/run", { id: stopped });
+  const count = fs.readdirSync(ids).length;
+  await until("it has taken an id", () => fs.readdirSync(ids).length > count);
+  await b.req("/jobs/stop", { id: stopped });
+  await b.idle(stopped);
+  await goesOn(stopped, "stopped");
+
+  // One the user picked in the list is there, also when the task had made it itself and had not got to its end.
+  const { id: picks } = await b.save("x", { agent: "claude" });
+  await run(picks, "fail");
+  const { sessionId } = await b.job(picks);
+  await b.save("x", { id: picks, agent: "claude", sessionBindMode: "existing", sessionId });
+  assert.deepEqual([(await run(picks)).sessionId, (await b.job(picks)).sessionId], [sessionId, sessionId]);
+});
+
+test("SR31: a slow core holds nobody up, and a daemon that is only slow is left to its work", { skip: NO_SH }, async (t) => {
+  const hc = path.join(HOME, "bin/hc"), real = fs.readFileSync(hc, "utf8"), hb = path.join(HOME, "bin/hb");
+  t.after(() => { fs.writeFileSync(hc, real, { mode: 0o755 }); fs.rmSync(hb, { force: true }); });
+  const b = box(t), first = await b.boot();
+  const { id: long } = await b.save("touch began; while [ -e began ]; do sleep 0.1; done; echo x >> ran");
+  const { id: live } = await b.save("p", { agent: "claude", sessionMode: "live-terminal", liveTerminal: "slow" });
+  const { id: bound } = await b.save("p", { agent: "codex", sessionBindMode: "existing", sessionId: "thr_12345678" });
+  await b.req("/jobs/run", { id: long });
+  await until("it runs", () => fs.existsSync(b.file("began")));
+  for (const f of [hc, hb]) fs.writeFileSync(f, "#!/bin/sh\nsleep 3; exit 1\n", { mode: 0o755 });
+  let slowest = 0;
+  const looks = async (ms) => { for (const end = performance.now() + ms; performance.now() < end; await sleep(50)) { const at = performance.now(); await b.req("/health"); slowest = Math.max(slowest, performance.now() - at); } };
+  await b.req("/jobs/run", { id: live });
+  const at = performance.now();
+  await b.req("/jobs/reset-session", { id: bound });
+  slowest = performance.now() - at;
+  await looks(4000);
+  assert.ok(slowest < 1500, `${Math.round(slowest)} ms without an answer`);
+
+  // It stands still for a while, as in a long wait for the system, and another one is started meanwhile.
+  first.kill("SIGSTOP");
+  setTimeout(() => first.kill("SIGCONT"), 4000);
+  const second = spawn(process.execPath, [DAEMON, b.stateFile, b.dir], { stdio: "ignore" });
+  t.after(() => second.kill("SIGKILL"));
+  await until("the second one ends", () => second.exitCode !== null, 20000);
+  assert.deepEqual([first.exitCode, first.signalCode, (await b.job(long)).running], [null, null, true]);
+  await b.req("/jobs/stop", { id: live });
+  fs.rmSync(b.file("began"));
+  await b.idle(long);
+  assert.deepEqual([ran(b), (await b.runs(long))[0].status], [1, "ok"]);
+});
+
+test("SR32: a task that gets another agent or conversation while it runs does not take on that of the run", { skip: NO_SH }, async (t) => {
+  for (const [bin, id] of [["claude", "of-claude-1"], ["codex", "of-codex-1"]]) fs.writeFileSync(path.join(HOME, "bin", bin), `#!/bin/sh
+cat > /dev/null; echo "$*" >> args; touch began; while [ -e hold ]; do sleep 0.05; done; rm -f began; echo '{"type":"result","session_id":"${id}","result":"done"}'
+`, { mode: 0o755 });
+  t.after(() => { for (const bin of ["claude", "codex"]) fs.rmSync(path.join(HOME, "bin", bin)); });
+  const b = box(t);
+  await b.open();
+  const { view, cx, saved } = await panel(t, b);
+  const during = async (id, change) => {
+    fs.writeFileSync(b.file("hold"), "");
+    await b.req("/jobs/run", { id });
+    await until("it runs", () => fs.existsSync(b.file("began")));
+    await change();
+    fs.rmSync(b.file("hold"));
+    await b.idle(id);
+    const j = await b.job(id);
+    return [j.agent, j.sessionId, j.sessionInitialized, j.turnsInSession];
+  };
+  const task = async () => (await b.save("x", { agent: "claude", yolo: false })).id;
+  const edit = (id, more) => b.save("x", { id, agent: "claude", ...more });
+
+  let id = await task();
+  assert.deepEqual(await during(id, () => edit(id, { agent: "codex" })), ["codex", null, false, 0], "another agent");
+  assert.equal((await b.runs(id))[0].sessionId, "of-claude-1", "the history has the one of the run");
+  await b.req("/jobs/run", { id, wait: true });
+  assert.doesNotMatch(b.text("args").trim().split("\n").at(-1), /resume|of-claude/);
+  id = await task();
+  assert.deepEqual(await during(id, () => b.req("/jobs/reset-session", { id })), ["claude", null, false, 0], "reset");
+  id = await task();
+  assert.deepEqual(await during(id, () => edit(id, { sessionBindMode: "existing", sessionId: "chosen-1" })), ["claude", "chosen-1", true, 0], "bound to another");
+
+  // Anything else changed in a form that was opened before the first run leaves the conversation of that run in place.
+  id = await task();
+  view.openEditJob(await b.job(id), cx);
+  assert.deepEqual(await during(id, async () => { view.edName.set_value("renamed"); assert.equal((await saved()).title, "已保存定时任务"); }), ["claude", "of-claude-1", true, 1]);
+  assert.equal((await b.job(id)).name, "renamed");
+  view.openEditJob(await b.job(id), cx);
+  view.draft.agent = "codex"; view.draft.sessionId = null; view.draft.sessionBindMode = "new";
+  await saved();
+  assert.deepEqual([(await b.job(id)).agent, (await b.job(id)).sessionId], ["codex", null]);
+});
+
+test("SR33: a clock that was ahead and is set right leaves no task waiting for that time, and runs none twice", { skip: NO_SH }, async (t) => {
+  clock(t, "2027-03-01T08:50:00");
+  const b = box(t);
+  await b.open();
+  await b.save("echo x >> ran", { schedule: daily("09:00") });
+  await b.save("echo x >> other", { id: "other", schedule: daily("09:00") });
+  await b.tickAt("2028-06-01T09:00:10");
+  await b.save("echo x >> other", { id: "other", schedule: daily("09:00") }); // saved by the wrong clock
+  assert.deepEqual([ran(b), ran(b, "other")], [1, 1]);
+  await b.tickAt("2027-03-01T08:51:00");
+  assert.equal(ran(b), 1, "nothing old is caught up");
+  await b.tickAt("2027-03-01T09:00:10");
+  assert.deepEqual([ran(b), ran(b, "other")], [2, 2]);
+  // Two minutes fast: the same nine o'clock comes twice.
+  await b.tickAt("2027-03-02T09:00:10");
+  await b.tickAt("2027-03-02T08:58:10");
+  await b.tickAt("2027-03-02T09:00:10");
+  assert.equal(ran(b), 3);
+});
+
+test("SR34: a one-time task never disappears: it runs after the run by hand that was in its way, or is said to be missed, once", { skip: NO_SH }, async (t) => {
+  clock(t, "2027-03-01T08:59:58");
+  const b = box(t);
+  await b.open();
+  const hold = "echo x >> $0; while [ -e hold ]; do sleep 0.05; done; exit $(cat code 2>/dev/null || echo 0)";
+  const task = async (name, at, prompt = hold.replaceAll("$0", name)) => (await b.save(prompt, { id: name, name, schedule: once(at) })).id;
+  const byHand = async (id) => { fs.writeFileSync(b.file("hold"), ""); await b.req("/jobs/run", { id }); await until("it runs", () => ran(b, id)); };
+  const at = (iso) => { t.mock.timers.setTime(new Date(iso).getTime()); b.daemon.tick(); };
+  const ends = async (id) => { fs.rmSync(b.file("hold")); await b.idle(id); };
+
+  // Tried out just before its time, and still at it long after the grace time.
+  await task("a", "2027-03-01 09:00");
+  await byHand("a");
+  at("2027-03-01T09:00:10"); at("2027-03-01T10:30:00");
+  assert.deepEqual([ran(b, "a"), (await b.runs("a")).length], [1, 0]);
+  await ends("a");
+  assert.equal((await b.job("a")).enabled, true);
+  await b.tickAt("2027-03-01T10:30:10");
+  assert.deepEqual([ran(b, "a"), (await b.job("a")).enabled], [2, false], "its own run comes after");
+
+  // Run by hand when it was already due: that was the run, unless it went wrong.
+  for (const [name, code, runs] of [["b", 0, 1], ["c", 1, 2]]) {
+    t.mock.timers.setTime(new Date("2027-03-01T10:59:00").getTime());
+    await task(name, "2027-03-01 11:00");
+    fs.writeFileSync(b.file("code"), String(code));
+    t.mock.timers.setTime(new Date("2027-03-01T11:00:01").getTime());
+    await byHand(name);
+    at("2027-03-01T11:00:05");
+    await ends(name);
+    fs.rmSync(b.file("code"));
+    await b.tickAt("2027-03-01T11:00:15");
+    assert.equal(ran(b, name), runs, name);
+  }
+
+  // The daemon was off, or the task was paused, until long after its time.
+  t.mock.timers.setTime(new Date("2027-03-01T11:30:00").getTime());
+  for (const id of ["off", "paused"]) await task(id, "2027-03-01T12:00", `echo x >> ${id}`);
+  await b.req("/jobs/toggle", { id: "paused", enabled: false });
+  await b.daemon.close();
+  t.mock.timers.setTime(new Date("2027-03-01T13:00:00").getTime());
+  const told = () => notices().filter((n) => /已错过：(off|paused) /.test(n)).length;
+  await b.open();
+  for (const s of ["10", "20", "30"]) await b.tickAt(`2027-03-01T13:00:${s}`);
+  await b.req("/jobs/toggle", { id: "paused", enabled: true });
+  for (const s of ["40", "50"]) await b.tickAt(`2027-03-01T13:01:${s}`);
+  for (const id of ["off", "paused"]) {
+    const runs = await b.runs(id);
+    assert.deepEqual([ran(b, id), runs.map((r) => r.status)], [0, ["missed"]], id);
+    assert.match(runs[0].summary, /2027-03-01 12:00 已经过了，没有执行.*立即运行/);
+    assert.equal((await b.job(id)).lastStatus, "missed");
+  }
+  await until("both are told", () => told() === 2);
+  // By hand or at a new time it runs after all.
+  assert.equal((await b.req("/jobs/run", { id: "off", wait: true })).status, "ok");
+  await task("paused", "2027-03-01T14:00", "echo x >> paused");
+  await b.tickAt("2027-03-01T14:00:10");
+  assert.deepEqual([ran(b, "off"), ran(b, "paused"), told()], [1, 1, 2]);
+});
+
+test("SR35: a prompt goes to the agent it is for, and a core that does not answer for a moment gets no second agent", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const count = () => fs.readdirSync(HC).filter((f) => /^n\d+$/.test(f)).length;
+  const run = async (addr, term, more) => {
+    if (term) terminal(addr, term);
+    const { id } = await live(b, `for ${addr}`, { liveTerminal: addr, ...more });
+    const res = await b.req("/jobs/run", { id, wait: true });
+    return { status: res.status, summary: res.record.summary, addr: res.job.liveTerminal };
+  };
+  // Another agent sits there by now: a new terminal for ours.
+  for (const [addr, app, more] of [["g1", "codex"], ["g2", "opencode"], ["g3", "claude-code", { agent: "antigravity" }]]) {
+    const before = count(), res = await run(addr, { ...AGENT, argv: ["zsh"], status: { app, state: "idle" } }, more);
+    assert.equal(typed(addr), "", `${app} gets nothing`);
+    assert.deepEqual([res.status, count()], ["ok", before + 1], res.summary);
+    assert.equal(typed(res.addr), `for ${addr}\n`);
+  }
+  for (const [addr, app, more] of [["g4", "Claude-Code"], ["g5", "agy", { agent: "antigravity" }], ["g6", "antigravity-cli", { agent: "antigravity" }], ["g7", ""]]) {
+    const before = count(), res = await run(addr, { ...AGENT, argv: ["zsh"], status: { app, state: "idle" } }, more);
+    assert.deepEqual([res.status, res.addr, typed(addr), count()], ["ok", addr, `for ${addr}\n`, before], `${app}: ${res.summary}`);
+  }
+
+  // The core restarts: two looks get no answer, or none does.
+  const before = count();
+  fs.writeFileSync(path.join(HC, "g8.away"), "2");
+  let res = await run("g8", AGENT);
+  assert.deepEqual([res.status, res.addr, typed("g8")], ["ok", "g8", "for g8\n"], res.summary);
+  fs.writeFileSync(path.join(HC, "g9.away"), "99");
+  res = await run("g9", AGENT, { schedule: daily("09:00") });
+  assert.deepEqual([res.status, res.summary, res.addr, typed("g9")], ["error", "没有发送。连不上终端 g9：no core", "g9", ""]);
+  assert.equal(count(), before, "no second agent");
+  // Gone for certain: a new one.
+  res = await run("gone", null);
+  assert.deepEqual([res.status, count(), typed(res.addr)], ["ok", before + 1, "for gone\n"], res.summary);
+
+  // Whatever a text is refused for, the person reads it.
+  t.after(() => fs.rmSync(path.join(HC, "refuses"), { force: true }));
+  fs.writeFileSync(path.join(HC, "refuses"), '{"error":{"kind":"some_new_reason","message":"python is in front"}}');
+  res = await run("g10", AGENT);
+  assert.equal(res.status, "error");
+  assert.equal(res.summary, "终端 g10：发送出错：python is in front");
+  fs.writeFileSync(path.join(HC, "refuses"), '{"error":{"kind":"held_up","message":"the user is typing"}}');
+  res = await run("g11", AGENT);
+  assert.equal(res.summary, "终端 g11：没有发出：等了 15 秒，你可能正在那里打字");
+});
+
+test("SR36: while nothing can be saved no task runs, the daemon stays and the panel says why; then all goes on", { skip: NO_SH || (process.getuid() === 0 && "root may write anywhere") }, async (t) => {
+  clock(t, "2027-03-01T08:59:00");
+  const b = box(t), out = fs.mkdtempSync(path.join(os.tmpdir(), "sched-out-"));
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  await b.open();
+  await b.save(`echo x >> '${out}/ran'`, { schedule: daily("09:00") });
+  await b.save(`echo x >> '${out}/ran'`, { schedule: once("2027-03-01 09:00") });
+  const { view, cx, texts } = await panel(t, b);
+  fs.chmodSync(b.dir, 0o500);
+  try {
+    for (const s of ["10", "20"]) {
+      t.mock.timers.setTime(new Date(`2027-03-01T09:00:${s}`).getTime());
+      assert.doesNotThrow(() => b.daemon.tick());
+    }
+    await sleep(300);
+    assert.deepEqual(fs.readdirSync(out), []);
+    assert.match((await b.req("/jobs")).saveError, /存不了盘（EACCES）/);
+    view.refresh(cx, { silent: true });
+    await until("the panel says it", () => texts().some((x) => x.includes("存不了盘") && x.includes("磁盘空间")));
+  } finally { fs.chmodSync(b.dir, 0o700); }
+  await b.tickAt("2027-03-01T09:01:00");
+  assert.equal(fs.readFileSync(path.join(out, "ran"), "utf8"), "x\nx\n");
+  assert.equal((await b.req("/jobs")).saveError, undefined);
+  view.refresh(cx, { silent: true });
+  await until("and that it is over", () => !texts().some((x) => x.includes("存不了盘")));
+});
+
+test("SR37: on Windows a CLI that npm installed is started without cmd.exe, with its arguments as they are", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-npm-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const put = (file, text) => { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), text); return path.join(dir, file); };
+  const says = "process.stdout.write(JSON.stringify(process.argv.slice(2)));";
+  // As npm 11 writes it, for a script and for a program of its own, and as pnpm does.
+  const npm = (target, prog) => `@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n${prog ? `\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  ` : ""}"%dp0%\\${target}" ${prog ? "" : "  "}%*\r\n`;
+  put("npm/codex.cmd", npm("node_modules\\@openai\\codex\\bin\\codex.js", true));
+  const codex = put("npm/node_modules/@openai/codex/bin/codex.js", says);
+  put("npm/claude.cmd", npm("node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe", false));
+  put("pnpm/pi.CMD".toLowerCase(), `@SETLOCAL\r\n@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\global\\5\\node_modules\\pi\\cli.js" %*\r\n) ELSE (\r\n  node  "%~dp0\\global\\5\\node_modules\\pi\\cli.js" %*\r\n)\r\n`);
+  const pi = put("pnpm/global/5/node_modules/pi/cli.js", says);
+  const agy = put("local/agy.exe", ""), odd = put("odd/opencode.cmd", "@volta run opencode %*\r\n");
+  const PATH = ["npm", "pnpm", "local", "odd", "gone"].map((d) => path.join(dir, d)).join(path.delimiter);
+  const start = (bin, args = [], more) => directCommand(bin, args, { platform: "win32", PATH, ...more });
+
+  const nasty = ["exec", "a & calc", "%PATH%", 'say "hi"', "^|<>", "C:\\dir\\", "汉字", ""];
+  for (const [bin, script] of [["codex", codex], ["pi", pi]]) {
+    const [cmd, args] = start(bin, nasty);
+    assert.deepEqual([cmd, args[0]], [process.execPath, script]);
+    assert.deepEqual(JSON.parse(spawnSync(cmd, args, { encoding: "utf8" }).stdout), nasty);
+  }
+  assert.deepEqual(start("claude", ["-p"]), [path.join(dir, "npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"), ["-p"]]);
+  assert.deepEqual(start("agy", ["-p=x"]), [agy, ["-p=x"]]);
+  assert.throws(() => start("opencode"), (e) => e.message.includes(odd) && /重新安装 opencode/.test(e.message));
+  assert.deepEqual([start("missing"), start("powershell.exe"), start("codex", [], { platform: "darwin" })], [["missing", []], ["powershell.exe", []], ["codex", []]]);
+});
+
+test("SR38: the login item is switched off and on while a task runs, and the task goes on", { skip: MAC }, async (t) => {
+  const b = box(t), launchctl = path.join(HOME, "bin/launchctl"), asked = path.join(HOME, "asked"), plist = path.join(HOME, "Library/LaunchAgents/dev.herdr.workbench.scheduler.plist");
+  // Never the real launchd. It has the daemon while there is a file "loaded", and ends that when it is told to let go of it.
+  fs.writeFileSync(launchctl, `#!/bin/sh
+echo "$1" >> '${asked}'
+case $1 in print) [ -e '${b.dir}/loaded' ] || exit 113; echo "arguments = { ${DAEMON} }" ;; bootstrap) touch '${b.dir}/loaded' ;; bootout) rm -f '${b.dir}/loaded' ;; esac
+`, { mode: 0o755 });
+  assert.equal(spawnSync("sh", ["-c", "command -v launchctl"], { encoding: "utf8" }).stdout.trim(), launchctl);
+  t.after(() => { for (const f of [launchctl, asked, plist]) fs.rmSync(f, { force: true }); });
+  await b.open();
+  const set = async (enabled) => (await b.req("/launchagent", { enabled })).launchAgent;
+  const orders = async () => { await sleep(300); const all = fs.readFileSync(asked, "utf8").split("\n").filter((x) => x && x !== "print"); fs.writeFileSync(asked, ""); return all; };
+  assert.deepEqual(await set(true), { supported: true, installed: true, loaded: true, plist });
+  assert.deepEqual(await orders(), ["bootout", "bootstrap"]);
+  const { id } = await b.save("touch began; while [ -e began ]; do sleep 0.05; done; echo x >> ran");
+  await b.req("/jobs/run", { id });
+  await until("it runs", () => fs.existsSync(b.file("began")));
+  assert.deepEqual([(await set(false)).installed, fs.existsSync(plist)], [false, false]);
+  assert.deepEqual(await orders(), [], "launchd is not told to end what runs");
+  assert.equal((await set(true)).loaded, true);
+  assert.deepEqual([await orders(), fs.existsSync(plist)], [[], true]);
+  fs.rmSync(b.file("began"));
+  await b.idle(id);
+  assert.deepEqual([ran(b), (await b.runs(id))[0].status], [1, "ok"]);
+
+  // It can't be switched off: that is said, not hidden.
+  if (process.getuid() === 0) return;
+  fs.chmodSync(path.dirname(plist), 0o500);
+  try { assert.throws(() => setLaunchAgentEnabled(false, { stateFile: b.stateFile, dataRoot: b.dir, daemonScript: DAEMON }), /EACCES/); } finally { fs.chmodSync(path.dirname(plist), 0o700); }
+});
+
+test("SR39: a prompt longer than a command line reaches the agent whole, or the person reads that it is too long", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const prompt = `${"读这一段 & %PATH% \"quoted\" $HOME\n".repeat(3000)}END`, left = () => fs.readdirSync(b.dir).filter((f) => f.startsWith("send-"));
+  assert.ok(prompt.length > 32767);
+  terminal("long", AGENT);
+  const { id } = await live(b, prompt, { liveTerminal: "long" });
+  const res = await b.req("/jobs/run", { id, wait: true });
+  assert.equal(res.status, "ok", res.record.summary);
+  assert.deepEqual([typed("long") === `${prompt}\n`, left()], [true, []]);
+
+  for (const name of ["claude", "codex", "opencode", "agy", "pi"]) fs.writeFileSync(path.join(HOME, "bin", name), `#!/bin/sh\ncat > '${b.dir}/${name}.in'; printf '%s' "$*" > '${b.dir}/${name}.args'\n`, { mode: 0o755 });
+  for (const agent of ["claude", "codex", "opencode"]) {
+    const job = await b.save(prompt, { agent }), { status, record } = await b.req("/jobs/run", { id: job.id, wait: true });
+    assert.deepEqual([status, b.text(`${agent}.in`) === prompt, b.text(`${agent}.args`).length < 1000], ["ok", true, true], record.summary);
+  }
+  // These two read a prompt from their command line only.
+  for (const [agent, bin] of [["antigravity", "agy"], ["pi", "pi"]]) {
+    const job = await b.save("x".repeat(1200000), { agent }), { status, record } = await b.req("/jobs/run", { id: job.id, wait: true });
+    assert.deepEqual([status, record.summary], ["error", `内容太长，${bin} 的命令行放不下。请缩短它，或把长的部分放进文件，让它去读`]);
+    assert.ok(!fs.existsSync(b.file(`${bin}.in`)));
+  }
 });

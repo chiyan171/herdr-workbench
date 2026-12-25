@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "watch-home-"));
@@ -17,7 +18,7 @@ const program = (name, body) => fs.writeFileSync(path.join(BIN, name), `#!/bin/s
 const STUB = fileURLToPath(new URL("../.claude/skills/verify-herdr-workbench/stub-forge.mjs", import.meta.url));
 for (const name of ["gh", "glab"]) program(name, `exec "${process.execPath}" "${STUB}" "${HOME}" ${name} "$@"`);
 // A core whose terminals are files with what \`hc get\` says. A text that arrives begins and ends a turn, and goes to <terminal>.typed.
-// <terminal>.breaks is what the next send does instead: \`lost\` nothing arrives, \`cut\` it arrives, and nobody hears of either.
+// <terminal>.breaks is what the next send does instead: \`lost\` nothing arrives, \`cut\` it arrives, and nobody hears of either, or how it is refused.
 program("hc", `exec "${process.execPath}" "${at("hc.mjs")}" "$@"`);
 fs.writeFileSync(at("hc.mjs"), `
 import fs from "node:fs";
@@ -33,10 +34,16 @@ if (cmd === "send") {
   if (state && term.status.state !== state) no("status_mismatch");
   const breaks = fs.existsSync(at(t + ".breaks")) && fs.readFileSync(at(t + ".breaks"), "utf8");
   if (breaks) fs.rmSync(at(t + ".breaks"));
-  if (breaks !== "lost") { fs.appendFileSync(at(t + ".typed"), text + "\\n=====\\n"); term.turn += 1; fs.writeFileSync(at(t), JSON.stringify(term)); }
-  if (breaks) no("cut_off");
+  if (!breaks || breaks === "cut") { fs.appendFileSync(at(t + ".typed"), text + "\\n=====\\n"); term.turn += 1; fs.writeFileSync(at(t), JSON.stringify(term)); }
+  if (breaks) no(["lost", "cut"].includes(breaks) ? "cut_off" : breaks);
   console.log(JSON.stringify({ started: true, status: "idle", turn: term.turn }));
 }
+if (cmd === "connect") process.stdin.setEncoding("utf8").once("data", function take(d, line = "") {
+  if (!(line += d).includes("\\n")) return process.stdin.once("data", (more) => take(more, line));
+  const { terminal: t, text } = JSON.parse(line).params, term = read(t);
+  fs.appendFileSync(at(t + ".typed"), text + "\\n=====\\n"); term.turn += 1; fs.writeFileSync(at(t), JSON.stringify(term));
+  console.log(JSON.stringify({ result: { started: true, status: "idle", turn: term.turn } }));
+});
 `);
 program("osascript", `for a; do title=$body; body=$a; done; echo "$title | $body" >> '${at("notices")}'`);
 fs.copyFileSync(path.join(BIN, "osascript"), path.join(BIN, "notify-send"));
@@ -445,4 +452,103 @@ test("PW18: a verdict on a GitLab merge request is a review, and what else GitLa
   b.comment(4, { system: true, body: "requested changes", by: "eve" });
   await b.later();
   assert.match(b.typed()[1], /@bob（评论）[^]*@eve（评审：要求修改）/);
+});
+
+test("PW21: a watch that is stopped while it is being made stays off, and one that is asked for after that starts", { skip: NO_SH }, async (t) => {
+  const b = await box(t), files = () => fs.readdirSync(path.join(b.dataRoot, "watches"));
+  const id = encodeURIComponent("github:o/r:7");
+  const making = b.watch();
+  await b.req("/health"); // it has begun
+  await b.req("/watches/stop", { id });
+  assert.match((await making).error, /没有盯它：你刚刚停止了/);
+  assert.deepEqual([(await b.req("/watches")).watches, files()], [[], []]);
+
+  // Made, stopped and made again in one breath: the last word counts.
+  const first = b.watch();
+  await b.req("/health");
+  await b.req("/watches/stop", { id });
+  const second = b.watch();
+  assert.match((await first).error, /停止/);
+  assert.equal((await second).ok, true);
+  assert.deepEqual([(await b.one()).on, files().length], [true, 1]);
+  // The same while a watch that is on gets another agent.
+  b.agent({}, "t2");
+  const moving = b.watch({ terminal: "t2" });
+  await b.req("/health");
+  await b.req("/watches/stop", { id });
+  assert.match((await moving).error, /停止/);
+  assert.deepEqual([(await b.req("/watches")).watches, files()], [[], []]);
+});
+
+test("PW22: a clock that was ahead and is set right does not keep a watch standing still, also over a restart", { skip: NO_SH }, async (t) => {
+  const b = await box(t);
+  await b.watch();
+  b.forge.mode = "limit"; b.set({});
+  await b.later(2 * 365 * 24 * 60); // two years ahead, and then told to wait a while
+  assert.ok((await b.one()).pausedUntil);
+  b.forge.mode = ""; b.set({});
+  const calls = () => b.calls().length;
+  for (const restart of [false, true]) {
+    if (restart) { await b.later(2 * 365 * 24 * 60); await b.daemon.close(); }
+    b.now -= 2 * 365 * 24 * 60 * MIN;
+    t.mock.timers.setTime(b.now);
+    if (restart) await b.open();
+    await b.later(0.1);
+    const before = calls();
+    b.comment(restart ? 2 : 1);
+    await b.later(16);
+    await b.later(16);
+    assert.ok(calls() > before, "it is looked at again");
+    assert.match(b.typed().at(-1) ?? "", restart ? /comment 2/ : /comment 1/);
+    assert.ok((await b.one()).lookedAt <= b.now);
+  }
+  // A send that was cut off then is settled now.
+  fs.writeFileSync(at("hc/t1.breaks"), "lost");
+  b.comment(3);
+  await b.later(16);
+  const file = path.join(b.dataRoot, "watches", `${encodeURIComponent("github:o/r:7")}.json`), w = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.ok(w.sending);
+  w.sending.at += 365 * 24 * 60 * MIN;
+  await b.daemon.close();
+  fs.writeFileSync(file, JSON.stringify(w));
+  await b.open();
+  for (let i = 0; i < 4; i++) await b.later(8);
+  assert.match(b.typed().at(-1), /comment 3/);
+});
+
+test("PW23: a send that did not go through says why, claims no more than is known, and is made again", { skip: NO_SH }, async (t) => {
+  const b = await box(t);
+  await b.watch();
+  const unsent = /const UNSENT = (\[.*\]);/.exec(fs.readFileSync(new URL("../overlay/mods/scheduler/agent-send.mjs", import.meta.url), "utf8"))[1];
+  // At status_mismatch agent-send.mjs looks once more by itself, and then it goes.
+  const kinds = JSON.parse(unsent).filter((k) => k !== "status_mismatch");
+  assert.ok(kinds.includes("held_up") && kinds.includes("not_found"));
+  for (const kind of [...kinds, "lost"]) {
+    const before = b.typed().length, sure = kind !== "lost";
+    fs.writeFileSync(at("hc/t1.breaks"), kind);
+    b.comment(before + 1);
+    await b.later();
+    const { note, sending } = await b.one();
+    assert.deepEqual([b.typed().length, Boolean(sending), note.startsWith("没有发出：")], [before, !sure, sure], `${kind}: ${note}`);
+    // The person writes to the agent meanwhile. That turn is no sign that the text arrived.
+    if (sure) { const term = JSON.parse(fs.readFileSync(at("hc/t1"), "utf8")); fs.writeFileSync(at("hc/t1"), JSON.stringify({ ...term, turn: term.turn + 1 })); }
+    for (let i = 0; i < 3; i++) await b.later();
+    assert.deepEqual([b.typed().length, (await b.one()).note, b.notices().length], [before + 1, "", 0], kind);
+  }
+});
+
+test("PW24: news longer than a command line arrives whole, and no file of it stays", { skip: NO_SH }, async (t) => {
+  const b = await box(t);
+  await b.watch();
+  b.agent({}, "t1");
+  const { sendText } = await import("../overlay/mods/scheduler/pr-watch.mjs");
+  const text = `${"失败的日志 & %PATH% \"line\"\n".repeat(4000)}END`, seen = [];
+  const run = (bin, args) => new Promise((resolve) => { seen.push(args.join(" ").length); execFile(bin, args, (e, stdout, stderr) => resolve({ code: e?.code ?? 0, stdout, stderr })); });
+  const r = await sendText(run, b.dataRoot, "idle,done,error", "t1", text);
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(text.length > 32767 && seen[0] < 1000);
+  assert.deepEqual([b.typed().at(-1).trim() === text, fs.readdirSync(b.dataRoot).filter((f) => f.startsWith("send-"))], [true, []]);
+  // Nowhere to put it: that is a text that was not sent, and no crash.
+  const none = await sendText(run, path.join(b.dataRoot, "no such folder"), "idle", "t1", text);
+  assert.deepEqual([none.code, JSON.parse(none.stderr).error.kind, seen.length], [1, "unavailable", 1]);
 });

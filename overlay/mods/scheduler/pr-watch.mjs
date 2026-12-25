@@ -3,6 +3,7 @@
 // from that, so nothing is told twice, also over a restart, and what is over by the time the agent is free is not told at all.
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolveLiveSessionId } from "./session-ref.js";
 
@@ -45,10 +46,22 @@ const programOf = (term) => path.basename(term.foreground?.name || term.argv?.[0
  * `run(bin, args, { timeoutMs, input })`: a command, as { code, stdout, stderr }. `write(file, value)`: safely to the disk.
  * `notice(title, body)`: for the person. `restarting(address)`: is the agent there being restarted?
  */
+/** Gives a text to the agent in a terminal. It goes by a file: a command line has an end, on Windows after 32,767 characters. */
+export async function sendText(run, dir, states, address, text) {
+  const file = path.join(dir, `send-${randomUUID()}.txt`);
+  try {
+    try { fs.writeFileSync(file, text, { mode: 0o600 }); } catch (e) {
+      return { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "unavailable", message: e.message, said: `没有发出：写不了 ${file}（${e.code}）` } }) };
+    }
+    return await run(process.execPath, [here("agent-send.mjs"), "hc", "15000", states, address, "--file", file], { timeoutMs: SETTLE });
+  } finally { fs.rmSync(file, { force: true }); }
+}
+
 export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
   const dir = path.join(dataRoot, "watches"), appHome = path.resolve(dataRoot, "../..");
   const watches = new Map(), looks = new Map(), busy = new Map(), pausedUntil = new Map(), logins = new Map(), starting = new Map(), searched = new Map(), damaged = [];
-  let closing = false;
+  const stops = new Map(); // how often each was stopped while a round of it went on
+  let closing = false, ticked = 0;
 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   for (const name of fs.readdirSync(dir)) if (name.endsWith(".json")) {
@@ -204,10 +217,11 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
     // Written before the text leaves: whoever finds this later knows that it may have arrived.
     w.sending = { at: Date.now(), terminal: address, turn, told: knowing(seen, w.told), what, end: news.end, byTalk: !news.end && !news.failing.length && !news.conflict && !news.passed };
     try { put(w); } catch (e) { w.sending = null; throw e; }
-    const r = await run(process.execPath, [here("agent-send.mjs"), "hc", "15000", w.agent.app ? "idle,done,error" : "idle,done,error,none", address, text], { timeoutMs: SETTLE });
+    const r = await sendText(run, dataRoot, w.agent.app ? "idle,done,error" : "idle,done,error,none", address, text);
     if (r.code === 0) sent(w);
-    // Certainly not sent. Anything else is for settle().
-    else if (/"kind":"(status_mismatch|unread|unavailable)"/.test(r.stderr)) w.sending = null;
+    // Certainly not sent: UNSENT in agent-send.mjs. Anything else is for settle().
+    else if (/"kind":"(unread|status_mismatch|held_up|not_found|unavailable)"/.test(r.stderr)) w.sending = null;
+    if (r.code !== 0) try { w.note = JSON.parse(r.stderr).error.said; } catch {}
     if (r.code === 0) w.agent.session = await terminal(address).then(({ term }) => term && sessionOf(term)) || w.agent.session;
   }
 
@@ -233,7 +247,13 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
   }
 
   function tick() {
+    const now = Date.now();
+    // The clock was ahead and has been set right. What was noted by it would hold everything up until then.
+    if (now < ticked - MIN) for (const by of [pausedUntil, logins, starting, searched]) by.clear();
+    ticked = now;
     for (const w of watches.values()) {
+      for (const at of ["lookedAt", "changedAt", "endedAt"]) if (w[at] > now) w[at] = now;
+      if (w.sending?.at > now) w.sending.at = now;
       if (busy.has(w.id)) continue;
       if (!w.on && !w.sending && Date.now() - w.endedAt > KEEP_ENDED) { stop(w.id); continue; }
       turnOf(w.id, () => step(w)).catch((e) => {
@@ -246,6 +266,8 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
   async function save({ provider, repo, number, terminal: address, name, onPass }) {
     if (!["github", "gitlab"].includes(provider) || !/^[\w.:-]*\w[\w.:-]*(\/[\w.-]*\w[\w.-]*)+$/.test(repo) || !Number.isInteger(number) || number < 1) throw refuse("没有说清是哪个 PR");
     const id = encodeURIComponent(`${provider}:${repo.toLowerCase()}:${number}`);
+    const before = stops.get(id);
+    const wanted = () => { if (stops.get(id) !== before) throw refuse("没有盯它：你刚刚停止了"); };
     return turnOf(id, async () => {
       const old = watches.get(id);
       let agent = old?.agent;
@@ -255,6 +277,7 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
         agent = { terminal: term.address.includes("/") ? term.address : String(address), name: String(name || term.title || address), app: term.status?.app ?? null, program: programOf(term), session: await sessionOf(term) };
       }
       if (!agent) throw refuse("请选一个 Agent");
+      wanted();
       if (old?.on) {
         if (onPass && !old.onPass) old.told.passed = looks.get(id)?.passed ?? old.told.passed;
         Object.assign(old, { agent, onPass: onPass ?? old.onPass });
@@ -265,6 +288,7 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
       const w = { id, provider, repo, number, title: "", agent, onPass: Boolean(onPass), on: true, why: "", told: null, sending: null, byTalk: 0, failures: 0, lookedAt: 0, changedAt: 0, error: "", note: "", warned: "", woke: null };
       looks.delete(id);
       await look(w);
+      wanted();
       if (!w.told) throw refuse(`没有开始盯：${w.error}`);
       if (looks.get(id).item.state !== "open") throw refuse("没有开始盯：它已经合并或关闭了");
       watches.set(id, w);
@@ -274,6 +298,7 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
   }
 
   function stop(id) {
+    if (busy.has(id)) stops.set(id, (stops.get(id) ?? 0) + 1);
     watches.delete(id);
     looks.delete(id);
     fs.rmSync(path.join(dir, `${path.basename(String(id))}.json`), { force: true });

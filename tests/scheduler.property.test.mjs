@@ -549,3 +549,108 @@ test("SC20: the next runs are those of each minute looked at, found with few loo
     assert.ok(looks < 1200, `${looks} looks for ${JSON.stringify(schedule)}`);
   }
 });
+
+/** Sets the time zone for a test. */
+function inZones(t, zones, fn) {
+  const was = process.env.TZ;
+  t.after(() => { if (was === undefined) delete process.env.TZ; else process.env.TZ = was; });
+  for (const zone of zones) { process.env.TZ = zone; fn(zone); }
+}
+
+test("SC21: a schedule of a wrong shape is refused with a reason, and none, whatever it is, breaks what reads it", () => {
+  const all = [0, 1, 2, 3, 4, 5, 6], win = [{ start: "09:00", end: "11:30" }];
+  const good = [
+    { mode: "times", times: ["9:05", "18:00"], daysOfWeek: all }, { mode: "times", times: ["09:00"], daysOfMonth: [1, 31] }, { mode: "times", times: ["09:00"], daysOfWeek: [], daysOfMonth: [3] },
+    { mode: "windows", windows: win, everyMinutes: 30, daysOfWeek: [1], extraTimes: [] }, { mode: "windows", windows: [], everyMinutes: 30, daysOfWeek: [1], extraTimes: ["20:30"] },
+    { mode: "windows", windows: win, everyMinutes: "30", daysOfWeek: [1] }, { mode: "windows", daysOfWeek: [1], extraTimes: ["20:30"], windows: null },
+    { mode: "interval", everyMinutes: 45, daysOfWeek: all }, { mode: "once", at: "2027-01-02 10:15" }, { mode: "cron", expr: "0 9 * * 1-5\n30 20 * * 7" },
+  ];
+  const odd = ["18:00", "1", "", 7, -1, 1.5, true, {}, { start: 1 }, { toString: 1 }, [null], ["1"], [7], [-1], [1.5], ["25:00"], [900], [["09:00"]], [{ toString: 1 }], [{ start: "09:00" }], [{ start: { toString: 1 }, end: 2 }], [{ start: "11:00", end: "09:00" }], ["09:00", null]];
+  const day = new Date(2026, 11, 7, 9, 0), fits = (field, value) => ({ // the odd ones that are right for some field
+    everyMinutes: ["1", 7], windows: [], extraTimes: [], times: [], daysOfWeek: [], daysOfMonth: [[7]], at: [], expr: [], mode: [],
+  })[field].some((x) => JSON.stringify(x) === JSON.stringify(value));
+  let bad = 0;
+  for (const schedule of good) {
+    assert.equal(validateSchedule(schedule), null, JSON.stringify(schedule));
+    for (const field of Object.keys(schedule)) for (const value of odd) {
+      const wrong = { ...schedule, [field]: value }, said = validateSchedule(wrong), what = JSON.stringify(wrong);
+      if (fits(field, value)) assert.equal(said, null, what);
+      else { assert.match(said ?? "", /[\u4e00-\u9fff]/, what); bad++; }
+      assert.doesNotThrow(() => { describeSchedule(wrong); computeNextRuns(wrong, day.getTime(), 5); }, what);
+      if (said) { assert.match(describeSchedule(wrong), /不对/, what); assert.deepEqual(computeNextRuns(wrong, day.getTime()), []); }
+    }
+  }
+  assert.ok(bad > 500, String(bad));
+  for (const schedule of [null, undefined, 0, "09:00", [], ["09:00"], true]) assert.match(validateSchedule(schedule), /调度规则/);
+  assert.match(validateSchedule({ mode: "times", times: ["25:00"], daysOfWeek: [1] }), /无效时刻："25:00"/);
+  assert.match(validateSchedule({ mode: "times", times: ["09:00"], daysOfWeek: [7] }), /无效星期：7.*0 是周日/);
+  assert.match(validateSchedule({ mode: "times", times: ["09:00"], daysOfWeek: ["1"] }), /无效星期："1"，要写成 \[1, 3, 5\]/, "that it is a text is the fault");
+});
+
+test("SC22: a prompt reaches each CLI as the prompt, however it begins, and nothing in a task is taken for another option", () => {
+  // How each CLI reads its command line, as its installed version did it: claude 2.1.358, codex 0.174.0, opencode 2.4.5, agy 1.6.1. Pi is not installed here, so that it takes `-…` for an option and `@…` for a file is assumed.
+  const takes = ["--model", "--effort", "--output-format", "--session-id", "--resume", "--conversation", "--session", "--title", "--format", "--thinking", "--name", "-c"];
+  const flags = ["--no-session-persistence", "--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "--ephemeral", "--auto", "--archived", "--no-session"];
+  function understood({ bin, args, input }) {
+    const words = [], had = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (takes.includes(a)) { had.push(a); i++; assert.ok(i < args.length, `${a} has no value`); } else if (flags.includes(a)) had.push(a);
+      else if (bin === "agy" && /^-p(=|$)/.test(a)) { if (a === "-p") i++; words.push(a === "-p" ? args[i] : a.slice(3)); } else if (a === "-p") continue;
+      else if (a.startsWith("-") && a !== "-") throw new Error(`${bin}: unknown option ${a}`);
+      else if (bin === "agy") break; // the rest is ignored
+      else words.push(a);
+    }
+    if (bin === "codex") { assert.equal(words.shift(), "exec"); if (words[0] === "resume") words.splice(0, 2); else assert.ok(!["review", "help", "resume"].includes(words[0]), "a command of codex"); }
+    if (bin === "claude") assert.ok(!["mcp", "update", "doctor"].includes(words[0]), "a command of claude");
+    if (bin === "opencode") assert.equal(words.shift(), "run");
+    if (bin === "pi" && words[0]?.startsWith("@")) throw new Error("pi: a file to attach");
+    const typed = words.filter((w) => w !== "-");
+    assert.ok(typed.length + (input == null ? 0 : 1) === 1, `one prompt: ${JSON.stringify({ args, input })}`);
+    return { prompt: (typed[0] ?? input).trim(), had };
+  }
+  for (const agent of ["claude", "codex", "opencode", "pi", "antigravity"]) for (const prompt of ["check the PRs", "- check the PRs\n- then rest", "--help", "-p", "review", "update", "@notes.txt look", 'say "hi" & del %PATH%'])
+    for (const sessionMode of ["single-session", "ephemeral"]) for (const sessionId of [null, "ses_12345678"]) for (const [model, reasoningEffort, yolo] of [["", "", false], ["m-1", "high", true]]) {
+      const job = { agent, prompt, sessionMode, sessionId, sessionInitialized: Boolean(sessionId), model, reasoningEffort, yolo, name: "--nightly" };
+      const { prompt: got, had } = understood(buildRunSpec(job));
+      assert.equal(got, prompt, JSON.stringify(job));
+      if (model) assert.ok(had.includes("--model"), agent);
+      if (agent === "antigravity") assert.ok(had.includes("--output-format"), "it answers in JSON only when asked before the prompt");
+    }
+});
+
+test("SC23: what has a time of day runs once a day, also when the clock is put forward over it or back before it; a beat goes on", (t) => {
+  const all = [0, 1, 2, 3, 4, 5, 6], MIN = 60000;
+  const dayOf = (ms) => { const d = new Date(ms); return `${d.getMonth() + 1}-${d.getDate()}`; };
+  let changes = 0;
+  // Changes at night, at midnight, of half an hour, and one that skips the last hour of a Saturday.
+  inZones(t, ["America/New_York", "Europe/London", "Africa/Cairo", "Australia/Lord_Howe", "America/Nuuk"], (zone) => {
+    for (let h = Date.UTC(2027, 0, 2) / 3600000; h < Date.UTC(2028, 0, 2) / 3600000; h++) {
+      const at = h * 3600000, turn = new Date(at - 3600000).getTimezoneOffset() - new Date(at).getTimezoneOffset();
+      if (!turn) continue;
+      changes++;
+      const noon = new Date(at); noon.setHours(12, 0, 0, 0); noon.setDate(noon.getDate() - 2);
+      const from = noon.getTime(), until = new Date(noon).setDate(noon.getDate() + 4);
+      const runsOf = (schedule) => { const runs = []; for (let m = from + MIN; m <= until; m += MIN) if (matchesSchedule(schedule, new Date(m))) runs.push(m); return runs; };
+      for (let hm = 0; hm < 1440; hm += hm < 300 || hm >= 1320 ? 30 : 1020) {
+        const time = `${String(Math.floor(hm / 60)).padStart(2, "0")}:${String(hm % 60).padStart(2, "0")}`, what = `${zone} ${new Date(at)} ${time}`;
+        const daily = { mode: "times", times: [time], daysOfWeek: all }, runs = runsOf(daily);
+        assert.equal(runs.length, 4, `${what}: ${runs.map((r) => new Date(r))}`);
+        for (const same of [{ mode: "windows", windows: [], extraTimes: [time], daysOfWeek: all }, { mode: "cron", expr: `${hm % 60} ${Math.floor(hm / 60)} * * *` }]) assert.deepEqual(runsOf(same), runs, what);
+        assert.deepEqual(computeNextRuns(daily, from, 4), runs, `${what}: as the panel shows it`);
+        assert.deepEqual(computeNextRuns({ mode: "cron", expr: `${hm % 60} ${Math.floor(hm / 60)} * * *` }, from, 4), runs, what);
+      }
+      for (const beat of [{ mode: "interval", everyMinutes: 30, daysOfWeek: all }, { mode: "cron", expr: "*/30 * * * *" }, { mode: "windows", windows: [{ start: "00:00", end: "23:59" }], everyMinutes: 30, daysOfWeek: all }]) {
+        const runs = runsOf(beat);
+        assert.ok(runs.every((r, i) => !i || r - runs[i - 1] === 30 * MIN), `${zone} ${new Date(at)} ${JSON.stringify(beat)}`);
+        assert.deepEqual(computeNextRuns(beat, from, runs.length), runs);
+      }
+    }
+  });
+  assert.equal(changes, 10);
+  // In Nuuk the last hour of that Saturday is skipped: what is for Saturdays only runs then, at the first minute there is.
+  process.env.TZ = "America/Nuuk";
+  for (const schedule of [{ mode: "times", times: ["23:30"], daysOfWeek: [6] }, { mode: "cron", expr: "30 23 * * 6" }]) {
+    assert.deepEqual(computeNextRuns(schedule, new Date(2027, 2, 27, 12).getTime(), 2), [new Date(2027, 2, 28, 0, 0).getTime(), new Date(2027, 3, 3, 23, 30).getTime()]);
+  }
+});

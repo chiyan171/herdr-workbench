@@ -36,6 +36,7 @@ export const RUN_STATUS = {
   interrupted: { label: "中断", color: "blocked", bad: true },
   skipped_precheck: { label: "预检跳过", color: "muted" },
   skipped_overlap: { label: "重叠跳过", color: "blocked" },
+  missed: { label: "已错过", color: "ansi1", bad: true },
 };
 
 export const WEEKDAY_LABELS = ["日", "一", "二", "三", "四", "五", "六"];
@@ -186,6 +187,7 @@ export function parseCronExpr(expr) {
     if (!min || !hour || !dom || !mon || !dow) return null;
     parsed.push({
       min, hour, dom, mon, dow,
+      beat: parts[0].startsWith("*") || parts[1].startsWith("*"), // every so often, not at a time of day
       domStar: parts[2] === "*",
       dowStar: parts[4] === "*",
     });
@@ -212,123 +214,116 @@ export function parseOnceTimestamp(raw) {
   return Date.parse(s);
 }
 
+const show = (v) => typeof v === "string" ? v : JSON.stringify(v) ?? "";
+/** What is wrong with a list in a schedule, or null. One that is left out is empty. */
+function badList(list, what, example, fits) {
+  if (!Array.isArray(list ?? [])) return `${what}要写成列表，如 ${example}`;
+  const at = (list ?? []).findIndex((x) => !fits(x));
+  return at < 0 ? null : `无效${what}：${JSON.stringify(list[at])}，要写成 ${example} 这样`;
+}
+const badTimes = (list, what) => badList(list, what, '["09:00"]', (t) => typeof t === "string" && parseTimeHM(t) !== null);
+const badWeekdays = (list) => badList(list, "星期", "[1, 3, 5]（0 到 6，0 是周日）", (d) => Number.isInteger(d) && d >= 0 && d <= 6);
+const badStep = (step, max) => !(Number.isInteger(typeof step === "string" ? Number(step) : step) && Number(step) >= 1 && Number(step) <= max);
+
 export function validateSchedule(schedule) {
-  if (!schedule || typeof schedule !== "object") return "调度规则不能为空";
-  const mode = schedule.mode;
+  if (!schedule) return "调度规则不能为空";
+  if (typeof schedule !== "object" || Array.isArray(schedule)) return "调度规则要写成一个对象，如 {\"mode\": \"times\", …}";
+  const { mode, daysOfWeek, daysOfMonth, windows, extraTimes, times, everyMinutes } = schedule;
   if (mode === "windows") {
-    const days = Array.isArray(schedule.daysOfWeek) ? schedule.daysOfWeek : [];
-    if (!days.length) return "至少选择一个星期";
-    const wins = Array.isArray(schedule.windows) ? schedule.windows : [];
-    const extras = Array.isArray(schedule.extraTimes) ? schedule.extraTimes : [];
-    if (!wins.length && !extras.length) return "至少配置一个时间段或时间点";
-    for (const w of wins) {
-      const s = parseTimeHM(w?.start), e = parseTimeHM(w?.end);
-      if (s === null || e === null || s > e) return `无效时间段：${w?.start ?? ""}-${w?.end ?? ""}`;
+    const wrong = badWeekdays(daysOfWeek) || badTimes(extraTimes, "时间点")
+      || badList(windows, "时间段", '[{"start": "09:00", "end": "11:30"}]', (w) => w !== null && typeof w === "object");
+    if (wrong) return wrong;
+    if (!daysOfWeek?.length) return "至少选择一个星期";
+    if (!windows?.length && !extraTimes?.length) return "至少配置一个时间段或时间点";
+    for (const { start, end } of windows ?? []) {
+      const s = typeof start === "string" ? parseTimeHM(start) : null, e = typeof end === "string" ? parseTimeHM(end) : null;
+      if (s === null || e === null || s > e) return `无效时间段：${show(start)}-${show(end)}`;
     }
-    const step = Number(schedule.everyMinutes);
-    if (wins.length && (!Number.isInteger(step) || step < 1 || step > 720)) return "步长须为 1–720 分钟";
+    if ((windows?.length || everyMinutes != null) && badStep(everyMinutes, 720)) return "步长须为 1–720 分钟";
     return null;
   }
   if (mode === "times") {
-    const times = Array.isArray(schedule.times) ? schedule.times : [];
-    if (!times.length) return "至少添加一个触发时刻（如 09:00）";
-    for (const t of times) if (parseTimeHM(t) === null) return `无效时刻：${t}`;
-    const dow = Array.isArray(schedule.daysOfWeek) ? schedule.daysOfWeek : [];
-    const dom = Array.isArray(schedule.daysOfMonth) ? schedule.daysOfMonth : [];
-    if (!dow.length && !dom.length) return "至少选择星期或每月日期";
+    const wrong = badTimes(times, "时刻") || badWeekdays(daysOfWeek)
+      || badList(daysOfMonth, "日期", "[1, 15]（1 到 31）", (d) => Number.isInteger(d) && d >= 1 && d <= 31);
+    if (wrong) return wrong;
+    if (!times?.length) return "至少添加一个触发时刻（如 09:00）";
+    if (!daysOfWeek?.length && !daysOfMonth?.length) return "至少选择星期或每月日期";
     return null;
   }
   if (mode === "interval") {
-    const step = Number(schedule.everyMinutes);
-    if (!Number.isInteger(step) || step < 1 || step > 1440) return "间隔须为 1–1440 分钟";
-    const days = Array.isArray(schedule.daysOfWeek) ? schedule.daysOfWeek : [];
-    if (!days.length) return "至少选择一个星期";
-    return null;
+    if (badStep(everyMinutes, 1440)) return "间隔须为 1–1440 分钟";
+    return badWeekdays(daysOfWeek) || (daysOfWeek?.length ? null : "至少选择一个星期");
   }
   if (mode === "once") {
-    const ms = parseOnceTimestamp(schedule.at ?? "");
-    if (!Number.isFinite(ms)) return "请填写有效的一次性日期时间（YYYY-MM-DD HH:mm）";
+    if (typeof schedule.at !== "string" || !/^\s*\d{4}-\d{2}-\d{2}/.test(schedule.at) || !Number.isFinite(parseOnceTimestamp(schedule.at))) return "请填写有效的一次性日期时间（YYYY-MM-DD HH:mm）";
     return null;
   }
   if (mode === "cron") {
-    if (!parseCronExpr(schedule.expr)) return "Cron 须为标准 5 字段（分 时 日 月 周），支持多行并集";
+    if (typeof schedule.expr !== "string" || !parseCronExpr(schedule.expr)) return "Cron 须为标准 5 字段（分 时 日 月 周），支持多行并集";
     return null;
   }
-  return `不支持的调度模式：${mode}`;
+  return `不支持的调度模式：${show(mode)}`;
 }
 
-function matchesParsedCron(rules, d) {
-  if (!rules) return false;
-  const dow = d.getDay(), dom = d.getDate(), mon = d.getMonth() + 1;
-  const h = d.getHours(), m = d.getMinutes();
-  for (let i = 0; i < rules.length; i++) {
-    const r = rules[i];
-    if (!r.min.has(m) || !r.hour.has(h) || !r.mon.has(mon)) continue;
-    const dayMatch = r.domStar && r.dowStar ? true
-      : r.domStar ? r.dow.has(dow)
-      : r.dowStar ? r.dom.has(dom)
-      : (r.dom.has(dom) || r.dow.has(dow));
-    if (dayMatch) return true;
-  }
-  return false;
+/** What the clock on the wall shows, `later` minutes on if it runs on as it does now. */
+function wallClock(date, later = 0) {
+  const d = new Date(date.getTime() + (later - date.getTimezoneOffset()) * 60000);
+  return { dow: d.getUTCDay(), dom: d.getUTCDate(), mon: d.getUTCMonth() + 1, min: d.getUTCHours() * 60 + d.getUTCMinutes() };
 }
 
-export function matchesSchedule(schedule, date, preParsedCron = null) {
+/** What the clock never showed because it was put forward to this minute. It is only ever put forward to a full quarter. */
+function jumpedOver(date) {
+  if (date.getMinutes() % 15) return [];
+  const before = new Date(date.getTime() - 60000), jump = before.getTimezoneOffset() - date.getTimezoneOffset();
+  return Array.from({ length: Math.max(0, jump) }, (_, i) => wallClock(before, i + 1));
+}
+
+/** Put back, the clock shows some minutes twice. Is this the first time? */
+const firstShown = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours(), date.getMinutes()).getTime() > date.getTime() - 60000;
+
+const anyRule = (rules, now) => rules.some((r) => {
+  if (!r.min.has(now.min % 60) || !r.hour.has(Math.floor(now.min / 60)) || !r.mon.has(now.mon)) return false;
+  return r.domStar && r.dowStar ? true
+    : r.domStar ? r.dow.has(now.dow)
+    : r.dowStar ? r.dom.has(now.dom)
+    : (r.dom.has(now.dom) || r.dow.has(now.dow));
+});
+const list = (v) => Array.isArray(v) ? v : [];
+
+/** Does a schedule that goes by a beat, every so many minutes, run at this minute? */
+function onBeat({ mode, daysOfWeek, windows, everyMinutes }, now, cron) {
+  if (mode === "cron") return anyRule(cron.filter((r) => r.beat), now);
+  if (mode !== "windows" && mode !== "interval") return false;
+  if (!(mode === "interval" && !Array.isArray(daysOfWeek)) && !list(daysOfWeek).includes(now.dow)) return false;
+  const step = Math.max(1, Number(everyMinutes) || 30);
+  if (mode === "interval") return now.min % step === 0;
+  return list(windows).some((w) => {
+    const s = parseTimeHM(w?.start), e = parseTimeHM(w?.end);
+    return s !== null && e !== null && now.min >= s && now.min <= e && (now.min - s) % step === 0;
+  });
+}
+
+/** Does it name this minute as a time of day? */
+function atTime({ mode, daysOfWeek, daysOfMonth, times, extraTimes }, now, cron) {
+  if (mode === "cron") return anyRule(cron.filter((r) => !r.beat), now);
+  if (mode === "windows") return list(daysOfWeek).includes(now.dow) && list(extraTimes).some((x) => parseTimeHM(x) === now.min);
+  if (mode !== "times") return false;
+  // When daysOfMonth is explicitly specified, match those month-days (matching UI: "留空则按上方星期")
+  if (list(daysOfMonth).length ? !daysOfMonth.includes(now.dom) : list(daysOfWeek).length > 0 && !daysOfWeek.includes(now.dow)) return false;
+  return list(times).some((x) => parseTimeHM(x) === now.min);
+}
+
+/** Is it due at this minute? What has a time of day runs once a day, also when the clock is put forward over that time or back before it. */
+export function matchesSchedule(schedule, date, cron = null) {
   if (!schedule || !(date instanceof Date) || !Number.isFinite(date.getTime())) return false;
-  const dow = date.getDay(), dom = date.getDate();
-  const h = date.getHours(), m = date.getMinutes(), curMin = h * 60 + m;
-  const mode = schedule.mode;
-
-  if (mode === "windows") {
-    const days = Array.isArray(schedule.daysOfWeek) ? schedule.daysOfWeek : [];
-    if (!days.includes(dow)) return false;
-    const extras = Array.isArray(schedule.extraTimes) ? schedule.extraTimes : [];
-    for (let i = 0; i < extras.length; i++) {
-      if (parseTimeHM(extras[i]) === curMin) return true;
-    }
-    const step = Math.max(1, Number(schedule.everyMinutes) || 30);
-    const wins = Array.isArray(schedule.windows) ? schedule.windows : [];
-    for (let i = 0; i < wins.length; i++) {
-      const s = parseTimeHM(wins[i]?.start), e = parseTimeHM(wins[i]?.end);
-      if (s === null || e === null || s > e) continue;
-      if (curMin >= s && curMin <= e && (curMin - s) % step === 0) return true;
-    }
-    return false;
-  }
-
-  if (mode === "times") {
-    const dows = Array.isArray(schedule.daysOfWeek) ? schedule.daysOfWeek : [];
-    const doms = Array.isArray(schedule.daysOfMonth) ? schedule.daysOfMonth : [];
-    // When daysOfMonth is explicitly specified, match those month-days (matching UI: "留空则按上方星期")
-    if (doms.length > 0) {
-      if (!doms.includes(dom)) return false;
-    } else if (dows.length > 0 && !dows.includes(dow)) {
-      return false;
-    }
-    const times = Array.isArray(schedule.times) ? schedule.times : [];
-    for (let i = 0; i < times.length; i++) {
-      if (parseTimeHM(times[i]) === curMin) return true;
-    }
-    return false;
-  }
-
-  if (mode === "interval") {
-    const days = Array.isArray(schedule.daysOfWeek) ? schedule.daysOfWeek : [0, 1, 2, 3, 4, 5, 6];
-    if (!days.includes(dow)) return false;
-    const step = Math.max(1, Number(schedule.everyMinutes) || 30);
-    return curMin % step === 0;
-  }
-
-  if (mode === "once") {
+  if (schedule.mode === "once") {
     const target = parseOnceTimestamp(schedule.at ?? "");
-    if (!Number.isFinite(target)) return false;
-    return Math.floor(date.getTime() / 60000) === Math.floor(target / 60000);
+    return Number.isFinite(target) && Math.floor(date.getTime() / 60000) === Math.floor(target / 60000);
   }
-
-  if (mode === "cron") {
-    return matchesParsedCron(preParsedCron || parseCronExpr(schedule.expr), date);
-  }
-  return false;
+  if (schedule.mode === "cron" && !(cron ??= parseCronExpr(schedule.expr))) return false;
+  const now = { dow: date.getDay(), dom: date.getDate(), mon: date.getMonth() + 1, min: date.getHours() * 60 + date.getMinutes() };
+  return onBeat(schedule, now, cron) || (atTime(schedule, now, cron) && firstShown(date))
+    || jumpedOver(date).some((then) => atTime(schedule, then, cron));
 }
 
 /** The hours of a day in which a schedule without cron can run. */
@@ -367,9 +362,10 @@ export function computeNextRuns(schedule, fromMs = Date.now(), count = 5) {
       for (const mo of r.mon) allowedMonths.add(mo);
       for (const hr of r.hour) allowedHours.add(hr);
     }
-    let curMin = startMin;
+    let curMin = startMin, shift = null;
     while (curMin < endMin && out.length < lim) {
       const d = new Date(curMin * 60000);
+      if (shift !== (shift = d.getTimezoneOffset()) && matchesSchedule(schedule, d, rules)) { out.push(curMin++ * 60000); continue; } // the clock was changed
       const mon = d.getMonth() + 1;
       if (!allowedMonths.has(mon)) {
         const nextMon = new Date(d.getFullYear(), d.getMonth() + 1, 1, 0, 0, 0, 0);
@@ -397,7 +393,7 @@ export function computeNextRuns(schedule, fromMs = Date.now(), count = 5) {
         curMin = Math.max(curMin + 1, Math.floor(nextHr.getTime() / 60000));
         continue;
       }
-      if (matchesParsedCron(rules, d)) out.push(curMin * 60000);
+      if (matchesSchedule(schedule, d, rules)) out.push(curMin * 60000);
       curMin++;
     }
     return out;
@@ -411,9 +407,10 @@ export function computeNextRuns(schedule, fromMs = Date.now(), count = 5) {
 
   const hours = hoursOf(schedule);
 
-  let curMin = startMin;
+  let curMin = startMin, shift = null;
   while (curMin < endMin && out.length < lim) {
     const d = new Date(curMin * 60000);
+    if (shift !== (shift = d.getTimezoneOffset()) && matchesSchedule(schedule, d)) { out.push(curMin++ * 60000); continue; } // the clock was changed
     if ((dows && !dows.has(d.getDay())) || (doms && !doms.has(d.getDate()))) {
       const nextDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0);
       curMin = Math.max(curMin + 1, Math.floor(nextDay.getTime() / 60000));
@@ -441,6 +438,8 @@ function describeDays(days) {
 
 export function describeSchedule(schedule) {
   if (!schedule) return "未配置";
+  const wrong = validateSchedule(schedule);
+  if (wrong) return `时间写得不对：${wrong}`;
   if (schedule.mode === "windows") {
     const days = describeDays(schedule.daysOfWeek);
     const wins = (schedule.windows ?? []).map((w) => `${w.start}–${w.end}`).join(", ");
@@ -497,6 +496,7 @@ export function shellQuote(a) {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/** The command of a run. `input`: the prompt where the CLI reads it from there. As an argument it may be taken for an option ("- check …") or a command ("review"). */
 export function buildRunSpec(job) {
   const agent = String(job.agent || "claude").toLowerCase();
   const mode = job.sessionMode || "single-session";
@@ -523,16 +523,15 @@ export function buildRunSpec(job) {
     else if (reuse && job.sessionInitialized) args.push("--resume", sid);
     else if (sid) args.push("--session-id", sid);
     if (yolo) args.push("--dangerously-skip-permissions");
-    args.push(prompt);
-    return { bin: "claude", args, captureSession: mode === "single-session" };
+    return { bin: "claude", args, input: prompt, captureSession: mode === "single-session" };
   }
   if (agent === "antigravity") {
-    const args = ["-p", "--output-format", "json"];
+    const args = ["--output-format", "json"];
     if (model) args.push("--model", model);
     if (effort) args.push("--effort", effort);
     if (yolo) args.push("--dangerously-skip-permissions");
     if (reuse) args.push("--conversation", sid);
-    args.push(prompt);
+    args.push(`-p=${prompt}`); // it reads no input, and a word after "-p" is the prompt, whatever it looks like
     return { bin: "agy", args, captureSession: mode === "single-session" };
   }
   if (agent === "codex") {
@@ -544,14 +543,14 @@ export function buildRunSpec(job) {
     if (reuse) {
       const args = ["exec", ...modelFlags, "resume", "--json", "--skip-git-repo-check"];
       if (yolo) args.push("--dangerously-bypass-approvals-and-sandbox");
-      args.push(sid, prompt);
-      return { bin: "codex", args, captureSession: true };
+      args.push(sid, "-");
+      return { bin: "codex", args, input: prompt, captureSession: true };
     }
     const args = ["exec", ...modelFlags, "--json", "--skip-git-repo-check"];
     if (mode === "ephemeral") args.push("--ephemeral");
     if (yolo) args.push("--dangerously-bypass-approvals-and-sandbox");
-    args.push(prompt);
-    return { bin: "codex", args, captureSession: mode === "single-session" };
+    args.push("-");
+    return { bin: "codex", args, input: prompt, captureSession: mode === "single-session" };
   }
   if (agent === "opencode") {
     const args = ["run", "--format", "json"];
@@ -560,8 +559,7 @@ export function buildRunSpec(job) {
     if (mode === "ephemeral") args.push("--archived");
     if (reuse) args.push("--session", sid);
     else args.push("--title", tagName);
-    args.push(prompt);
-    return { bin: "opencode", args, captureSession: mode === "single-session" };
+    return { bin: "opencode", args, input: prompt, captureSession: mode === "single-session" };
   }
   if (agent === "pi") {
     const args = ["-p"];
@@ -569,7 +567,7 @@ export function buildRunSpec(job) {
     if (effort) args.push("--thinking", effort);
     if (mode === "ephemeral") args.push("--no-session");
     else if (sid) args.push("--session-id", sid, "--name", tagName);
-    args.push(prompt);
+    args.push(/^[-@]/.test(prompt) ? ` ${prompt}` : prompt); // no option and no file to attach
     return { bin: "pi", args, captureSession: mode === "single-session" };
   }
   return { bin: agent, args: ["-p", prompt], captureSession: false };
@@ -664,6 +662,26 @@ export function buildInteractiveResumeArgv(job, { platform = "" } = {}) {
   return ["/bin/zsh", "-ilc", `${line}; exec /bin/zsh -il`];
 }
 
+const oneOf = (options) => [(v) => options.includes(v), `只能是 ${options.filter(Boolean).join(", ")}`];
+const between = (min, max) => [(v) => typeof v === "number" && v >= min && v <= max, `要在 ${min} 到 ${max} 之间`];
+const TEXT = [(v) => typeof v === "string", "要写成文字"];
+const TASK_FIELDS = {
+  id: TEXT, name: TEXT, prompt: TEXT, agent: oneOf(AGENT_OPTIONS.map((a) => a.id)),
+  model: [(v) => typeof v === "string" && !v.trim().startsWith("-"), "要写成模型名"], // the CLI could take it for an option
+  reasoningEffort: oneOf(REASONING_LEVELS.map((l) => l.id)), cwd: TEXT, schedule: [(v) => !validateSchedule(v), ""],
+  sessionMode: oneOf(SESSION_MODES.map((m) => m.id)), maxTurnsPerSession: between(0, 100000), precheck: TEXT, timeoutSec: between(30, 86400),
+  overlapPolicy: oneOf(["skip", "queue"]), missedRunGraceMinutes: between(0, 1440), enabled: [(v) => typeof v === "boolean", "要写成 true 或 false"],
+  yolo: [(v) => v === false, "只能是 false：自动放行权限只能由用户在「定时任务」面板里打开"],
+};
+/** What is wrong with a task an agent wrote, or null. normalizeJob puts something usual in the place of what it does not know; that may be more than the user agreed to. */
+export function taskError(task) {
+  if (!task || typeof task !== "object" || Array.isArray(task)) return "任务要写成一个 JSON 对象";
+  const unknown = Object.keys(task).filter((k) => !Object.hasOwn(TASK_FIELDS, k));
+  if (unknown.length) return `不认识的字段：${unknown.join(", ")}。可用：${Object.keys(TASK_FIELDS).join(", ")}`;
+  const bad = Object.keys(task).find((k) => !TASK_FIELDS[k][0](task[k]));
+  return !bad ? null : bad === "schedule" ? validateSchedule(task.schedule) : `${bad} ${TASK_FIELDS[bad][1]}`;
+}
+
 export function normalizeJob(raw) {
   const r = raw && typeof raw === "object" ? raw : {};
   const rawEffort = String(r.reasoningEffort || "").trim().toLowerCase();
@@ -684,7 +702,7 @@ export function normalizeJob(raw) {
     liveTerminal: typeof r.liveTerminal === "string" && r.liveTerminal ? r.liveTerminal : null,
     turnsInSession: Number(r.turnsInSession) || 0,
     maxTurnsPerSession: Math.max(0, Number(r.maxTurnsPerSession) || 0),
-    yolo: r.yolo !== false,
+    yolo: r.yolo === undefined || r.yolo === true, // a stored task without it is from when it was always on
     precheck: String(r.precheck || "").trim(),
     needsOk: Boolean(r.needsOk), // an agent made it, and it runs things without asking: the person switches it on
     timeoutSec: Math.max(30, Math.min(86400, Number(r.timeoutSec) || 600)),
