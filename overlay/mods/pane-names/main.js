@@ -19,7 +19,7 @@ import { mkdir, unlink, writeFile } from "fs/promises";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
 import { draftState } from "./agent-draft.js";
 import * as alias from "./alias.js";
-import * as tabTools from "./tab-tools.js";
+import { activeHtmlForTab, activeWebUrlForTab, computeRelativePath, extractWebMatchHint, isWebTab } from "./active-page.js";
 import { daemonFetch } from "./daemon-fetch.js";
 import { findNodeBin, isWinPlatform, psQuote } from "./platform-runtime.js";
 import { normSlash } from "./paths.js";
@@ -1048,7 +1048,7 @@ export default class Pane extends View {
       notify({ title: "已复制绝对路径", body: html.path, level: "info", timeout: 2000 });
       return;
     }
-    const rel = tabTools.computeRelativePath(html.path, space?.folder || focused()?.cwd || "");
+    const rel = computeRelativePath(html.path, space?.folder || focused()?.cwd || "");
     if (rel) {
       cx.write_to_clipboard(rel);
       notify({ title: "已复制相对路径", body: rel, level: "info", timeout: 2000 });
@@ -1105,7 +1105,7 @@ export default class Pane extends View {
     if (nextOn) this.annotatorOpenTabs.add(tabId);
     else this.annotatorOpenTabs.delete(tabId);
     cx.notify();
-    const { urlMatch, titleMatch } = tabTools.extractWebMatchHint(paneHtml, [paneObj], tabObj, paneWebUrl);
+    const { urlMatch, titleMatch } = extractWebMatchHint(paneHtml, [paneObj], tabObj, paneWebUrl);
     cx.spawn(async (cx) => {
       try {
         const st = await this.ensureAnnotatorDaemon(cx);
@@ -1234,9 +1234,9 @@ export default class Pane extends View {
     const st = p.status;
     const fileTabs = shared("herdr.fileTabs");
     const webTabs = shared("herdr.webTabs");
-    const paneHtml = !p.mod ? tabTools.activeHtmlForTab(fileTabs, p.tab) : null;
-    const paneWebUrl = !p.mod && !paneHtml ? tabTools.activeWebUrlForTab(webTabs, p.tab, [p], tabObj) : null;
-    const isWeb = !p.mod && (Boolean(paneHtml) || Boolean(paneWebUrl) || tabTools.isWebTab(p.tab, [p], fileTabs, tabObj, webTabs));
+    const paneHtml = !p.mod ? activeHtmlForTab(fileTabs, p.tab) : null;
+    const paneWebUrl = !p.mod && !paneHtml ? activeWebUrlForTab(webTabs, p.tab, [p], tabObj) : null;
+    const isWeb = !p.mod && (Boolean(paneHtml) || Boolean(paneWebUrl) || isWebTab(p.tab, [p], fileTabs, tabObj, webTabs));
     if (isWeb && !this._annAutoStarted && !checking()) {
       this._annAutoStarted = true;
       cx.spawn(async (cx) => { await cx.sleep(0); await this.ensureAnnotatorDaemon(cx); });
@@ -1390,6 +1390,6 @@ export default class Pane extends View {
       .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }, "向右分屏"))
       .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }, "向下分屏"))
       .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }, p.zoomed ? "退出全屏" : "放大当前窗格"))
-      .child(this.button(t, `ph-x-${pane}`, "close", () => setShared(tabTools.SAFE_CLOSE_KEY, { kind: "pane", paneId: pane, at: Date.now() }), null, "关闭窗格"));
+      .child(this.button(t, `ph-x-${pane}`, "close", () => setShared("tabs-names.safeClose", { kind: "pane", paneId: pane, at: Date.now() }), null, "关闭窗格"));
   }
 }

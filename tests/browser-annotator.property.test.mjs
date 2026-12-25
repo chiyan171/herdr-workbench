@@ -13,7 +13,7 @@ import {
   parseAgentTerminals,
 } from "../overlay/mods/browser-annotator/annotator-core.js";
 import { createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
-import { extractWebMatchHint, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";
+import { extractWebMatchHint, isWebTab } from "../overlay/mods/pane-names/active-page.js";
 
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
 

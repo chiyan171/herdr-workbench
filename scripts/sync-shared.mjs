@@ -140,13 +140,6 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
-    name: "tab-tools.js",
-    source: "overlay/mods/tabs-names/tab-tools.js",
-    mirrors: [
-      "overlay/mods/pane-names/tab-tools.js",
-    ],
-  },
-  {
     name: "docview-core",
     source: "overlay/mods/docview/core.js",
     mirrors: [

@@ -10,7 +10,7 @@ import { scanLinks, autolinkMarkdown } from "../overlay/mods/docview/link-scan.j
 import { revealInFinderLabel, resolveRevealInFinderCommand } from "../overlay/mods/editor-links/open-command.js";
 import * as edit from "../overlay/mods/file-editor/edit.js";
 import { DOC_CATEGORIES, DOCVIEW_EXT as FE_DOCVIEW_EXT, SOURCE_EDITABLE_EXT, isExternalOnlyFile } from "../overlay/mods/file-explorer/docs.js";
-import { activeWebUrlForTab, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";
+import { activeWebUrlForTab, isWebTab } from "../overlay/mods/pane-names/active-page.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 

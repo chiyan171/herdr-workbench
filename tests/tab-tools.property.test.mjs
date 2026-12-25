@@ -8,8 +8,6 @@ import {
   PENDING_CLAIM_MS,
   PANEL_TO_WIDE_KIND,
   WIDE_KIND_TO_PANEL,
-  activeHtmlForTab,
-  isWebTab,
   indexPanesByTab,
   resolveSpaceFolder,
   findToolTab,
@@ -19,13 +17,13 @@ import {
   isAnyToolTab,
   findActiveWideKind,
   claimPendingTab,
-  computeRelativePath,
   resolveTopRightTools,
   SAFE_CLOSE_KEY,
   isIdleShellPlaceholder,
   decideSafeClose,
   processSafeCloseQueue,
 } from "../overlay/mods/tabs-names/tab-tools.js";
+import { activeHtmlForTab, isWebTab, computeRelativePath } from "../overlay/mods/pane-names/active-page.js";
 import { mergeKeys } from "../scripts/install-lib.mjs";
 import {
   GLOBAL_NAV_SPECS,
@@ -787,7 +785,7 @@ test("TT17 [I-SPACE-GUARD-CLOSE]: decideSafeClose, serialized queue & cross-mod 
   assert.match(tabsMain, /tabTools\.decideSafeClose/);
 
   const paneMain = read("overlay/mods/pane-names/main.js");
-  assert.match(paneMain, /ph-x-\$\{pane\}[\s\S]*tabTools\.SAFE_CLOSE_KEY/);
+  assert.match(paneMain, /ph-x-\$\{pane\}[\s\S]*setShared\("tabs-names\.safeClose"/);
   assert.ok(!paneMain.includes('"pane.close", { pane }'), "pane-names header close button must not call raw pane.close");
 
   const menuMain = read("overlay/mods/menu-names/main.js");

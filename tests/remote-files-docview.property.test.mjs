@@ -316,8 +316,6 @@ test("RF8-RF10: host contracts for 1-RTT remote.js, async html-daemon, remote HO
   assert.ok(linkSrc.includes("resolveHomeForMachine("), "editor-links must resolve remote $HOME for ~/ links");
 
   const tabTools = fs.readFileSync(new URL("../overlay/mods/tabs-names/tab-tools.js", import.meta.url), "utf8");
-  const paneTools = fs.readFileSync(new URL("../overlay/mods/pane-names/tab-tools.js", import.meta.url), "utf8");
-  assert.equal(tabTools, paneTools, "tabs-names and pane-names tab-tools.js must remain identical");
   assert.ok(tabTools.includes("...(on ? { on } : {})"), "tab-tools must forward remote on prop to editor/tool tabs");
 
   const feMain = fs.readFileSync(new URL("../overlay/mods/file-explorer/main.js", import.meta.url), "utf8");

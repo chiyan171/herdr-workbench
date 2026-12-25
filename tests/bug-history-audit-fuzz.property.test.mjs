@@ -562,14 +562,9 @@ test("BH7: session-manager syncByMachineCache prevents resurrection & rename pre
 });
 
 // ---------------------------------------------------------------------------
-// BH8: Cross-Mod Mechanical Contracts (byte-identical tab-tools + double-click guard)
+// BH8: Cross-Mod Mechanical Contracts (double-click guard)
 // ---------------------------------------------------------------------------
-test("BH8: tab-tools.js stays byte-identical across tabs-names & pane-names and closeWideTab guards rapid double-click", () => {
-  assert.equal(
-    readMod("overlay/mods/tabs-names/tab-tools.js"),
-    readMod("overlay/mods/pane-names/tab-tools.js"),
-    "tab-tools.js must remain byte-identical across tabs-names and pane-names",
-  );
+test("BH8: closeWideTab guards rapid double-click", () => {
   assert.match(readMod("overlay/mods/tabs-names/main.js"), /_closingWideTabs/,
     "tabs-names closeWideTab must guard against rapid double-click on single-tab Spaces");
 });

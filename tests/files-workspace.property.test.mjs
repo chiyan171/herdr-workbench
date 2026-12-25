@@ -38,8 +38,14 @@ import {
 import { shouldRetryWebViewDaemonError as wvShouldRetryDaemonError } from "../overlay/mods/web-viewer/core.js";
 import { clampView, logicalBox, shouldRetryDaemonError as dvShouldRetryDaemonError } from "../overlay/mods/file-editor/docview-core.js";
 import {
-  PANEL_TO_WIDE_KIND, TOOL_SPEC, WIDE_KIND_TO_PANEL, decidePanelAction,
-  findActiveWideKind, indexPanesByTab, shouldAutoHidePanelOnTab, shouldShowWideFilesPanel,
+  PANEL_TO_WIDE_KIND,
+  TOOL_SPEC,
+  WIDE_KIND_TO_PANEL,
+  decidePanelAction,
+  findActiveWideKind,
+  indexPanesByTab,
+  shouldAutoHidePanelOnTab,
+  shouldShowWideFilesPanel,
 } from "../overlay/mods/tabs-names/tab-tools.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
