@@ -639,7 +639,7 @@ export async function createSchedulerDaemon({
       else if (now && now.status !== "working" && now.turn > sent.turn) {
         end = now.status === "blocked" ? ["blocked", `终端 ${addr} 里的 Agent 在等你确认，请去处理`]
           : now.status === "error" ? ["error", `终端 ${addr} 里的 Agent 报告出错`] : ["ok", `终端 ${addr} 里的 Agent 已做完`];
-      } else if (now && now.status !== "working" && Date.now() - sentAt > 30000) end = ["error", `已送到终端 ${addr}，但 Agent 没有开始，请去看看`];
+      } else if (now && now.status !== "working" && asked - sentAt > 30000) end = ["error", `已送到终端 ${addr}，但 Agent 没有开始，请去看看`];
       else if (asked - sentAt >= limit) end = ["timeout", reached ? `${inTime}内没做完，终端 ${addr} 里的 Agent 还在继续` : `连不上终端 ${addr}，不知道有没有做完`];
       else if (now?.status !== "working") await pause(500);
     }

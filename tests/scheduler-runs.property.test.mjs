@@ -46,8 +46,9 @@ send)
   printf '%s\\n' "$2" >> "$1.typed"
   grep -q '"reported":true' "$1" && echo '{"started":true,"status":"idle","turn":4}' || echo '{"started":null,"status":null,"turn":0}' ;;
 wait)
-  sleep 0.1; echo "$2" >> "$3.waited"; line=$(head -1 "$3.waits" 2>/dev/null)
+  echo "$2" >> "$3.waited"; line=$(head -1 "$3.waits" 2>/dev/null)
   [ "$(wc -l < "$3.waits" 2>/dev/null || echo 0)" -lt 2 ] || { tail -n +2 "$3.waits" > "$3.rest"; mv "$3.rest" "$3.waits"; }
+  sleep $(cat answers 2>/dev/null || echo 0.1)
   case $line in "") echo '{"ended":true,"reason":"status","status":"done","turn":5}' ;; !*) echo "\${line#!}" >&2; exit 5 ;; *) echo "$line" ;; esac ;;
 read) shift 2; echo "the screen of $1" ;;
 connect) exec '${process.execPath}' '${path.join(HOME, "connect.mjs")}' ;;
@@ -1800,6 +1801,8 @@ test("SR46: a turn that ended while the computer slept has ended, also when its 
   const SEED = 0x5446, { rnd, int, pick } = chance(SEED), b = box(t), away = '!{"error":{"kind":"unavailable","message":"the core is restarting"}}';
   clock(t, "2027-06-01T10:00:00");
   await b.open();
+  fs.writeFileSync(path.join(HC, "answers"), "0.6"); // so that most are asked when the lid closes
+  t.after(() => fs.rmSync(path.join(HC, "answers")));
   const before = { works: working, away, "not begun": turn("idle", 4) }, then = { done: ["ok", turn("done")], failed: ["error", turn("error")], asks: ["blocked", turn("blocked")], works: ["timeout", working], away: ["timeout", away] };
   const cases = Array.from({ length: 24 }, (_, i) => {
     const addr = `slept${i}`, was = pick(["works", "works", "away", "not begun"]), is = i % 2 ? "done" : pick(Object.keys(then)), limit = 1 + int(20); // minutes
