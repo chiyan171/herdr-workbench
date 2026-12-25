@@ -117,11 +117,13 @@ export function classifyTarget(raw, { cwd = "", baseFile = "", machine = null, h
     return classifyPath(p, { line: place.line, col: place.col, machine });
   }
 
-  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[a-z]:[\\/]/i.test(s)) {
+  const place = parseLinkPlace(s);
+  // app.js:12 is a line of a file, not an address with the scheme "app.js".
+  const lineOf = isKnownPath(place.rest) && !place.rest.includes(":");
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[a-z]:[\\/]/i.test(s) && !lineOf) {
     return { kind: "external-url", url: s };
   }
 
-  const place = parseLinkPlace(s);
   let rest = place.rest;
   const q = rest.search(/[?#]/);
   if (q >= 0) rest = rest.slice(0, q);
