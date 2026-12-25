@@ -5,6 +5,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { mulberry32 } from "./fuzz-rng.mjs";
 import {
   MAX_MENU_HEIGHT,
   MAX_UNINSTALLED_SHOWN,
@@ -173,4 +175,64 @@ test("NM5: + menu uses non-colliding workbench-new-menu, eliminates Launch Profi
   const openNewMenuCall = tabsNamesSrc.match(/openOverlay(?:AfterWebViewHide)?\(\{\s*mod:\s*"workbench-new-menu"[^}]*\}/)?.[0] ?? "";
   assert.ok(openNewMenuCall, "tabs-names must open non-colliding workbench-new-menu overlay");
   assert.doesNotMatch(openNewMenuCall, /height\s*:\s*512/, "tabs-names must not hard-lock workbench-new-menu popup height to 512px");
+});
+
+// The menu itself, on elements that keep what they are given.
+const N = globalThis.__newMenu = {};
+const js = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
+const kit = js(`const el = (tag) => new Proxy({ tag, kids: [], props: {}, on: {} }, { get(o, k, me) {
+    if (k in o || typeof k === "symbol") return o[k];
+    return (...a) => {
+      if (k === "when") return a[0] ? a[1](me) : me;
+      if (k === "child") o.kids.push(a[0]); else if (k === "children") o.kids.push(...a[0]);
+      else if (k.startsWith("on_")) o.on[k] = a.at(-1); else if (k !== "hover") o.props[k] = a[0];
+      return me;
+    };
+  } });
+  export class View {}
+  export const div = () => el("div"), h_flex = div, v_flex = div, svg = () => el("svg"), image = svg, ScrollHandle = { new: div }, Scrollbar = { vertical: div, horizontal: div };`);
+const app = js(`const N = globalThis.__newMenu;
+  export const theme = () => new Proxy({}, { get: () => "#112233" }), checking = () => false, keys = () => [], window = () => ({ platform: "macos" }), app = window;
+  export const spaces = () => N.spaces, panes = () => [], props = () => N.props, knownAgents = ({ on }) => N.known(on), settings = () => ({});
+  export const run = (...a) => { N.runs.push(a); }, openOverlay = () => {}, closeOverlay = () => {}, shared = (k) => N.shared[k], setShared = (k, v) => { N.shared[k] = v; };`);
+const hooks = registerHooks({ resolve: (spec, ctx, next) => (/^gpui-/.test(spec) ? kit : spec === "herdr" ? app : next(spec, ctx)) });
+const { default: Menu } = await import("../overlay/mods/workbench-new-menu/main.js");
+hooks.deregister();
+
+test("NM6: whatever machine it opens for, the popup is as tall as its rows, and offers and starts that machine's agents and nothing else", async () => {
+  for (let seed = 1; seed <= 150; seed++) {
+    const rng = mulberry32(seed), pick = (list) => list[Math.floor(rng() * list.length)], ROW = 31;
+    const machines = [null, "mac", "win"], has = new Map(machines.map((m) => [m, Array.from({ length: rng() * 14 }, (_, i) => ({ key: `${m}-${i}`, name: `${m} agent ${i}`, icon: "i.svg", run: [`${m}-${i}`], installed: rng() < 0.6 }))]));
+    const mine = [{ id: "p1", name: "My profile", command: "claude" }];
+    Object.assign(N, { shared: { "agent-orchestrator.profiles": { profiles: mine } }, runs: [], spaces: machines.map((machine, i) => ({ id: `s${i}`, machine, active: i === 0 })) });
+    for (let step = 0; step < 6; step++) {
+      const space = pick(N.spaces), agents = has.get(space.machine), late = [], said = `seed ${seed} step ${step} ${space.machine}`;
+      N.props = { overlay: "o", space: space.id };
+      N.known = () => new Promise((yes, no) => late.push(yes, no));
+      const menu = new Menu(), jobs = [];
+      menu.init(N.props, { notify() {}, focus_handle: () => ({ focus() {} }), spawn: (fn) => jobs.push(fn({ notify() {} })) });
+      const look = (when) => {
+        const root = menu.render(), rows = [], texts = [];
+        (function walk(n) { if (typeof n === "string") texts.push(n); if (n?.on?.on_click) rows.push(n); n?.kids?.forEach(walk); })(root);
+        const offered = rows.filter((r) => / agent \d+$/.test(r.kids[1].kids[0])), list = root.kids.find((k) => k.kids.some((x) => x?.props?.id === "nm-agents")).kids[0];
+        for (const r of offered) assert.ok(agents.some((a) => a.key === r.props.id), `${said} ${when}: it offers ${r.props.id}`);
+        assert.ok(!texts.includes("My profile"), `${said} ${when}: a Launch Profile stands here too`);
+        // 10 around it, 27 for the heading, 11 for the line; past 8 agents the list scrolls.
+        assert.equal(root.props.h, 10 + 27 + 11 + ROW * (rows.length - offered.length + Math.min(8, list.kids.length)), `${said} ${when}: ${list.kids.length} rows in the list, and room for more or fewer`);
+        return offered;
+      };
+      look("at once");
+      if (rng() < 0.2) { late[1](new Error("no ssh")); await jobs[0]; look("after a failure"); continue; }
+      if (rng() < 0.2) has.set(space.machine, agents.slice(0, 3)), agents.splice(3);
+      late[0](agents);
+      await jobs[0];
+      const ready = look("checked").filter((r) => agents.find((a) => a.key === r.props.id).installed);
+      assert.equal(ready.length, agents.filter((a) => a.installed).length, `${said}: an agent is missing`);
+      if (ready.length) {
+        const row = pick(ready);
+        row.on.on_click();
+        assert.deepEqual(N.runs.at(-1), ["tab.new", { space: space.id, argv: [row.props.id] }], said);
+      }
+    }
+  }
 });

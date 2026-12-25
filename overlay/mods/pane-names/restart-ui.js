@@ -11,6 +11,7 @@ export function makeConfirmFingerprint(preflight) {
     String(preflight.fgName || ""),
     String(preflight.mode || ""),
     String(preflight.sessionId || ""),
+    String(preflight.confirmReason || ""), // what it costs can be another thing by the second click
   ].join("|");
 }
 

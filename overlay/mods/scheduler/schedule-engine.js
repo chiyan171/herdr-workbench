@@ -1,6 +1,8 @@
-// Pure, zero-dependency scheduling & single-session CLI command engine.
+// Pure scheduling & single-session CLI command engine.
 // Supports non-contiguous time windows + step, multi-time lists, non-contiguous weekdays/month-days,
 // fixed intervals, one-shot timers, and standard 5-field cron (including multi-line unions).
+
+import { psQuote } from "./platform-runtime.js";
 
 export const AGENT_OPTIONS = [
   { id: "claude", label: "Claude", badge: "Claude", colorKey: "ansi3" },
@@ -654,7 +656,6 @@ export function buildInteractiveResumeArgv(job, { platform = "" } = {}) {
   }
   if (!argv.length) return [];
   if (platform === "windows" || platform === "win32") {
-    const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
     const psCmd = `& ${argv.map(psQuote).join(" ")}`;
     return ["powershell.exe", "-NoExit", "-Command", psCmd];
   }

@@ -69,7 +69,7 @@ function collectCandidatePaths(rootDir, statCap, { forceFallback = false } = {})
       ...[...EXT_TO_CI.keys()].flatMap((e) => ["--iglob", `*.${e}`]),
       ".",
     ];
-    const r = spawnSync(rgBin, args, { cwd: rootDir, maxBuffer: 64 * 1024 * 1024, timeout: 15000 });
+    const r = spawnSync(rgBin, args, { cwd: rootDir, maxBuffer: 64 * 1024 * 1024, timeout: 8000 }); // the panel ends this program after 15 s: the walk below needs a part of that
     if (!r.error && (r.status === 0 || r.status === 1)) {
       rawPaths = r.stdout ? r.stdout.toString("utf8").split("\0") : [];
     }
@@ -84,7 +84,8 @@ function collectCandidatePaths(rootDir, statCap, { forceFallback = false } = {})
   for (let i = 0; i < rawPaths.length; i++) {
     let p = rawPaths[i];
     if (!p) continue;
-    if (p.includes("\\")) p = p.replace(/\\/g, "/");
+    // Elsewhere a backslash is part of a name.
+    if (process.platform === "win32") p = p.replace(/\\/g, "/");
     while (p.startsWith("./")) p = p.slice(2);
     if (!p || seen.has(p)) continue;
     const slash = p.lastIndexOf("/");

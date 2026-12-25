@@ -11,6 +11,7 @@
 // The Files tab of a space has props { workspace }, the space's id. A file asked for while that
 // tab is being made waits in a list, which the space's editor takes:
 //   herdr.fileOpenQueue   [{ space, path, on, at, select?, forceEditor? }]
+//   herdr.pendingFilesWorkspace.<space>   when that tab was asked for, so that it is asked for once
 //
 // The pane has one side or two, left and right or one above the other (`sides`, `split`): each
 // has its own strip of tabs, file shown and find bar, and a file is on one side at a time. The
@@ -351,8 +352,8 @@ export default class FileEditor extends View {
         delete next[`${this.spaceId}\neditor`];
         setShared("herdr.toolTabs", next);
       }
-      const pend = shared("herdr.pendingFilesWorkspace");
-      if (pend && pend.space === this.spaceId) setShared("herdr.pendingFilesWorkspace", null);
+      const pending = `herdr.pendingFilesWorkspace.${this.spaceId}`;
+      if (shared(pending)) setShared(pending, null);
     }
     await Promise.all(this.docs.map(d => this.clearMarkdown(d)));
     await Promise.all(this.docs.map(d => previews.discard(d.media?.dir)));
@@ -4532,8 +4533,8 @@ export default class FileEditor extends View {
         if (!cur || cur[`${spId}\neditor`] !== tid) {
           setShared("herdr.toolTabs", { ...(cur && typeof cur === "object" ? cur : {}), [`${spId}\neditor`]: tid });
         }
-        const pend = shared("herdr.pendingFilesWorkspace");
-        if (pend && pend.space === spId) setShared("herdr.pendingFilesWorkspace", null);
+        const pending = `herdr.pendingFilesWorkspace.${spId}`;
+        if (shared(pending)) setShared(pending, null);
       });
     }
     fieldKeys.watch(MOD, cx);

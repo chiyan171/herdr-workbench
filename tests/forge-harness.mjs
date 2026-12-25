@@ -15,10 +15,12 @@ after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 export const posix = { skip: process.platform === "win32" && "the stand-in for gh is a shell script" };
 
 export const W = globalThis.__prReview = { shared: {}, props: {}, overlays: [], notes: [], panes: [], terminals: [], spaces: [], sent: [], home: tmp, platform: "macos", jobs: 0, loops: 0, broke: null, programs: [] };
-W.reset = () => Object.assign(W, { shared: {}, props: {}, overlays: [], notes: [], panes: [], terminals: [], spaces: [], sent: [], ran: [], answer: null, loud: false });
+W.reset = () => Object.assign(W, { shared: {}, props: {}, overlays: [], notes: [], panes: [], terminals: [], spaces: [], sent: [], ran: [], answer: null, loud: false, focused: null, settings: null, theme: null, rows: null });
 W.reset();
 
 globalThis.fetch = async (url) => { throw new Error(`a test asked the network for ${url}`); };
+// For a helper that a test starts itself: it looks again after a lost answer in 1/100 of the time.
+export const hurry = ["--import", "data:text/javascript,const later=setTimeout;globalThis.setTimeout=(f,ms,...a)=>later(f,ms/100,...a)"];
 export const gitEnv = { ...process.env, LC_ALL: "C", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" };
 W.exec = (cmd, args, opts = {}) => {
   W.ran.push([cmd, args, opts]);
@@ -31,7 +33,7 @@ W.exec = (cmd, args, opts = {}) => {
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
-    child.on("close", (code) => { resolve({ code, stdout, stderr }); });
+    child.on("error", (e) => resolve({ code: 127, stdout, stderr: e.message })).on("close", (code) => { resolve({ code, stdout, stderr }); });
   });
 };
 // An element that remembers its children and handlers, so a test can press a button by its id.
@@ -50,6 +52,7 @@ W.el = () => {
       else if (k === "on_item_secondary_click") t.pickRight = (key) => a[0](key, {}, cx);
       else if (k === "on_key_down") t.key = a[0];
       else if (k === "on_size_change") t.size = a[0];
+      else (t.set ??= {})[k] = a;
       return self;
     };
   } });
@@ -67,7 +70,7 @@ W.Text = class Text {
 };
 export const cx = W.cx = {
   bind_keys() {}, notify() {}, stop_propagation() {}, open_url() {}, write_to_clipboard(text) { W.clipboard = text; }, focus_handle: () => ({ focus() {}, is_focused: () => true }),
-  sleep: () => new Promise((r) => setTimeout(r, 0)), timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) },
+  sleep: () => new Promise((r) => { if (!W.over) setTimeout(r, 0); }), timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) },
   spawn: (fn) => { W.jobs++; Promise.resolve().then(() => fn(cx)).catch((e) => { W.broke = e; }).finally(() => { W.jobs--; }); },
 };
 // As in Herdr: the cx of a click or a draw is dead once the call is over. A task has one of its own.
@@ -80,18 +83,19 @@ export const settle = async () => {
 
 const kit = `const W = globalThis.__prReview; export class View {}
   export const div = W.el, svg = W.el, image = W.el, v_flex = W.el, h_flex = W.el;
-  export const v_virtual_list = (id, n, _h, key, rows) => { const el = W.el().id(id).children(rows({ start: 0, end: n })); el.node.keys = Array.from({ length: n }, (_, i) => key(i)); return el; };
-  const wrap = { new: W.el, markdown: W.el }, handle = { new: () => ({ at: [], scroll_to_item(...a) { this.at.push(a); }, offset: () => ({ y: 0 }), release() {} }) };
-  export const Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, PathBuilder = wrap, Scrollbar = { vertical: W.el, horizontal: W.el };
+  export const v_virtual_list = (id, n, _h, key, rows) => { const el = W.el().id(id).children(rows({ start: 0, end: Math.min(n, W.rows ?? n) })); el.node.keys = Array.from({ length: n }, (_, i) => key(i)); return el; };
+  const wrap = { new: W.el, markdown: W.el }, handle = { new: () => ({ at: [], scroll_to_item(...a) { this.at.push(a); }, offset: () => ({ y: 0 }), content_size: () => ({ height: 0 }), viewport_size: () => ({ height: 0 }), release() {} }) };
+  export const Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, PathBuilder = { stroke: W.el }, Scrollbar = { vertical: W.el, horizontal: W.el };
   export const VirtualListScrollHandle = handle, ScrollHandle = handle, InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
 const herdr = `const W = globalThis.__prReview, no = () => null, none = () => [];
-  export const exec = (...a) => W.exec(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" }), run = () => {}, notify = (n) => { W.notes.push(n); };
-  export const spaces = () => W.spaces, panes = () => W.panes, terminals = () => W.terminals, machines = none, keys = none, agents = none, focused = () => ({ tab: "t1", pane: "p1" });
-  export const layout = () => ({}), settings = () => ({}), props = () => W.props, checking = () => false, theme = () => new Proxy({}, { get: () => "#808080" });
+  export const exec = (...a) => W.exec(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" }), run = (...a) => { W.run?.(...a); }, notify = (n) => { W.notes.push(n); };
+  export const spaces = () => W.spaces, panes = () => W.panes, terminals = () => W.terminals, machines = none, keys = none, agents = none, focused = () => W.focused ?? { tab: "t1", pane: "p1" };
+  export const layout = () => ({}), settings = () => W.settings ?? {}, props = () => W.props, checking = () => false, theme = () => W.theme ?? new Proxy({}, { get: () => "#808080" });
   export const shared = (k) => structuredClone(W.shared[k] ?? null), setShared = (k, v) => { W.shared[k] = JSON.parse(JSON.stringify(v)); }, // each reader gets a copy, as in Herdr
    openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = () => { W.closed = true; };
-  export const nextCommand = () => { W.loops++; return new Promise(() => {}); }, watchFolder = nextCommand, home = () => W.home, appHome = home, window = () => ({ active: true, visible: true, platform: W.platform });
-  export const readTextFile = async () => null, writeTextFile = async () => {};`;
+  export const nextCommand = () => { W.loops++; return new Promise((ok) => { W.command = (c) => { W.loops--; ok(c); }; }); }, // W.command: gives it to the view that began to wait last
+   watchFolder = (dir) => { if (W.watch) return W.watch(dir); W.loops++; return new Promise(() => {}); }, home = () => W.home, appHome = home, window = () => ({ active: true, visible: true, platform: W.platform });
+  export const readTextFile = async (...a) => W.text?.(...a) ?? null, writeTextFile = async () => {};`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
 export const kept = new Map();

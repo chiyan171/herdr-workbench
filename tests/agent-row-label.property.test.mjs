@@ -14,22 +14,18 @@ const src = fs.readFileSync(path.join(REPO, "overlay/mods/mark-agents-unread/mai
 const SEPS = [" - ", " | ", " · ", " — ", " – "];
 const WORDS = ["records", "日常琐事", "git-herdr-workbench", "修复故障", "Clash Verge", "a-b", "x|y", "工作区", "Fix", "π"];
 
-test("RL1: tidyTitle drops only a separated tail that repeats a known name, and nothing else (4000 cases)", () => {
+test("RL1: tidyTitle drops only the separated tails that repeat a known name, and nothing else (4000 cases)", () => {
   const rng = makeRng(2026121901);
   const pick = (xs) => xs[Math.floor(rng() * xs.length)];
   for (let i = 0; i < 4000; i++) {
     const head = Array.from({ length: 1 + Math.floor(rng() * 3) }, () => pick(WORDS)).join(pick([" ", "", "-"]));
-    const tails = Array.from({ length: Math.floor(rng() * 3) }, () => pick(WORDS));
-    const title = head + tails.map((w) => pick(SEPS) + (rng() < 0.3 ? w.toUpperCase() : w)).join("");
+    const tails = Array.from({ length: Math.floor(rng() * 4) }, () => ({ sep: pick(SEPS), word: rng() < 0.3 ? pick(WORDS).toUpperCase() : pick(WORDS) }));
     const repeats = Array.from({ length: Math.floor(rng() * 3) }, () => pick([...WORDS, "", null, undefined, "  records  "]));
-    const out = tidyTitle(title, repeats);
-    assert.ok(out.length > 0, "a title never disappears");
-    assert.ok(title.startsWith(out), "only a tail goes");
-    assert.equal(tidyTitle(out, repeats), out, "idempotent");
     const known = new Set(repeats.map((r) => String(r ?? "").trim().toLowerCase()).filter(Boolean));
-    const m = /^(.*\S)\s+[-|·—–]\s+(.*\S)$/u.exec(out);
-    assert.ok(!m || !known.has(m[2].trim().toLowerCase()), "no known tail left");
-    if (!known.size) assert.equal(out, title.trim(), "nothing known, nothing dropped");
+    const show = (kept) => head + kept.map((x) => x.sep + x.word).join("");
+    // Kept: everything up to the last tail that is news. Built from the parts, so nothing here reads the title back.
+    const kept = tails.slice(0, tails.findLastIndex((x) => !known.has(x.word.toLowerCase())) + 1);
+    assert.equal(tidyTitle(show(tails), repeats), show(kept), `case ${i}: ${JSON.stringify([show(tails), repeats])}`);
   }
 });
 

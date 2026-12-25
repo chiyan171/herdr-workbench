@@ -321,7 +321,8 @@ function keepEnds(head, tail) {
       text = text.slice(0, head) + text.slice(head + cut);
       left += cut;
     },
-    text: () => left ? `${text.slice(0, head)}\n…（中间省略 ${left} 个字符）…\n${text.slice(head)}` : text,
+    // An emoji is two units long, and one of them alone is no character.
+    text: () => left ? `${text.slice(0, head).replace(/[\ud800-\udbff]$/, "")}\n…（中间省略 ${left} 个字符）…\n${text.slice(head).replace(/^[\udc00-\udfff]/, "")}` : text,
   };
 }
 
@@ -482,9 +483,10 @@ export async function createSchedulerDaemon({
         .filter(([, body]) => body?.trim()).map(([head, body]) => `\n──── ${head} ────\n${body.trimEnd()}`),
     ].join("\n");
     const whole = Buffer.from(text), over = whole.length - MAX_OUTPUT_BYTES + 200;
-    const cutAt = MAX_OUTPUT_BYTES / 4;
+    const edge = (at) => { while ((whole[at] & 0xc0) === 0x80) at--; return at; }; // where a character begins
+    const cutAt = edge(MAX_OUTPUT_BYTES / 4), goesOn = edge(cutAt + over);
     const data = whole.length <= MAX_OUTPUT_BYTES ? whole
-      : Buffer.concat([whole.subarray(0, cutAt), Buffer.from(`\n…（中间省略 ${over} 字节）…\n`), whole.subarray(cutAt + over)]);
+      : Buffer.concat([whole.subarray(0, cutAt), Buffer.from(`\n…（中间省略 ${goesOn - cutAt} 字节）…\n`), whole.subarray(goesOn)]);
     const d = new Date(rec.ts), two = (n) => String(n).padStart(2, "0");
     const name = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}.${two(d.getMinutes())}.${two(d.getSeconds())}-${crypto.randomBytes(2).toString("hex")}.txt`;
     try {
@@ -640,7 +642,7 @@ export async function createSchedulerDaemon({
       else if (now && now.status !== "working" && now.turn > sent.turn) {
         end = now.status === "blocked" ? ["blocked", `终端 ${addr} 里的 Agent 在等你确认，请去处理`]
           : now.status === "error" ? ["error", `终端 ${addr} 里的 Agent 报告出错`] : ["ok", `终端 ${addr} 里的 Agent 已做完`];
-      } else if (now && now.status !== "working" && Date.now() - sentAt > 30000) end = ["error", `已送到终端 ${addr}，但 Agent 没有开始，请去看看`];
+      } else if (now && now.status !== "working" && asked - sentAt > 30000) end = ["error", `已送到终端 ${addr}，但 Agent 没有开始，请去看看`];
       else if (asked - sentAt >= limit) end = ["timeout", reached ? `${inTime}内没做完，终端 ${addr} 里的 Agent 还在继续` : `连不上终端 ${addr}，不知道有没有做完`];
       else if (now?.status !== "working") await pause(500);
     }
@@ -821,16 +823,17 @@ export async function createSchedulerDaemon({
     const now = Date.now();
     const curSlot = Math.floor(now / 60000);
     const due = [];
+    let mended = false; // kept at once: the next daemon may start after a time that is still to come
     for (const job of jobs) {
       // Left by a clock that was ahead: the task would wait until then. A few minutes are one that was set right, and no reason to run twice.
-      if (job.lastTriggeredSlot > curSlot + 5) job.lastTriggeredSlot = curSlot - 1;
-      job.updatedAt = Math.min(job.updatedAt, now);
+      if (job.lastTriggeredSlot > curSlot + 5) { job.lastTriggeredSlot = curSlot - 1; mended = true; }
+      if (job.updatedAt > now) { job.updatedAt = now; mended = true; }
       if (!job.enabled || job.lastTriggeredSlot >= curSlot) continue;
       let what = "";
       try { what = dueNow(job, now, curSlot); } catch {} // the panel says what is wrong with its times
       if (what) due.push({ job, what, before: job.lastTriggeredSlot });
     }
-    if (!due.length && !saveError) return;
+    if (!due.length && !mended && !saveError) return;
     for (const { job } of due) job.lastTriggeredSlot = curSlot;
     // Noted before they start: a crash in between must not run them again.
     try { saveJobs(); } catch {
@@ -897,6 +900,7 @@ export async function createSchedulerDaemon({
         return send(200, { ok: true, launchAgent: getLaunchAgentStatus() });
       }
       const body = req.method === "POST" ? await readJsonBody(req) : {};
+      const was = JSON.stringify(jobs), keep = () => { try { saveJobs(); } catch (e) { jobs = JSON.parse(was); throw e; } }; // a change that is refused is not made
       if (req.method === "POST" && u.pathname === "/shutdown") {
         send(200, { ok: true });
         setTimeout(() => close(true), 10);
@@ -924,6 +928,7 @@ export async function createSchedulerDaemon({
         if (patch.sessionBindMode === "existing" && typeof patch.sessionId === "string" && patch.sessionId.trim()) {
           const trimmedSid = patch.sessionId.trim();
           patch.sessionId = trimmedSid;
+          if (existing?.sessionId !== trimmedSid) patch.turnsInSession = 0; // or the limit of turns drops the chosen one at once
           // Preserve sessionInitialized=false if keeping an uninitialized pre-allocated UUID! Picked in the list, it is there.
           patch.sessionInitialized = existing?.sessionBindMode === "existing" && existing.sessionId === trimmedSid
             ? Boolean(existing.sessionInitialized)
@@ -938,7 +943,7 @@ export async function createSchedulerDaemon({
         if (otherAgent && !("sessionId" in patch)) Object.assign(patch, { sessionBindMode: "new", sessionId: null, sessionInitialized: false, turnsInSession: 0 });
         if (otherAgent) patch.liveTerminal ??= null;
         // Its run switched it off, not the person, so a new time switches it on again.
-        if (existing && !existing.enabled && ["ok", "sent"].includes(existing.lastStatus) && onceDue(existing, existing.lastRunAt)
+        if (existing && !existing.enabled && ["ok", "sent"].includes(existing.lastStatus) && onceDue(existing, existing.lastRunAt - existing.lastDurationMs)
           && JSON.stringify(patch.schedule) !== JSON.stringify(existing.schedule)) patch.enabled ??= true;
         const merged = normalizeJob({ ...(existing || {}), ...patch, id: existing?.id || body.id, updatedAt: Date.now() });
         // What an agent writes never runs without the person: it asks for permission as it runs, or waits to be switched on.
@@ -949,7 +954,7 @@ export async function createSchedulerDaemon({
         if (running.has(merged.id) && (otherAgent || merged.sessionId !== existing?.sessionId)) running.get(merged.id).rebound = true;
         if (idx >= 0) jobs[idx] = merged;
         else jobs.unshift(merged);
-        saveJobs();
+        keep();
         return send(200, { ok: true, job: enrichJob(merged) });
       }
       if (req.method === "POST" && u.pathname === "/jobs/toggle") {
@@ -960,7 +965,7 @@ export async function createSchedulerDaemon({
         job.enabled = enabled;
         if (enabled) job.needsOk = false;
         job.updatedAt = Date.now();
-        saveJobs();
+        keep();
         return send(200, { ok: true, job: enrichJob(job) });
       }
       if (req.method === "POST" && u.pathname === "/jobs/delete") {
@@ -969,7 +974,7 @@ export async function createSchedulerDaemon({
         const removed = jobs[idx];
         stopRun(body.id, "已手动停止");
         jobs.splice(idx, 1);
-        saveJobs();
+        keep();
         try {
           const gone = outputTrash(body.id);
           fs.rmSync(gone, { recursive: true, force: true });
@@ -1000,7 +1005,7 @@ export async function createSchedulerDaemon({
         if (!job) return send(400, { error: "Missing job payload" });
         if (!jobs.some((j) => j.id === job.id)) {
           jobs.unshift(job);
-          saveJobs();
+          keep();
         }
         try {
           if (!fs.existsSync(outputDir(job.id))) fs.renameSync(outputTrash(job.id), outputDir(job.id));
@@ -1023,7 +1028,7 @@ export async function createSchedulerDaemon({
         job.liveTerminal = null;
         job.turnsInSession = 0;
         job.updatedAt = Date.now();
-        saveJobs();
+        keep();
         return send(200, { ok: true, job: enrichJob(job) });
       }
       if (req.method === "POST" && u.pathname === "/jobs/run") {

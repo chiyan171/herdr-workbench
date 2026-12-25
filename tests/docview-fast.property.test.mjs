@@ -699,7 +699,7 @@ test("DV10 [LOK-PERSISTENT-CONVERTER]: herdr-loconvert compiles, stays alive acr
   assert.ok(daemonSrc.includes("class LokConverter") && daemonSrc.includes("WARM_FODP"), "docview-daemon must integrate LokConverter + Impress warmup");
   assert.ok(daemonSrc.includes("if (SLIDE_VISUAL_EXTS.has(ext) && SOFFICE)"), "PPTX /fast must skip jarring raw Markdown bullet flash when LibreOffice is available");
   assert.ok(daemonSrc.includes("lokReady: lok.isReady()"), "/health must report lokReady");
-  assert.ok(installSrc.includes("herdr-loconvert.c") && installSrc.includes("pkill -f \"$TARGET/data/docview/herdr-loconvert\""), "install.sh must build and reconcile herdr-loconvert");
+  assert.ok(installSrc.includes("herdr-loconvert.c") && installSrc.includes("end_program \"data/docview/herdr-loconvert\""), "install.sh must build and reconcile herdr-loconvert");
   assert.ok(feMainSrc.includes("if (!health?.lokReady) return;"), "file-explorer Office prewarm must gate on lokReady");
 
   const loFw = "/Applications/LibreOffice.app/Contents/Frameworks";

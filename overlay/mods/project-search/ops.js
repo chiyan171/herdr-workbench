@@ -14,7 +14,7 @@ import { appHome, exec, home, shared, setShared, readTextFile, writeTextFile, wi
 import * as search from "./search.js";
 import * as remote from "./remote.js";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
-import { normSlash, pathBase, pathParent, pathUnder } from "./paths.js";
+import { pathBase, pathParent, pathUnder } from "./paths.js";
 
 const KEY = "project-search.request";
 // A request older than this was left by a window that closed before taking it.
@@ -22,11 +22,8 @@ const FRESH = 10000;
 // How long a search may take, and the most it may say, in bytes.
 const TIMEOUT = 20000, BYTES = 3000000;
 
-export const base = (path) => pathBase(path);
-export const parent = (path) => {
-  const s = normSlash(path);
-  return s.includes("/") ? pathParent(s) : "";
-};
+export const base = pathBase;
+export const parent = pathParent;
 
 export function request(r) {
   const now = Date.now(), pending = {};
@@ -281,12 +278,13 @@ export async function restore(on, files, tick) {
     tick?.(i + 1);
     let failed = await put(f.abs, on, f.after, f.before, "changed since the replace");
     // A write cut off halfway left only the start of a text.
-    if (failed && f.unsure && typeof failed.now === "string" && [f.after, f.before].some((text) => text.startsWith(failed.now))) {
+    const part = () => f.unsure && typeof failed.now === "string" && [f.after, f.before].some((text) => text.startsWith(failed.now));
+    if (failed && part()) {
       failed = await put(f.abs, on, failed.now, f.before, "changed since the replace");
     }
     if (!failed) { restored++; continue; }
     (failed.unsure ? unsure : missed).push({ path: f.path, why: failed.why });
-    if (failed.unsure || failed.now === undefined || failed.now === f.after) left.push({ ...f, unsure: f.unsure || failed.unsure });
+    if (failed.unsure || failed.now === undefined || failed.now === f.after || part()) left.push({ ...f, unsure: f.unsure || failed.unsure });
   }
   return { restored, missed, unsure, left };
 }

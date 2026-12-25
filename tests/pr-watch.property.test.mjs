@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "watch-home-"));
 process.env.HOME = process.env.USERPROFILE = HOME;
@@ -551,4 +552,93 @@ test("PW24: news longer than a command line arrives whole, and no file of it sta
   // Nowhere to put it: that is a text that was not sent, and no crash.
   const none = await sendText(run, path.join(b.dataRoot, "no such folder"), "idle", "t1", text);
   assert.deepEqual([none.code, JSON.parse(none.stderr).error.kind, seen.length], [1, "unavailable", 1]);
+});
+
+test("PW25: whatever comes between, each comment made while it is watched is told once, none after it was stopped, and a send that failed says why", { skip: NO_SH }, async (t) => {
+  const SEED = 0x9025, rnd = mulberry32(SEED), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)], id = encodeURIComponent("github:o/r:7"), b = await box(t), log = [];
+  let on = true, n = 0;
+  await b.watch();
+  const comment = () => { b.comment(++n); return n; }, what = () => `seed ${SEED}, ${log}`;
+  const told = () => Array.from({ length: n }, (_, i) => b.typed().join("\n").split("\n").filter((l) => l.endsWith(`comment ${i + 1}`)).length);
+  for (const act of ["comment", "refused", "restart", "ahead", "busy"].map((x) => [rnd(), x]).sort((x, y) => x[0] - y[0]).map(([, x]) => x)) {
+    log.push(act);
+    if (act === "comment") comment();
+    if (act === "refused") {
+      await b.later(16);
+      const kind = pick(["held_up", "not_found", "unavailable"]), before = b.typed().length;
+      fs.writeFileSync(at("hc/t1.breaks"), kind);
+      comment();
+      await b.later(16);
+      const { note, sending } = await b.one();
+      assert.deepEqual([b.typed().length, sending, note.startsWith("没有发出：")], [before, null, true], `${what()}, ${kind}: ${note}`);
+      // The person writes to the agent meanwhile. That turn is no sign that the text arrived.
+      b.agent({ turn: 50 });
+    }
+    if (act === "restart") { await b.daemon.close(); await b.open(); }
+    if (act === "ahead") { // the clock is wrong for a while, and somebody tells it to wait
+      const days = (1 + int(700)) * 1440;
+      b.forge.mode = pick(["limit", ""]); b.set({});
+      await b.later(days);
+      if (rnd() < 0.5) { await b.daemon.close(); await b.open(); }
+      b.forge.mode = ""; b.set({});
+      t.mock.timers.setTime(b.now -= days * MIN);
+      await b.later(0.1);
+      comment();
+    }
+    if (act === "busy") { b.is("working"); comment(); await b.later(16); b.is("idle"); }
+  }
+  for (let i = 0; i < 2; i++) await b.later(16);
+  assert.deepEqual(told(), Array(n).fill(1), `${what()}: how often each was told\n${b.typed().join("\n")}`);
+  // Asked for and stopped in one breath: the last word counts.
+  for (const end of [false, false, true]) {
+    const last = [];
+    for (let i = 2 + int(2); i; i--) { on = i > 1 ? rnd() < 0.5 || i === 2 && !end : end; last.push(on ? b.watch() : b.req("/watches/stop", { id })); log.push(on ? "start" : "stop"); await b.req("/health"); }
+    await Promise.all(last);
+    assert.deepEqual([Boolean(await b.one()), fs.readdirSync(path.join(b.dataRoot, "watches")).length], [on, on ? 1 : 0], `${what()}: watched`);
+    if (on) continue;
+    comment();
+    await b.later(16);
+    assert.equal(told().at(-1), 0, `${what()}: told after it was stopped`);
+  }
+});
+
+test("PW26: news of any length and with any text arrive whole, by a short command line, and leave no file", { skip: NO_SH }, async (t) => {
+  const SEED = 0x9026, rnd = mulberry32(SEED), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)], b = await box(t);
+  const { sendText } = await import("../overlay/mods/scheduler/pr-watch.mjs"), seen = [];
+  const run = (bin, args) => new Promise((resolve) => { seen.push(args.join(" ").length); execFile(bin, args, (e, stdout, stderr) => resolve({ code: e?.code ?? 0, stdout, stderr })); });
+  for (let i = 0; i < 14; i++) {
+    const text = `${pick(["-", "看 ", "--file x ", ""])}${Array.from({ length: int(pick([5, 400, 9000])) }, () => pick(["失败", "%PATH%", '"', "'", " & ", "\n", "$(id)", "log line ", "`", "--"])).join("")}END${i}`, what = `seed ${SEED}, case ${i}, ${text.length} characters`;
+    const r = await sendText(run, b.dataRoot, "idle,done,error", "t1", text);
+    assert.equal(r.code, 0, `${what}: ${r.stderr}`);
+    assert.ok(b.typed().at(-1) === text, `${what}: it got ${b.typed().at(-1)?.length}`);
+    assert.ok(seen.at(-1) < 1000, `${what}: a command line of ${seen.at(-1)} characters`);
+    assert.deepEqual(fs.readdirSync(b.dataRoot).filter((f) => f.startsWith("send-")), [], what);
+  }
+});
+
+// The look by itself, many at once: each case has a home with its own server.
+test("PW27: a look finds every check that failed, calls it passed only when what counts did, and names what did not", { skip: NO_SH }, async () => {
+  const LOOK = fileURLToPath(new URL("../overlay/mods/git-panel/pr-look.mjs", import.meta.url));
+  await Promise.all([...Array(24)].map(async (_, i) => {
+    const rand = mulberry32((i + 1) * 9973), of = (list) => list[Math.floor(rand() * list.length)], gitlab = i % 2 === 1, home = at(`look${i}`), odds = of([0.02, 0.3, 0.3]), calm = rand() < 0.6; // `calm`: what is required passes
+    // More than a page of GitHub's now and then. GitLab's own checks are the jobs of one pipeline.
+    const checks = Array.from({ length: gitlab ? of([0, 1, 3, 6]) : of([0, 1, 4, 99, 100, 101, 230]) }, (_, n) => { const required = !gitlab && odds !== 0.02 && rand() < 0.4, may = gitlab && (calm || rand() < 0.7); return { name: `job${n}`, id: n + 1, state: !(calm && required) && rand() < odds ? of(["fail", "fail", "running"]) : "pass", required, may }; });
+    const comments = Array.from({ length: of([0, 2, 5]) }, (_, n) => { const [body, system, kind] = of([["approved this merge request", true, "评审：批准"], ["requested changes", true, "评审：要求修改"], ["added 2 commits", true, null], ["approved this merge request", false, "评论"], ["fine", false, "评论"]]); return { id: n + 1, by: of(["bob", "eve", "me"]), at: new Date(START + n * MIN).toISOString(), body, system, kind }; });
+    fs.mkdirSync(path.join(home, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(home, "forge.json"), JSON.stringify({ me: "me", prs: { 7: { checks, comments: gitlab ? comments : [] } } }));
+    for (const name of ["gh", "glab"]) fs.writeFileSync(path.join(home, "bin", name), `#!/bin/sh\nexec "${process.execPath}" "${STUB}" "${home}" ${name} "$@"\n`, { mode: 0o755 });
+    const said = await new Promise((done) => {
+      const p = execFile(process.execPath, [LOOK, path.join(home, "app")], { env: { ...process.env, HOME: home, PATH: `${path.join(home, "bin")}${path.delimiter}${process.env.PATH}` } }, (_e, stdout, stderr) => done(stdout ? JSON.parse(stdout) : { stderr }));
+      p.stdin.end(JSON.stringify({ op: "look", provider: gitlab ? "gitlab" : "github", repo: gitlab ? "gitlab.com/g/p" : "o/r", number: 7, own: ["me"], seen: null }));
+    });
+    const bad = checks.filter((c) => c.state !== "pass"), count = gitlab ? checks.filter((c) => !(c.may && c.state === "fail")) : checks.some((c) => c.required) ? checks.filter((c) => c.required) : checks;
+    const passed = checks.length > 0 && count.every((c) => c.state === "pass"), name = (c) => `${gitlab ? "test" : "CI"} / ${c.name}`;
+    const about = `seed ${i + 1}: ${checks.length} checks, not passed: ${bad.slice(0, 6).map((c) => `${c.name} ${c.state}${c.required ? " required" : c.may ? " may" : ""}`)}`;
+    assert.equal(said.ok, true, `${about}: ${said.message ?? said.stderr}`);
+    assert.equal(said.passed, passed, about);
+    assert.deepEqual(said.rest, passed ? bad.map((c) => ({ name: name(c), state: c.state })) : [], about);
+    if (gitlab) assert.equal(said.failing.length > 0, !checks.some((c) => c.state === "running") && checks.some((c) => c.state === "fail" && !c.may), about);
+    else assert.deepEqual(said.failing.map((c) => c.name), bad.filter((c) => c.state === "fail").map(name), about);
+    if (gitlab) assert.deepEqual(said.talk.map((c) => [c.author, c.kind]), comments.filter((c) => c.kind && c.by !== "me").map((c) => [c.by, c.kind]), `seed ${i + 1}: ${comments.map((c) => `${c.by} ${c.system} ${c.body}`)}`);
+  }));
 });

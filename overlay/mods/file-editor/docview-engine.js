@@ -183,7 +183,7 @@ export function thumbsOf(p, sleepFn = null) {
 }
 
 export async function loadXlsxSheet(local, key, sheetIdx = 0, sleepFn = null) {
-  const out = `${dataDir("cache")}/${key}.v3.s${sheetIdx}.json`;
+  const out = `${dataDir("cache")}/${key}.v4.s${sheetIdx}.json`;
   if (await pathExists(out)) {
     try { return JSON.parse(await readFile(out, "utf8")); } catch {}
   }

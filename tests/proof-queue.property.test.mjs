@@ -132,9 +132,6 @@ function model(Q, { items = 2, can = {} }) {
   return { start, next, wrong };
 }
 
-/** An undo that comes after the queue goes on: too many steps for PQ1 without PROOF=big. */
-const LATE = ["add a to t1", "t1 takes the next", "save", "a leaves and arrives", "delete a", "nobody knows of a", "resume t1", "undo of a", "t1 takes the next"];
-
 /** One terminal that closes, comes back or is replaced by another one at its address, on a machine that can be away. Time goes on in steps. */
 function places(Q) {
   const DAY = 86400000, STEPS = { "0.9 s": 900, "6 s": 6000, "31 days": 31 * DAY };
@@ -182,12 +179,8 @@ const TWO = { items: 2, can: { two: 1, crash: 1, pause: 1, hold: 1, give: 1 } };
 test("PQ1: sends, crashes and deletions: nothing arrives twice unasked, nothing is lost, the order stays", async (t) => {
   holds(t, "sends", await run(REAL, SENDS, BIG ? 10 : 8));
 });
-test("PQ1b: a prompt that was deleted on its way, and may have arrived, comes back into a queue that waits for the person", () => {
-  const { start, next } = model(REAL, SENDS);
-  let s = start;
-  for (const label of LATE.slice(0, -1)) s = next(s).find(([l]) => l === label)[1];
-  assert.ok(s.mem.byTerminal.t1.paused && s.mem.byTerminal.t1.lastError);
-  assert.ok(!next(s).some(([l]) => l === LATE.at(-1)));
+test("PQ1b: one prompt followed through all its ways: also when it was deleted on its way and nobody knows whether it arrived, it does not go out twice", async (t) => {
+  holds(t, "one prompt", await run(REAL, { items: 1, can: { crash: 1, pause: 1, delete: 1 } }, 12));
 });
 test("PQ2: restarts of the session: held, nothing goes out; only the token that holds it lets it go, and a pause of the person's stays", async (t) => {
   holds(t, "restarts", await run(REAL, RESTARTS, BIG ? 10 : 8));

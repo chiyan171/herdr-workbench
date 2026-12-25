@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const WEB_POLICIES = new Set(["builtin", "split", "external"]);
-const POWERTOOLS_LAYOUT = "herdr-powertools";
+const POWERTOOLS_LAYOUT = "herdr-powertools", LAYOUT_BEFORE = "herdr-workbench.layoutBefore";
 const REPLACED_DEFAULT_KEYS = {
   "cmd-shift-l": { from: "layout.switch", to: "spaces-sidebar.layout-locked" },
   "cmd-n": { from: "space.new", to: "spaces-sidebar.new-space" },
@@ -1123,8 +1123,18 @@ function reclaimAndDisposeUncommittedDir(dirPath, gensRoot, { requirePending = f
   return { complete: false, disposed: true, removedBlobs: rec.removed };
 }
 
+/** When the workbench is gone, or this layout is, the app goes back to the layout the person had. */
+function restoreLayout(targetDir, workbenchStays) {
+  const file = path.join(targetDir, "shared.json"), shared = readJsonSafe(file, null);
+  const there = pathExistsLstat(path.join(targetDir, "layouts", `${POWERTOOLS_LAYOUT}.json`));
+  if (shared?.layout !== POWERTOOLS_LAYOUT || (workbenchStays && there)) return;
+  const { [LAYOUT_BEFORE]: before, ...rest } = shared;
+  if (before || !there) writeJsonAtomic(file, { ...rest, layout: before || "main" });
+}
+
 function executeCommittedTxCleanup(targetDir, tx, txFile = txPathOf(targetDir)) {
   const gensRoot = gensRootOf(targetDir);
+  if (tx.op !== "install") restoreLayout(targetDir, Boolean(tx.nextLatest));
   if (tx.op === "install" && tx.genId) {
     // Fail-closed: remove `.created-objects` & `.pending` BEFORE removing tx.json!
     // If either unlink throws EIO, tx.json (phase="committed") stays on disk so recovery retries cleanly
@@ -2259,7 +2269,7 @@ export function mergeInstallConfigs({ targetDir, overlayDir, applyUiPreset = fal
   const sharedPath = path.join(targetDir, "shared.json");
   const existingShared = readJsonSafe(sharedPath, null);
   const layoutChanged = !isPlainObject(existingShared) || existingShared.layout !== POWERTOOLS_LAYOUT;
-  if (layoutChanged) writeJsonAtomic(sharedPath, { ...(isPlainObject(existingShared) ? existingShared : {}), layout: POWERTOOLS_LAYOUT });
+  if (layoutChanged) writeJsonAtomic(sharedPath, { ...(isPlainObject(existingShared) ? existingShared : {}), layout: POWERTOOLS_LAYOUT, [LAYOUT_BEFORE]: existingShared?.layout });
 
   const removedObsoleteMods = [];
   for (const modName of OBSOLETE_MODS) {

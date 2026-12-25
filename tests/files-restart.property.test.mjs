@@ -7,15 +7,16 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__filesRestart = {};
 const at = W.at = (path, on) => `${on ?? ""}\n${path}`;
 const TEXT = "one\ntwo\nthree\n";
 
 // Every element and handle: any call on it gives itself back. The words it was given are in `said`.
-W.said = new Set();
+W.said = new Set(); W.ids = []; W.wrote = [];
 W.el = new Proxy(() => W.el, {
-  get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : k === "when" ? (yes, then) => (yes ? then(W.el) : W.el) : W.el),
+  get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : k === "id" ? (id) => { W.ids.push(id); return W.el; } : k === "on_item_click" ? (fn) => { W.clickItem = fn; return W.el; } : k === "when" ? (yes, then) => (yes ? then(W.el) : W.el) : W.el),
   apply: (_t, _self, args) => { for (const word of args) if (typeof word === "string") W.said.add(word); return W.el; },
 });
 W.theme = new Proxy({}, { get: () => "#808080" });
@@ -25,7 +26,13 @@ W.Text = class {
   value() { return this.text; }
   selected_range() { return this.sel; }
   set_selected_range(range) { this.sel = range; }
-  type(text) { this.text = this.text.slice(0, this.sel.start) + text + this.text.slice(this.sel.end); this.heard.change({}, cx); }
+  type(text) { this.back.push(this.text); this.ahead = []; this.text = this.text.slice(0, this.sel.start) + text + this.text.slice(this.sel.end); this.heard.change({}, cx); }
+  // Herdr's own: the text set as a whole empties the history, a change of a part is one step of it.
+  back = []; ahead = [];
+  replace(text) { this.type(text); }
+  set_value(text) { this.text = text; this.back = []; this.ahead = []; }
+  undo() { if (this.back.length) { this.ahead.push(this.text); this.text = this.back.pop(); this.heard.change({}, cx); } }
+  redo() { if (this.ahead.length) { this.back.push(this.text); this.text = this.ahead.pop(); this.heard.change({}, cx); } }
   focus() {} release() {} set_tab_size() {} set_soft_wrap() {}
 };
 W.exec = async (cmd, args, { on } = {}) => {
@@ -35,26 +42,29 @@ W.exec = async (cmd, args, { on } = {}) => {
 };
 W.run = (name, args) => { W.runs.push([name, args]); };
 
+// A short pause is waited for by `settle`, a long one is not.
+let pauses = 0;
+const pause = (ms, fn) => { const short = ms <= 12; if (short) pauses++; return setTimeout(() => { if (short) pauses--; fn(); }, ms); };
 const cx = {
   notify() {}, focus_handle: () => W.el,
-  sleep: (ms) => new Promise((done) => { setTimeout(done, ms).unref(); }),
-  timer: { every: () => W.el, after: (_ms, fn) => { setTimeout(() => fn(cx), 0); return W.el; } },
+  sleep: (ms) => new Promise((done) => { pause(ms, done).unref(); }),
+  timer: { every: () => W.el, after: (_ms, fn) => { pause(0, () => fn(cx)); return W.el; } },
   spawn: (fn) => { Promise.resolve().then(() => fn(cx)); },
 };
-const settle = async () => { for (let i = 0; i < 12; i++) await new Promise((done) => setTimeout(done, 1)); };
+const settle = async () => { for (let quiet = 0; quiet < 3; quiet = pauses ? 0 : quiet + 1) await new Promise((done) => { setImmediate(done); }); };
 
 const head = "const W = globalThis.__filesRestart, no = () => null, el = W.el;";
 const kit = `${head}
   export class View {}
   export { el as div, el as svg, el as image, el as v_flex, el as h_flex, el as v_virtual_list, el as PathBuilder, el as Input, el as Textarea, el as Editor,
-    el as TextView, el as Checkbox, el as Scrollbar, el as VirtualListScrollHandle, el as ScrollHandle };
+    el as TextView, el as Checkbox, el as Button, el as Scrollbar, el as VirtualListScrollHandle, el as ScrollHandle };
   export const InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
 const herdr = `${head}
   export const props = () => W.props, spaces = () => W.spaces, panes = () => W.panes, exec = (...a) => W.exec(...a), run = (...a) => W.run(...a);
-  export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
-  export const focused = () => ({ space: "s1", tab: "t1" }), layout = () => ({}), settings = layout, keys = () => [], terminals = keys, machines = keys;
+  export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { if (W.drawing) W.wrote.push(k); W.shared[k] = v; };
+  export const focused = () => ({ space: "s1", tab: "t1" }), layout = () => ({}), layoutOptions = layout, settings = layout, keys = () => [], terminals = keys, machines = keys;
   export const theme = () => W.theme, checking = () => false, home = () => "/home/me", appHome = () => "/no/such/folder", window = () => ({ active: true, visible: true, platform: "macos" });
-  export const readTextFile = async (path, o) => { await W.disk; return W.files.get(W.at(path, o?.on)) ?? null; }, writeTextFile = async (path, text) => { W.files.set(W.at(path), text); };
+  export const readTextFile = async (path, o) => { await W.disk; return W.files.get(W.at(path, o?.on)) ?? null; }, writeTextFile = async (path, text, was) => { if (was !== undefined && (W.files.get(W.at(path)) ?? null) !== was) throw new Error("The file changed"); W.files.set(W.at(path), text); };
   export const nextCommand = () => new Promise(() => {}), watchFolder = nextCommand, openOverlay = no, closeOverlay = no, notify = no, hc = no;`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
@@ -88,6 +98,8 @@ const { default: GoToFile } = await import(`${mods}/go-to-file/main.js`);
 const { default: ProjectSearch } = await import(`${mods}/project-search/main.js`);
 const { default: GitPanel } = await import(`${mods}/git-panel/main.js`);
 const { ForgeController } = await import(`${mods}/git-panel/pr-view.js`);
+const { default: Tabs } = await import(`${mods}/tabs-names/main.js`);
+const { default: Scheduler } = await import(`${mods}/scheduler/main.js`);
 const { handleLink } = await import(`${mods}/editor-links/link.js`);
 const { decideToolAction } = await import(`${mods}/tabs-names/tab-tools.js`);
 
@@ -116,6 +128,13 @@ async function start(props, name = "Files") {
   await settle();
   return e;
 }
+// The ids of one draw, which says nothing to others: Herdr would draw them all again, and so on without end.
+function draw(e, say = "") {
+  W.ids = []; W.wrote = []; W.drawing = true; try { e.render(cx); } finally { W.drawing = false; }
+  assert.deepEqual(W.wrote, [], `said to others by a draw, ${say}`);
+  assert.deepEqual(W.ids.filter((id, i) => W.ids.indexOf(id) !== i), [], `ids drawn twice, ${say}`);
+  return W.ids;
+}
 async function restart(e, name) {
   await e.close(); await settle();
   W.shared = {};
@@ -130,14 +149,14 @@ const shows = (e, path, on) => {
 // Each way to ask for /w/a.js (`go`), and what is selected in it then, or where the cursor is.
 const LINE2 = { line: 2, start: 0, end: 3 };
 const openers = {
-  "the file tree": { go: (on) => openWorkspaceFile({ path: "/w/a.js", on }) },
-  "the file tree, at a line": { go: (on) => openWorkspaceFile({ path: "/w/a.js", on, select: LINE2, forceEditor: true }), selected: "two" },
-  "Go to File": { go: (on) => Object.assign(new GoToFile(), { root: "/w", on, project: "w", input: W.Text.new({ value: "a.js" }) }).pick({ path: "a.js" }) },
-  "Go to File, at a line": { go: (on) => Object.assign(new GoToFile(), { root: "/w", on, project: "w", input: W.Text.new({ value: "a.js:2:2" }) }).pick({ path: "a.js" }), cursor: 5 },
-  "project search": { go: (on) => Object.assign(new ProjectSearch(), { result: { root: "/w", on }, query: W.Text.new({}) }).open({ path: "a.js" }, { id: "m", ...LINE2 }), selected: "two" },
-  "the Git panel": { go: (on) => Object.assign(new GitPanel(), { root: "/w", on }).edit("a.js") },
-  "a link in a pull request": { go: (on) => Object.create(ForgeController.prototype).openRichLink("/w/a.js", [], { root: "/w", on }, cx) },
-  "a link in a terminal": { go: (on) => handleLink({ link: { kind: "file", raw: "/w/a.js:2:2" }, source: { tab: "t1", cwd: "/w", machine: on } }), cursor: 5 },
+  "the file tree": { go: (on, name = "a.js") => openWorkspaceFile({ path: `/w/${name}`, on }) },
+  "the file tree, at a line": { go: (on, name = "a.js") => openWorkspaceFile({ path: `/w/${name}`, on, select: LINE2, forceEditor: true }), selected: "two" },
+  "Go to File": { go: (on, name = "a.js") => Object.assign(new GoToFile(), { root: "/w", on, project: "w", input: W.Text.new({ value: name }) }).pick({ path: name }) },
+  "Go to File, at a line": { go: (on, name = "a.js") => Object.assign(new GoToFile(), { root: "/w", on, project: "w", input: W.Text.new({ value: `${name}:2:2` }) }).pick({ path: name }), cursor: 5 },
+  "project search": { go: (on, name = "a.js") => Object.assign(new ProjectSearch(), { result: { root: "/w", on }, query: W.Text.new({}) }).open({ path: name }, { id: "m", ...LINE2 }), selected: "two" },
+  "the Git panel": { go: (on, name = "a.js") => Object.assign(new GitPanel(), { root: "/w", on }).edit(name) },
+  "a link in a pull request": { go: (on, name = "a.js") => Object.create(ForgeController.prototype).openRichLink(`/w/${name}`, [], { root: "/w", on }, cx) },
+  "a link in a terminal": { go: (on, name = "a.js") => handleLink({ link: { kind: "file", raw: `/w/${name}:2:2` }, source: { tab: "t1", cwd: "/w", machine: on } }), cursor: 5 },
 };
 
 for (const on of [null, "box"]) {
@@ -333,4 +352,141 @@ test("FR10: unsaved text that cannot be kept is said to be, until there is room;
   e = await restart(e);
   assert.ok((await open("2")).value() === `mine 2${text}`, "what was kept of it before is still there");
   await e.close();
+});
+
+// The person, other programs and restarts in any order. The model knows for each file only what the person has typed and what is on disk.
+test("FR11: whoever opened the file and whatever is typed, saved, undone, changed by others and restarted, no text of the person is lost or written over another's", async () => {
+  const size = (v) => Buffer.byteLength(v);
+  let restarts = 0, loaded = 0, large = 0;
+  // One press of a link opens it once: the next seed's is a second later.
+  const clock = Date.now; Date.now = () => clock() + W.later; W.later = 0;
+  for (let seed = 1; seed <= 12; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], did = [], say = () => `seed ${seed}: ${did.join("; ")}`; W.later += 1000;
+    const some = () => Array.from({ length: 1 + int(6) }, () => pick(["one", "två", "中文", "😀", "", "\t}", "\\"]) + pick(["\n", "\r\n", " "])).join("");
+    const on = pick([null, null, "box"]), big = seed % 3 === 0; if (big) large++;
+    space(on);
+    // Up to the 400,000 characters that can be changed here.
+    for (const n of ["a.js", "b.js"]) { const line = big ? pick(["这是一行很长很长的中文文字\n", "这是一行很长很长的中文文字\n", "😀\n"]) : ""; W.files.set(at(`/w/${n}`, on), big ? line.repeat((395000 - int(9000)) / line.length) : TEXT + some()); }
+    const who = pick(Object.keys(openers)); did.push(who);
+    openers[who].go(on); await settle();
+    const { props, name } = made(); let e = await start(props, name);
+    shows(e, "/w/a.js", on);
+    for (let step = 0; step < 14; step++) {
+      const d = e.doc(), key = at(d.path, on), text = d.state, disk = W.files.get(key);
+      const type = (what, from, to) => { text.set_selected_range({ start: from, end: to }); text.type(what); };
+      const cut = (n) => { let i = int(n + 1); if (/[\udc00-\udfff]/.test(text.value()[i] ?? "")) i--; return i; };
+      const before = text.value();
+      const [what, check] = await pick([
+        () => { const p = cut(before.length), q = big && int(3) === 0 ? before.length : Math.min(before.length, p); type(some(), p, Math.max(p, q)); return ["type"]; },
+        () => { const all = some(); type(all, 0, before.length); return ["replace all", () => assert.ok(text.value() === all, say())]; },
+        async () => {
+          if (on) return ["nothing"];
+          const asked = d.notice === "changed", stale = !asked && d.dirty && disk !== d.base; e.save(d, cx); await settle();
+          return ["save", () => { const now = W.files.get(key); if (asked && now !== disk) assert.ok(now === before, say()); if (stale) assert.ok(now === disk, `written over what another program wrote, ${say()}`); assert.ok(text.value() === before, say()); }];
+        },
+        // Another program writes the file, and the editor looks: with something unsaved it asks, and the person takes the file's text.
+        async () => {
+          if (on || d.notice === "changed") return ["nothing"];
+          const theirs = some(); W.files.set(key, theirs); e.look(d, cx); await settle();
+          const asked = d.notice === "changed";
+          if (asked) { assert.ok(text.value() === before, say()); e.take(d, d.disk, cx); await settle(); }
+          loaded++;
+          return [`another program writes ${asked ? "over unsaved text" : ""}`, () => {
+            assert.ok(text.value() === theirs && !d.dirty, `the file's text, ${say()}`);
+            if (before === theirs) return;
+            text.undo(); assert.ok(text.value() === before && d.dirty, `undo brings the person's text back, ${say()}`);
+            e.save(d, cx); assert.ok(W.files.get(key) === theirs, `a save after it asks, ${say()}`);
+            if (int(2)) { text.redo(); assert.ok(text.value() === theirs && !d.dirty, say()); }
+          }];
+        },
+        () => { const was = text.value(); if (text.back.length) { text.undo(); text.redo(); } return ["undo and redo", () => assert.ok(text.value() === was, say())]; },
+        async () => { const other = pick(["a.js", "b.js"]); openWorkspaceFile({ path: `/w/${other}`, on }); e.render(cx); await settle(); return [`open ${other}`, () => shows(e, `/w/${other}`, on)]; },
+        async () => {
+          await settle(); const was = e.docs.map((x) => [x.path, x.on, x.state?.value() ?? null, x.dirty]), front = who === "a link in a document" ? "/w/a.js" : e.doc().path; // that tab is of the one file it is named after
+          e = await restart(e, name); restarts++;
+          return ["restart", () => {
+            assert.equal(e.doc()?.path, front, say());
+            assert.deepEqual(e.docs.map((x) => [x.path, x.on, x.dirty]), was.map(([p, o, , dirty]) => [p, o, dirty]), say());
+            // A file behind the one shown is read when it is shown.
+            for (const [i, x] of e.docs.entries()) if (was[i][3] || x.path === front) assert.ok((x.state?.value() ?? x.text ?? x.draft) === was[i][2], `${x.path} has ${size(x.state?.value() ?? "")} of ${size(was[i][2] ?? "")} bytes, ${say()}`);
+          }];
+        },
+      ])();
+      did.push(what); await settle(); check?.(); await settle();
+    }
+    await e.close();
+  }
+  Date.now = clock;
+  assert.ok(restarts > 3 && loaded > 3 && large > 0, `${restarts} restarts, ${loaded} changes of others, ${large} large`);
+});
+
+test("FR12: files opened in several Spaces, however fast the person goes from one to another, make one Files tab in each, and every file gets there", async () => {
+  const clock = Date.now; let now = clock(), again = 0, closed = 0; Date.now = () => now;
+  const ways = { ...openers, "a run of the scheduler": { go: (_on, name) => {
+    Object.assign(new Scheduler(), { jobs: [{ id: "j", name: "j", schedule: {} }], runs: [{ ts: 1, output: `/w/${name}` }] }).runsPane(W.theme, true); W.clickItem("1-0");
+  } } };
+  const button = () => Object.assign(new Tabs(), { lastReturnTab: new Map(), pendingTools: new Map() }).openToolTab("editor", null, cx);
+  try {
+    for (let seed = 1; seed <= 30; seed++) {
+      const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], did = [], say = () => `seed ${seed}: ${did.join("; ")}`;
+      space(null); now += 60000;
+      W.spaces = ["s1", "s2", "s3"].map((id) => ({ id, active: false, folder: "/w", machine: null, tabs: [{ id: `${id} zsh`, name: "zsh" }] })); W.panes = [];
+      const asked = {}, wanted = { s1: [], s2: [], s3: [] }, tabs = {};
+      const inTab = async (sp, act) => { W.props = tabs[sp].props; await act(tabs[sp].e); await settle(); };
+      // Herdr makes the tab a while after it was asked to, and draws it.
+      const arrive = async (sp) => {
+        const { props, name } = asked[sp], id = `${sp} files ${did.length}`; delete asked[sp]; did.push(`the tab of ${sp} is there`);
+        W.spaces.find((s) => s.id === sp).tabs.push({ id, name }); W.panes.push({ pane: id, tab: id, mod: "file-editor" });
+        tabs[sp] = { props, id, e: new FileEditor() }; await inTab(sp, (e) => { e.init({}, cx); draw(e, say()); });
+      };
+      for (let step = 0; step < 12; step++) {
+        const sp = pick(W.spaces), who = pick(Object.keys(ways)), file = `f${step}.js`; for (const s of W.spaces) s.active = s === sp;
+        W.files.set(at(`/w/${file}`), TEXT); W.runs = []; did.push(`${who}, ${file} in ${sp.id}`);
+        // A tab that did not come for long is asked for again.
+        const late = asked[sp.id] && now - asked[sp.id].at >= 1500; if (late) again++;
+        if (!tabs[sp.id] && int(4) === 0) { button(); did.push("by the Files button"); } else { ways[who].go(null, file); wanted[sp.id].push(`/w/${file}`); }
+        await settle();
+        const made = W.runs.filter(([name]) => name === "tab.new").map(([, a]) => a);
+        assert.deepEqual(made.map((a) => [a.space, a.mod]), tabs[sp.id] || (asked[sp.id] && !late) ? [] : [[sp.id, "file-editor"]], say());
+        if (made.length) asked[sp.id] = { ...made[0], at: now };
+        for (const id of Object.keys(tabs)) await inTab(id, (e) => { draw(e, say()); });
+        now += int(8) ? 1 + int(150) : 1600;
+        if (int(3) === 0) for (const id of Object.keys(asked)) if (int(2)) await arrive(id);
+        const shut = pick(Object.keys(tabs)); // one that is closed is made again at once
+        if (shut && int(6) === 0) {
+          did.push(`the tab of ${shut} is closed`); closed++; await inTab(shut, (e) => e.close());
+          for (const s of W.spaces) s.tabs = s.tabs.filter((t) => t.id !== tabs[shut].id); W.panes = W.panes.filter((p) => p.tab !== tabs[shut].id); delete tabs[shut];
+        }
+      }
+      for (const id of Object.keys(asked)) await arrive(id);
+      for (const [id, { e }] of Object.entries(tabs)) assert.deepEqual(e.docs.map((d) => d.path).sort(), wanted[id].sort(), `the files of ${id}, ${say()}`);
+      for (const id of Object.keys(tabs)) await inTab(id, (e) => e.close());
+    }
+  } finally { Date.now = clock; }
+  assert.ok(again > 5 && closed > 5, `${again} again, ${closed} closed`);
+});
+
+test("FR13: whichever files are shown on the two sides, each side has one status bar and one bar of links, the same from file to file", async () => {
+  let two = 0, links = 0;
+  for (let seed = 1; seed <= 25; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), did = [], say = () => `seed ${seed}: ${did.join("; ")}`;
+    space(null); const names = Array.from({ length: 5 }, (_, i) => `${i}.${["js", "svg"][int(2)]}`);
+    for (const n of names) W.files.set(at(`/w/${n}`), `<svg><a href="https://${n}.example.com/">x</a></svg>\n`);
+    openWorkspaceFile({ path: `/w/${names[0]}` }); const e = await start(made().props);
+    for (let step = 0; step < 14; step++) {
+      const name = names[int(5)], aside = int(3) === 0; did.push(`${name}${aside ? " on the other side" : ""}`);
+      W.shared["file-editor.open"] = { space: "s1", tab: "t2", path: `/w/${name}`, on: null, aside, at: Date.now() + seed * 100 + step };
+      e.render(cx); await settle();
+      const shown = e.sides.map((side) => [side.k, e.doc(side) ?? null]);
+      // The picture of an SVG is there: its links stand over it.
+      for (const [, d] of shown) if (d?.path.endsWith("svg")) { d.preview = true; d.media = { asset: "x.svg", width: 9, height: 9 }; d.mediaError = null; }
+      const ids = draw(e, say()), bars = (what) => ids.filter((id) => id.startsWith(what)).sort();
+      assert.deepEqual(bars("fe-status-"), shown.map(([k]) => `fe-status-${k}`).sort(), say());
+      const linked = shown.filter(([, d]) => d?.path.endsWith("svg")).map(([k]) => `fe-source-links-${k}`).sort(); links += linked.length;
+      assert.deepEqual(bars("fe-source-links-"), linked, say());
+      if (shown.length > 1) two++;
+    }
+    await e.close();
+  }
+  assert.ok(two > 50 && links > 50, `${two} with two sides, ${links} bars of links`);
 });

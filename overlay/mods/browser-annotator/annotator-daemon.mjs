@@ -264,7 +264,7 @@ async function dispatchToAgent(terminal, prompt, screenshotPath) {
     if (!put.ok || !finalScreenshot) throw new Error(`没有发送。截图传不到 ${tm} 所在的机器，请检查连接后重试：${put.said}`);
   }
   const finalPrompt = finalScreenshot && finalScreenshot !== screenshotPath
-    ? prompt.replace(screenshotPath, finalScreenshot)
+    ? prompt.replace(screenshotPath, () => finalScreenshot)
     : prompt;
   // A shell would run the prompt line by line, page text included. agent-send.mjs looks who is there: `herdr-app ls` still
   // calls a terminal by the name of an agent that has quit. It takes the text from a file: page text has no limit, a command line has.
@@ -402,9 +402,11 @@ export async function createAnnotatorDaemon({
   async function handleSubmit(body, { skipDispatch = false } = {}) {
     const annotations = (Array.isArray(body.annotations) ? body.annotations : []).map((a, i) => normalizeAnnotation(a, i));
     const screenshotPath = body.screenshotBase64 ? saveBase64Png(capturesDir, body.screenshotBase64) : String(body.screenshotPath || "");
-    const localPath = String(body.url || "").startsWith("file://")
-      ? decodeURIComponent(String(body.url).replace(/^file:\/\//, ""))
-      : String(body.localPath || "");
+    let localPath = String(body.localPath || "");
+    if (String(body.url || "").startsWith("file://")) {
+      localPath = String(body.url).slice(7);
+      try { localPath = decodeURIComponent(localPath); } catch {} // a bare % in a name
+    }
     const prompt = buildFixPrompt({
       url: String(body.url || ""),
       localPath,

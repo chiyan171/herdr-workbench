@@ -452,6 +452,7 @@ export async function purgeLocalSession({ homeDir = os.homedir(), dataDir = "", 
       const found = findAllClaudeJsonls(homeDir, sid);
       pruneJsonlLines(path.join(claudeRoot, "history.jsonl"), (o) => String(o?.sessionId || "").trim() === sid, files);
       for (const fp of found) removePathSafe(fp.slice(0, -6), claudeRoot, files);
+      for (const fp of trashed) removePathSafe(fp.slice(0, -6), trashRoot, files);
       checkFiles();
       for (const fp of [...found, sourcePath]) removePathSafe(fp, claudeRoot, files);
       for (const fp of trashed) removePathSafe(fp, trashRoot, files);

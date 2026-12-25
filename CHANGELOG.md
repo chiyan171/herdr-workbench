@@ -29,6 +29,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Changed
 - **定时任务如实记录结果**: Each run says whether it succeeded, failed, ran out of time, waits for you, was refused a permission or was cut off, keeps its whole output, and notifies you of trouble. New tasks no longer skip permissions, and the form sets the time limit and what happens when runs overlap.
 - **Ask agent 只发给正在运行的 Agent**: You write a question and choose the agent, and are told when there is none. It no longer uses the clipboard and never pastes into a plain terminal.
+- **用量统计更快**: It reads only what was added to the transcripts: 0.1 s instead of 2.6 s for 1.3 GB.
+- **没有 ripgrep 时搜索更快**: Search in 20,000 files takes about 2 to 5 s instead of more than 20 s, where it used to run out of time.
 - **显示网页时占用更少 CPU**: A shown page or HTML preview takes about 2.4% of one core instead of about 70%, and follows at once when you switch tabs or drag a divider.
 
 ### Fixed
@@ -82,6 +84,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **彻底删除不会删错对话**: Deleting an open conversation goes by the session the agent names as it ends. After `/clear` or `/new` that is another one than the list says: nothing is deleted then, and a second question names the one that was open.
 - **挂起后恢复的是当前对话**: A suspended agent comes back with the session it names as it ends. After `/clear` or `/new` it used to come back with the conversation before that.
 - **恢复挂起的会话更快**: A resume is finished once the agent reports that it is up, about 1 to 1.5 s instead of 5.5 s. One that quits again because its session is gone is not counted as resumed, and stays in the queue.
+- **没存上的 Prompt 不会丢**: A text whose save is refused after its tab was closed is there again the next time. After failed or late saves the panel shows what is on the disk.
+- **撤回一轮改动不再把 Git LFS 文件写成指针**: This happened when the rule for the file had been taken out of `.gitattributes` later. Turns recorded before this version keep the old behaviour.
+- **挂起前先确认队列能写入**: When the list of agents to resume can't be written, no agent is ended.
+- **两次重启不再互相影响**: Two restarts at once each keep their lock, and a second click counts only for the reason you were shown.
+- **没发出的草稿认得更准**: A draft whose first line reads like a hint counts as unsent text.
+- **彻底删除会带走子 Agent 的记录**: What the subagents of an erased session wrote goes too.
+- **没有 zsh 的机器也能恢复会话**: A suspended session of such a machine opens again in a new tab.
+- **关掉的定时任务不会自己打开**: A new time does not switch on a task that you switched off. A change that can't be saved is not made, and a turn that ended while the computer slept is not reported as never started.
+- **同一个时间只运行一次定时任务**: Two schedulers at once no longer run each slot twice, and a queued run no longer goes missing.
+- **PR 评论不再漏报或重报**: One that came while the agent was busy is told afterwards, and an old one once.
+- **网页标签不再跳回旧地址**: An address given while the page host is slow is kept, a button acts once, and a closed tab leaves no page on the screen. Two tabs opened in a row each keep their page, and the page follows the sidebar and the zoom at once.
+- **`localhost:3000?tab=1` 能直接打开**: It goes over http, and so does `[::1]`.
+- **`app.js:12` 打开那一行**: Such a link beside a document was taken for an address.
+- **文件名里的反斜杠不再当成文件夹**: On macOS and Linux it is a letter of the name, in Files, Docs and Search.
+- **搜索替换的撤销不会丢**: A file that was written halfway keeps its Undo until the old text is back.
+- **长结果不再被截断**: Answers of the search and of the file service on Windows were cut at 64 or 128 KB and still counted as complete.
+- **交接时能选所有 Agent**: Only the first five were offered.
+- **标题栏打开侧边栏更可靠**: The dock opens also in a Space with only tool tabs, and closing its last tab does not take the Space along.
+- **变基继续不了时说明原因**: `Continue` names the unstaged files that hold it up.
+- **Windows 上的提交图更完整**: It has every branch, also with more than 400 of them.
+- **卸载后恢复原来的布局**: Uninstalling brings back the layout you had, and the background programs end also in a folder such as `Herdr (old)`.
 
 ## [1.2.0] - 2026-12-24
 

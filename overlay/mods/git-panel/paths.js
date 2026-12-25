@@ -2,14 +2,17 @@
 
 export const normSlash = (p) => String(p ?? "").replace(/\\/g, "/");
 
+// With / between folders and none at the end. Only in a path of Windows is a backslash not a letter of a name.
+export const slashed = (p) => (/^(?:[a-z]:|\\\\)/i.test(String(p ?? "")) ? normSlash(p) : String(p ?? "")).replace(/\/+$/, "");
+
 export function pathBase(p) {
-  const s = normSlash(p).replace(/\/+$/, "");
+  const s = slashed(p);
   const i = s.lastIndexOf("/");
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
 export function pathParent(p) {
-  const s = normSlash(p).replace(/\/+$/, "");
+  const s = slashed(p);
   const i = s.lastIndexOf("/");
   if (i < 0) return "";
   if (i === 0) return "/";

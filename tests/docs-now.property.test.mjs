@@ -2,7 +2,7 @@
 // The box is this machine through a fake `hc` that cuts output at 8 MB and still exits 0, as the real one does.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { registerHooks } from "node:module";
@@ -11,7 +11,9 @@ import path from "node:path";
 import { after, afterEach, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
+const rnd = (seed) => { const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)]; return { r, int, pick, some: (n, f) => Array.from({ length: n }, (_, i) => f(i)) }; };
 const posix = { skip: process.platform === "win32" && "POSIX fake hc" };
 const mods = new URL("../overlay/mods/", import.meta.url);
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "docs-now-")));
@@ -69,7 +71,7 @@ while [ "$1" != "--" ]; do shift; done; shift
   daemon = spawn(process.execPath, [fileURLToPath(new URL("docview/docview-daemon.mjs", mods)), `${root}/daemon.json`, root], { stdio: "ignore", env: { ...env, DOCVIEW_NO_NATIVE: "1" } });
   for (let i = 0; i < 200 && !fs.existsSync(`${root}/daemon.json`); i++) await sleep(50);
 });
-after(() => { daemon.kill("SIGTERM"); fs.rmSync(tmp, { recursive: true, force: true }); });
+after(() => { daemon.kill("SIGKILL"); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 function zip(files) {
   const parts = [], list = []; let at = 0;
@@ -107,8 +109,8 @@ async function until(e, want, ms = 8000) {
   assert.fail(`the preview shows ${JSON.stringify(shown(e.doc()))}, not ${want}`);
 }
 
-const ask = async (ep, body) => {
-  const { port, token } = JSON.parse(fs.readFileSync(`${root}/daemon.json`, "utf8"));
+const ask = async (ep, body, at = root) => {
+  const { port, token } = JSON.parse(fs.readFileSync(`${at}/daemon.json`, "utf8"));
   const r = await fetch(`http://127.0.0.1:${port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-docview-token": token }, body: JSON.stringify(body) });
   return { ok: r.ok, ...(await r.json()) };
 };
@@ -294,6 +296,45 @@ test("DN9: an RTF shows its accents, its Chinese and its paragraphs", async () =
   for (const odd of [String.raw`{\rtf1 a\u-70000 b}`, String.raw`{\rtf1 a\bin-5 b}`, String.raw`{\rtf1\uc-1 a\u20013 b}`, "}}{\\rtf1 a", "{\\rtf1 a\\", "{\\rtf1 a\\'z"]) assert.match((await rtf(odd))[0], /^a/, odd);
 });
 
+test("DN10: an RTF of any mix of code pages, stand-ins, line ends and hidden groups shows its text and nothing else", async () => {
+  // The letters of each code page and the bytes they are written with.
+  const PAGES = [[0, "windows-1252"], [204, "windows-1251"], [238, "windows-1250"], [161, "windows-1253"], [134, "gbk"], [128, "shift_jis"], [136, "big5"], [129, "euc-kr"]].map(([charset, name]) => {
+    const list = [], known = new TextDecoder(name, { fatal: true });
+    for (let a = 0x80; a < 0x100; a++) for (const bytes of ["windows"].some((w) => name.startsWith(w)) ? [[a]] : Array.from({ length: 0xbf }, (_, i) => [a, 0x40 + i])) try { const c = known.decode(Uint8Array.from(bytes)); if (/^\p{L}$/u.test(c)) list.push([c, bytes]); } catch {}
+    return { charset, list };
+  });
+  const hex = (b) => `\\'${b.toString(16).padStart(2, "0")}`;
+  for (let seed = 1; seed <= 60; seed++) {
+    const g = rnd(seed), eol = () => g.pick(["", "", "", "\n", "\r\n"]), want = [];
+    let code = `{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl${PAGES.map((p, i) => `{\\f${i}\\fnil\\fcharset${p.charset} Font${i};}`).join(eol())}}${eol()}`;
+    for (let n = 2 + g.int(6); n; n--) {
+      let line = "";
+      const run = g.some(1 + g.int(7), () => g.pick([
+        () => { const i = g.int(PAGES.length), cs = g.some(1 + g.int(6), () => g.pick(PAGES[i].list)); line += cs.map((c) => c[0]).join(""); return `\\f${i} ${cs.map(([, bytes]) => (bytes.some((b) => b < 0x80) || g.int(3) ? bytes.map(hex).join("") : String.fromCharCode(...bytes))).join("")}${eol()}`; },
+        () => { const w = g.pick(["plain", "Words", "x9"]); line += w; return `\\b0 ${w}${eol()}`; },
+        () => { const uc = g.int(4), c = g.pick(["中", "é", "😀", "ż", "한"]); line += c; return `{\\uc${uc}${[...Array(c.length).keys()].map((i) => { const u = c.charCodeAt(i); return `\\u${g.int(2) || u < 32768 ? u : u - 65536}${uc ? g.some(uc, () => g.pick([hex(0xd6), "?"])).join("").replace(/^(?=\?)/, "") : " "}`; }).join("")}}`; },
+        () => { line += "{x}"; return "\\{x\\}"; },
+        () => g.pick(["{\\pict\\pngblip 89504e47}", "{\\*\\generator Riched20 10.0;}", "{\\header Top\\par}", "{\\footer {\\b 7}}", "{\\info{\\author Me}}", `{\\pict\\bin5 }{\\'}}`]),
+      ])()).join("");
+      if (!line) continue;
+      want.push(line); code += run + g.pick(["\\par ", "\\par\n", "\\line ", "\\\n", "\\\r\n", "\\par\\par\\pard "]);
+    }
+    const file = `${tmp}/r${seed}.rtf`;
+    fs.writeFileSync(file, `${code}}`, "latin1");
+    assert.deepEqual((await ask("/fast", { path: file })).text.split("\n\n"), want.length ? want : ["(Empty RTF document)"], `seed ${seed}`);
+  }
+});
+
+test("DN11: a long RTF takes time that grows with its length only", async () => {
+  for (let seed = 1; seed <= 3; seed++) {
+    const g = rnd(seed), piece = g.some(40, () => g.pick(["\\b ", "\\b0 word ", "\\par\n", "\\'e9", "\\u233?", "{\\i x}"])).join(""), file = `${tmp}/long${seed}.rtf`;
+    fs.writeFileSync(file, `{\\rtf1 ${piece.repeat(Math.ceil(4e6 / piece.length))}}`, "latin1");
+    const r = await Promise.race([ask("/fast", { path: file }).catch(() => null), sleep(6000)]);
+    assert.ok(r, `seed ${seed}: 4 MB take over 6 s`);
+    assert.ok(r.text.length > 1000, `seed ${seed}`);
+  }
+});
+
 test("find in a web page the editor shows opens the page's own find bar", posix, async () => {
   const asked = [], file = `${tmp}/page.html`, dir = `${tmp}/app/data/web-viewer`;
   const v = Number(/DAEMON_VERSION = (\d+)/.exec(fs.readFileSync(new URL("../overlay/mods/web-viewer/native/herdr-webview.swift", import.meta.url), "utf8"))[1]);
@@ -314,4 +355,222 @@ test("find in a web page the editor shows opens the page's own find bar", posix,
     for (let i = 0; i < 80 && !asked.length; i++) await sleep(25);
     assert.deepEqual(asked, [{ tabId: d.wvTabId, action: "find" }]);
   } finally { host.close(); host.closeAllConnections(); }
+});
+
+test("DN12: whatever happens to the files, here and on the box, the pane soon shows what is in the one in front, on the sheet it was on", posix, async () => {
+  for (let seed = 1; seed <= 3; seed++) {
+    const g = rnd(seed), did = [], now = {}, say = () => `seed ${seed}: ${did.join("; ")}`;
+    const docs = [["here", null], ["box", "box"], ["here too", null]].map(([n, on]) => ({ file: `${tmp}/walk ${seed} ${n}.xlsx`, on }));
+    // What a file holds: its sheets by name, in any order, or nothing when it is gone.
+    const write = (d) => { const names = ["Main", ...["A", "B"].filter(() => g.int(2))].sort(() => g.r() - 0.5); now[d.file] = Object.fromEntries(names.map((n) => [n, `${n} ${did.length} ${g.int(1e6)}`])); };
+    const save = (d) => { const bytes = book(now[d.file]); if (g.int(2)) { fs.writeFileSync(`${d.file}.tmp`, bytes); fs.renameSync(`${d.file}.tmp`, d.file); return "saved by a rename"; } fs.writeFileSync(d.file, bytes); return "saved"; };
+    for (const d of docs) { write(d); save(d); }
+    let front = docs[0];
+    const { e } = await open(front.file, front.on);
+    const wants = () => (now[front.file] ? now[front.file].Main : null);
+    const settled = async () => {
+      let got;
+      for (const end = Date.now() + 6000; Date.now() < end; await sleep(15)) {
+        const p = e.doc().dv?.preview; got = p?.state === "error" ? null : shown(e.doc());
+        if (p?.state === "ready" && wants() && !String(got).startsWith("Main")) { const at = p.sheets.findIndex((s) => s.name === "Main"); if (at >= 0 && did.length < 2) e.selectDocViewSheet(e.doc(), at, cx); }
+        if (p?.state !== "loading" && got === wants()) return;
+        e.poll(cx);
+      }
+      assert.fail(`shows ${JSON.stringify(got)}, not ${JSON.stringify(wants())}, ${say()}`);
+    };
+    did.push("open"); await settled();
+    e.selectDocViewSheet(e.doc(), e.doc().dv.preview.sheets.findIndex((s) => s.name === "Main"), cx);
+    for (let step = 0; step < 9; step++) {
+      const d = g.pick(docs), was = front, there = now[front.file];
+      did.push(g.pick([
+        () => { write(d); return `${path.basename(d.file)} ${save(d)}`; },
+        () => { write(front); return `the front one ${save(front)}`; },
+        () => { now[front.file] = null; fs.rmSync(front.file, { force: true }); return "the front one removed"; },
+        () => { front = d; e.load({ path: d.file, on: d.on }, cx); return `to ${path.basename(d.file)}`; },
+      ])());
+      // A file opened anew, or back after it was gone, may begin at its first sheet: the test goes to Main itself. After a mere change the pane stays on Main.
+      if (front !== was || !there) for (const end = Date.now() + 6000; Date.now() < end; await sleep(15)) { e.poll(cx); const p = e.doc().dv?.preview; if (p?.state === "ready" && wants() && p.sheets[p.sheet]?.name !== "Main" && Object.values(now[front.file]).includes(shown(e.doc()))) e.selectDocViewSheet(e.doc(), p.sheets.findIndex((s) => s.name === "Main"), cx); if ((p?.state === "error" ? null : shown(e.doc())) === wants() && p?.state !== "loading") break; }
+      await settled();
+    }
+    panes.splice(panes.indexOf(e), 1); await e.close();
+  }
+});
+
+test("DN13: a document, a picture and a text of any size come whole from the box, and one that fits a call costs one call", posix, async () => {
+  // All is 32 times smaller than it is, so that it is quick: the limit of a call, and what the programs take for it. DN5 to DN8 have the real sizes.
+  const limit = 8 * 1024 * 1024 / 32, less = `${tmp}/less`, hc2 = `${less}/.local/bin/hc`, real = W.exec; fs.mkdirSync(path.dirname(hc2), { recursive: true });
+  fs.writeFileSync(hc2, fs.readFileSync(hc, "utf8").replace("head -c 8388608", `head -c ${limit}`), { mode: 0o755 });
+  fs.writeFileSync(`${less}/small.mjs`, `import { registerHooks } from "node:module";
+    registerHooks({ load(url, ctx, next) { const r = next(url, ctx); return /\\/(hc-stream|docview-daemon)\\.mjs$/.test(url) ? { ...r, source: String(r.source).replace("const PIECE = 2 * 1024 * 1024;", "const PIECE = 131072;").replace(/800000(?=[01]\\b)/g, "25000") } : r; } });`);
+  const env2 = { ...env, HOME: less, USERPROFILE: less, HERDR_HC_BIN: hc2, PATH: `${path.dirname(hc2)}${path.delimiter}${process.env.PATH}`, NODE_OPTIONS: `--import=${less}/small.mjs`, DOCVIEW_NO_NATIVE: "1" };
+  W.exec = (cmd, args, { on } = {}) => new Promise((done) => execFile(on ? hc2 : cmd, on ? ["exec", "--on", on, "--", cmd, ...args] : args, { env: env2 }, (e, stdout, stderr) => done({ code: e ? (typeof e.code === "number" ? e.code : 127) : 0, stdout, stderr })));
+  const daemon2 = spawn(process.execPath, [fileURLToPath(new URL("docview/docview-daemon.mjs", mods)), `${less}/daemon.json`, less], { stdio: "ignore", env: env2 });
+  try {
+    for (let i = 0; i < 200 && !fs.existsSync(`${less}/daemon.json`); i++) await sleep(50);
+    for (let seed = 1; seed <= 3; seed++) {
+      const g = rnd(seed), size = [g.int(5000), limit + 1 + g.int(3), limit + g.int(1e5)][seed % 3], name = `${tmp}/${g.pick(["a b", "中文", "it's $(x)", "-n"])} ${seed}`;
+      const bytes = randomBytes(size), doc = `${name}.${g.pick(["docx", "pdf"])}`; fs.writeFileSync(doc, bytes);
+      const from = calls(), got = await ask("/fetch", { path: doc, on: "box", fresh: true }, less);
+      assert.ok(got.ok && fs.readFileSync(got.local).equals(bytes), `seed ${seed}, a document of ${size} bytes: ${got.error ?? `${fs.statSync(got.local).size} came`}`);
+      if (size < 2.4e5) assert.equal(calls() - from, 1, `seed ${seed}: calls for ${size} bytes`);
+      const line = `${g.pick(["一行", "x", "😀"])},${g.int(1e9)}\n`, words = line.repeat(Math.ceil((size + 1) / Buffer.byteLength(line))), text = `${name}.csv`; fs.writeFileSync(text, words);
+      const read = await previews.readLargeText(text, "box");
+      assert.ok(read === words, `seed ${seed}: ${read.length} of ${words.length} letters came`);
+      const side = 1 + Math.floor(Math.sqrt(size / 3)), pic = `${name}.png`; fs.writeFileSync(pic, png(side));
+      const media = await previews.readMedia(pic, "box", "image", await previews.stamp(pic, "box"), null, 1);
+      assert.deepEqual([media.width, media.height], [side, side], `seed ${seed}`);
+    }
+  } finally { W.exec = real; daemon2.kill("SIGKILL"); }
+});
+
+test("DN20: a picture of a page or a diagram whose size was cut in the writing is made again, and one that is whole is not", posix, async () => {
+  const state = `${W.app}/data/file-editor-preview/html-daemon.json`; let made = [], damaged = 0;
+  const maker = http.createServer(async (req, res) => {
+    let body = ""; for await (const part of req) body += part;
+    if (req.url === "/health") return res.end("{}");
+    const { outPath, code } = JSON.parse(body), key = outPath ?? code; made.push(key);
+    const side = key.length, size = { width: side * 2, height: side + 900, displayWidth: side, displayHeight: side + 450 }, file = outPath ?? `${W.app}/data/file-editor-preview/mermaid-cache/${createHash("sha256").update(`v1\0${0}\0${code}`).digest("hex").slice(0, 32)}.png`;
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, "picture");
+    if (code) fs.writeFileSync(file.replace(/png$/, "json"), JSON.stringify(size));
+    res.end(JSON.stringify({ ok: true, ...(code ? { file } : {}), ...size }));
+  }).listen(0, "127.0.0.1");
+  await new Promise((r) => maker.once("listening", r));
+  fs.mkdirSync(path.dirname(state), { recursive: true }); fs.writeFileSync(state, JSON.stringify({ v: 3, host: "127.0.0.1", port: maker.address().port, token: "x" }));
+  try {
+    for (let seed = 1; seed <= 60; seed++) {
+      const g = rnd(seed), page = seed % 2 === 0, file = `${tmp}/page ${seed}.html`; fs.writeFileSync(file, "<p>x".repeat(1 + g.int(50)));
+      const show = async () => { const { cached, ...p } = page ? await previews.readTextPreview("html", file, null, "") : await previews.renderMermaidDiagram(`graph TD; a${seed}-->b`); return p; };
+      made = []; const first = await show(); assert.equal(made.length, 1, `seed ${seed}`); assert.ok(first.width > 0 && first.height > 0);
+      assert.deepEqual(await show(), first, `seed ${seed}`); assert.equal(made.length, 1, `made again for nothing, seed ${seed}`);
+      const meta = `${W.app}/${first.asset}`.replace(/\.\w+$/, ".json"), text = fs.readFileSync(meta, "utf8"), cut = g.int(text.length); fs.writeFileSync(meta, text.slice(0, cut)); damaged++;
+      assert.deepEqual(await show(), first, `seed ${seed}, a ${page ? "page" : "diagram"}, cut at ${cut}`); assert.equal(made.length, 2, `seed ${seed}`);
+    }
+  } finally { maker.close(); maker.closeAllConnections(); }
+  assert.equal(damaged, 60);
+});
+
+test("DN14: a long CSV of any shape is read in short stretches, and each page shows the rows of the file", posix, async () => {
+  for (let seed = 1; seed <= 2; seed++) {
+    const g = rnd(seed), sep = g.pick([",", ";", "\t"]), eol = g.pick(["\n", "\r\n"]), columns = 1 + g.int(6), rows = 20000 + g.int(20000);
+    const cell = () => g.pick(["x", "中文", "1.5", `a${sep}b`, 'say "hi"', "two\nlines", "", "a long cell ".repeat(8)]), table = g.some(rows, () => g.some(columns + 1, cell));
+    const quote = (v) => (new RegExp(`[${sep}"\\n]`).test(v) || g.int(9) === 0 ? `"${v.replaceAll('"', '""')}"` : v);
+    const file = `${tmp}/shape${seed}.csv`; fs.writeFileSync(file, table.map((r) => r.map(quote).join(sep)).join(eol));
+    const { e } = await open(file, "box"), d = e.doc(), slept = cx.sleep; let pauses = 0;
+    cx.sleep = (ms) => { if (ms === 0) pauses++; return slept(ms); };
+    try {
+      const loaded = async (page) => { for (const end = Date.now() + 20000; d.csv?.page !== page && Date.now() < end;) await sleep(5); assert.equal(d.csv?.page, page, `seed ${seed}: ${d.error ?? "still loading"}`); };
+      await loaded(0);
+      const length = fs.readFileSync(file, "utf8").length;
+      assert.ok(pauses >= length / 250000 - 1, `seed ${seed}: ${pauses} pauses in ${length} letters`);
+      assert.deepEqual([d.csv.rowCount, d.csv.columns], [rows, columns + 1], `seed ${seed}`);
+      const page = 1 + g.int(4); for (let i = 1; i <= page; i++) { e.previewPage(d, 1, cx); await loaded(i); }
+      const at = page * previews.CSV_ROWS; assert.deepEqual(d.csv.rows.slice(0, 5).map((r) => r.cells.map((c) => c.display.replace(/\s+/g, " ").slice(0, 20))), table.slice(at, at + 5).map((r) => r.map((v) => v.replace(/\s+/g, " ").slice(0, 20))), `seed ${seed}, page ${page}`);
+    } finally { cx.sleep = slept; }
+  }
+});
+
+test("DN15: a request in any pieces, whole or damaged, gets its answer, and the daemon goes on", async () => {
+  const st = JSON.parse(fs.readFileSync(`${root}/daemon.json`, "utf8")), file = `${tmp}/名字 é😀.xlsx`; fs.writeFileSync(file, book({ One: "one" }));
+  const send = (parts) => new Promise((done) => {
+    const req = http.request({ host: "127.0.0.1", port: st.port, path: "/open", method: "POST", headers: { "Content-Type": "application/json", "x-docview-token": st.token } }, async (res) => { let t = ""; res.setEncoding("utf8"); for await (const c of res) t += c; done({ status: res.statusCode, ...JSON.parse(t) }); });
+    req.on("error", (e) => done({ status: 0, error: e.code }));
+    (async () => { for (const p of parts) { if (!req.destroyed) req.write(p); await sleep(0); } req.end(); })();
+  });
+  for (let seed = 1; seed <= 40; seed++) {
+    const g = rnd(seed), good = Buffer.from(JSON.stringify({ path: file, sheetIdx: 0 })), kind = g.pick(["whole", "whole", "cut", "noise", "list"]);
+    const body = kind === "whole" ? good : kind === "cut" ? good.subarray(0, 1 + g.int(good.length - 1)) : kind === "noise" ? randomBytes(1 + g.int(300)) : Buffer.from("[1]");
+    const parts = []; for (let at = 0; at < body.length;) { const n = 1 + g.int(g.pick([2, 40])); parts.push(body.subarray(at, at + n)); at += n; }
+    const got = await send(parts);
+    if (kind === "whole") assert.deepEqual([got.status, got.loaded?.[0]?.rows[0][0].text], [200, "one"], `seed ${seed}: ${got.error}`);
+    else assert.equal(got.status, 400, `seed ${seed}, ${kind}: ${got.error}`);
+  }
+  assert.equal(JSON.parse(fs.readFileSync(`${root}/daemon.json`, "utf8")).port, st.port);
+  assert.ok((await ask("/open", { path: file, sheetIdx: 0 })).ok);
+});
+
+test("DN16: pictures that need a conversion, asked for by several at once, are each shown whole", { skip: process.platform !== "darwin" && "sips" }, async () => {
+  for (let seed = 1; seed <= 3; seed++) {
+    const g = rnd(seed), pics = g.some(3, (i) => ({ file: `${tmp}/shot${seed}-${i}.tiff`, side: 20 + g.int(300) }));
+    for (const p of pics) { fs.writeFileSync(`${p.file}.png`, png(p.side)); await new Promise((done, fail) => execFile("sips", ["-s", "format", "tiff", `${p.file}.png`, "--out", p.file], (e) => (e ? fail(e) : done()))); }
+    const asks = g.some(9, () => g.pick(pics));
+    for (const [i, got] of (await Promise.all(asks.map((a) => ask("/open", { path: a.file, page: 1 + g.int(3), sheetIdx: g.int(3) })))).entries()) {
+      assert.ok(got.ok && !got.error, `seed ${seed}: ${got.error}`);
+      assert.deepEqual([got.width, got.height, fs.readFileSync(got.path).subarray(1, 4).toString()], [asks[i].side, asks[i].side, "PNG"], `seed ${seed}`);
+    }
+    assert.deepEqual(fs.readdirSync(`${root}/cache`).filter((f) => f.includes(".tmp.")), [], `seed ${seed}`);
+  }
+});
+
+test("DN17: waiting for the document daemon starts no program for the time that passes", posix, async () => {
+  const state = JSON.parse(fs.readFileSync(`${root}/daemon.json`, "utf8")), real = W.exec, app = W.app, file = `${tmp}/slow start.xlsx`, seen = [];
+  fs.writeFileSync(file, book({ One: "one" }));
+  try {
+    for (let seed = 1; seed <= 4; seed++) {
+      const g = rnd(seed), wait = [0, 5, 20, 45][seed - 1] + g.int(5); let naps = 0, started = 0;
+      W.app = `${tmp}/app ${seed}`; W.shared = {}; fs.mkdirSync(`${W.app}/data/docview`, { recursive: true });
+      const at = `${W.app}/data/docview/daemon.json`;
+      // The daemon is up after `wait` pauses: it is the one of these tests.
+      W.exec = async (cmd, args, o) => { started++; const line = [cmd, ...args].join(" "); if (line.includes("boot.lock")) return { code: 0, stdout: "", stderr: "" }; return real(cmd, args, o); };
+      const nap = async (ms) => { if (ms <= 100 && ++naps >= wait && !fs.existsSync(at)) fs.writeFileSync(at, JSON.stringify(state)); await new Promise((r) => { const t = setTimeout(r, ms > 100 ? ms : 0); if (ms > 100) t.unref(); }); }; // a limit nobody reached must not hold the process
+      const engine = await import(`${new URL("file-editor/docview-engine.js", mods).href}?start=${seed}`);
+      let got = null; await engine.loadPreview({ path: file, on: null }, { alive: () => true, fresh: true, sleep: nap, update: (next) => { got = next; } });
+      assert.equal(got?.loaded?.[0]?.rows[0][0].text, "one", `seed ${seed}: ${got?.message}`);
+      seen.push([wait, started]);
+    }
+  } finally { W.exec = real; W.app = app; W.shared = {}; }
+  assert.ok(Math.max(...seen.map((s) => s[1])) - Math.min(...seen.map((s) => s[1])) <= 4, `pauses and programs: ${JSON.stringify(seen)}`);
+});
+
+test("DN18: whatever the office converter does — answer, refuse, die, or close its ear — each old workbook is shown, the daemon lives, and the converter is neither started for ever nor kept for ever", { skip: process.platform === "win32" && "POSIX programs" }, async () => {
+  // One converter that works, over more workbooks than one may convert; others that fail more and more often.
+  await Promise.all([["fine", 100], ["mixed", 24], ["dies", 24]].map(async ([kind, count], seed) => {
+    const g = rnd(seed + 1), base = `${tmp}/office ${kind}`, home = `${base}/data/docview`, log = `${base}/log`, lib = `${base}/lib`;
+    for (const d of [home, lib, `${base}/data/herdr-workbench`]) fs.mkdirSync(d, { recursive: true });
+    const program = (at, text) => fs.writeFileSync(at, `#!${process.execPath}\nconst fs = require("fs"), path = require("path"), page = (f) => "<html><body><table><tr><td>" + fs.readFileSync(f, "utf8").split(" ")[0] + "</td></tr></table></body></html>", log = (s) => fs.appendFileSync(${JSON.stringify(log)}, s + "\\n");\n${text}`, { mode: 0o755 });
+    program(`${lib}/soffice`, `const a = process.argv.slice(2), out = a[a.indexOf("--outdir") + 1], f = a.at(-1); log("slow"); fs.writeFileSync(path.join(out, path.basename(f).replace(/\\.\\w+$/, "") + "." + a[a.indexOf("--convert-to") + 1].split(":")[0]), page(f));`);
+    program(`${home}/herdr-loconvert`, `log("start " + process.pid); process.on("exit", () => log("end " + process.pid)); process.stdout.write('{"ready":true}\\n'); let buf = "";
+process.stdin.on("data", (c) => { buf += c; let i; while ((i = buf.indexOf("\\n")) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); if (m.op === "quit") process.exit(0);
+  const text = fs.readFileSync(m.input, "utf8"), say = (ok) => process.stdout.write(JSON.stringify({ id: m.id, ok }) + "\\n");
+  if (/dies$/.test(text)) process.exit(1); if (/refuses$/.test(text)) { say(false); continue; }
+  fs.writeFileSync(m.out, m.format === "html" ? page(m.input) : "x"); log("made " + process.pid); say(true);
+  if (/deaf$/.test(text)) { process.stdin.destroy(); fs.closeSync(0); setTimeout(() => process.exit(1), 300); } } });
+process.stdin.on("end", () => process.exit(0));`);
+    fs.writeFileSync(`${lib}/libsofficeapp.so`, ""); fs.writeFileSync(`${base}/data/herdr-workbench/runtime-env.json`, JSON.stringify({ soffice: `${lib}/soffice` }));
+    const p = spawn(process.execPath, [fileURLToPath(new URL("docview/docview-daemon.mjs", mods)), `${home}/daemon.json`, home], { stdio: "ignore", env: { ...env, DOCVIEW_NO_NATIVE: "1" } });
+    try {
+      for (let i = 0; i < 200 && !fs.existsSync(`${home}/daemon.json`); i++) await sleep(25);
+      const { port, token } = JSON.parse(fs.readFileSync(`${home}/daemon.json`, "utf8")), did = [];
+      const get = (file) => fetch(`http://127.0.0.1:${port}/open`, { method: "POST", headers: { "Content-Type": "application/json", "x-docview-token": token }, body: JSON.stringify({ path: file }) }).then((r) => r.json(), (e) => ({ error: `no answer: ${e.cause?.code ?? e.message}` }));
+      for (let i = 0; i < count;) {
+        const some = Array.from({ length: Math.min(count - i, 1 + g.int(3)) }, () => { const how = kind === "fine" ? "fine" : g.pick(kind === "dies" ? ["dies", "dies", "deaf"] : ["fine", "fine", "refuses", "dies", "deaf"]), file = `${base}/book ${i}.xls`; fs.writeFileSync(file, `words${i++} ${how}`); did.push(how); return { file, text: `words${i - 1}` }; });
+        for (const [n, got] of (await Promise.all(some.map((s) => get(s.file)))).entries()) assert.equal(got.loaded?.[0]?.rows[0][0].text, some[n].text, `seed ${seed + 1}, ${kind}: ${got.error}, after ${did.join(" ")}`);
+        if (g.int(4) === 0) await sleep(15);
+      }
+      const lines = fs.readFileSync(log, "utf8").trim().split("\n"), starts = lines.filter((l) => l.startsWith("start")), made = Object.groupBy(lines.filter((l) => l.startsWith("made")), (l) => l);
+      assert.equal(p.exitCode, null, `${kind}: the daemon ended`);
+      if (kind === "fine") {
+        assert.ok(starts.length >= 2, "a new converter takes over");
+        const turns = lines.filter((l) => /^(start|end) /.test(l)); turns.forEach((l, i) => assert.equal(l, i % 2 ? turns[i - 1].replace("start", "end") : l.replace("end", "start"), `two converters at once: ${turns.join(", ")}`)); assert.ok(lines.filter((l) => l === "slow").length < 20, "most go the fast way"); }
+      else assert.ok(starts.length <= 3, `${kind}: started ${starts.length} times for ${did.join(" ")}`);
+      for (const l of Object.values(made)) assert.ok(l.length <= 90, `${kind}: one converter made ${l.length}`);
+    } finally { p.kill("SIGKILL"); }
+  }));
+});
+
+test("DN19: what is kept of a document is never taken for another version of it, nor believed when a crash cut it", async () => {
+  let cut = 0;
+  for (let seed = 1; seed <= 10; seed++) {
+    const g = rnd(seed), file = `${tmp}/kept ${seed}.xlsx`, sec = 1700000000 + g.int(1e6), word = () => String(1000 + g.int(9000)), did = []; let now;
+    // Each version has the same size, and is written within the same second.
+    const write = (ms) => { now = [word(), word(), word()]; fs.writeFileSync(file, book({ One: now[0], Two: now[1], Three: now[2] })); fs.utimesSync(file, sec, sec + ms / 1000); did.push(`version ${now} at ${ms} ms`); };
+    let ms = g.int(100); write(ms);
+    for (let step = 0; step < 6; step++) {
+      const what = g.pick(["write", "cut", "look", "look"]);
+      if (what === "write") write(ms += 1 + g.int(150));
+      if (what === "cut") { await sleep(30); for (const f of fs.readdirSync(`${root}/cache`).filter((f) => f.endsWith(".json") && g.int(3))) { const at = `${root}/cache/${f}`, text = fs.readFileSync(at); fs.writeFileSync(at, text.subarray(0, g.int(text.length))); cut++; } did.push("cut"); }
+      const i = g.int(3), got = await ask("/open", { path: file, sheetIdx: i }); did.push(`sheet ${i}`);
+      assert.equal(got.loaded?.[i]?.rows[0][0].text, now[i], `seed ${seed}: ${got.error}, after ${did.join(", ")}`);
+    }
+  }
+  assert.ok(cut > 10, `${cut} cut`);
 });

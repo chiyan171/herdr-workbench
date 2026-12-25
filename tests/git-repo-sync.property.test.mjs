@@ -21,6 +21,7 @@ import {
   inspectSyncTarget,
   sanitizeSecret,
 } from "../overlay/mods/git-panel/repo-sync.mjs";
+import { mulberry32 } from "./fuzz-rng.mjs";
 import { certificate } from "./tls.mjs";
 
 function gitSync(cwd, args) {
@@ -315,4 +316,22 @@ test("RS5: pr-view wires masked token input, multi-profile switcher, folder pick
   assert.ok(src.includes("switchProfile(ctx, p.id, cx)"), "Multi-profile quick switcher must be wired");
   assert.ok(src.includes("pickSyncParentDir(cx)"), "Native folder picker must be wired");
   assert.ok(src.includes('run("space.new", { folder: res.targetDir, focus: true })'), "Post-sync open-as-Space must be wired");
+});
+
+test("RS6: for a clone git itself gives the token to the account's server and nobody else, and to no server in a header", async () => {
+  const fill = (env, address) => new Promise((done) => {
+    const { protocol, host } = new URL(address), child = spawn("git", ["credential", "fill"], { env: { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ASKPASS: "true" }, stdio: ["pipe", "pipe", "ignore"] });
+    let out = "";
+    child.stdout.on("data", (b) => { out += b; });
+    child.on("close", () => done(/^password=(.*)$/m.exec(out)?.[1] || ""));
+    child.stdin.end(`protocol=${protocol.slice(0, -1)}\nhost=${host}\n\n`);
+  });
+  await Promise.all([...Array(14)].map(async (_, seed) => {
+    const r = mulberry32(seed + 1), of = (list) => list[Math.floor(r() * list.length)], provider = of(["github", "gitlab"]), servers = [`${provider}.com`, "forge.corp", "forge.corp:8443", "evil.test"];
+    const host = of(servers), to = r() < 0.6 ? host : of(servers), asked = r() < 0.5 ? to : of(servers), token = `tok'"$x-${seed}`, env = buildGitAuthEnv({ provider, host, token, cloneUrl: `https://${to}/a/b.git` });
+    const said = `seed ${seed + 1}: account of ${host}, clone from ${to}, git asks ${asked}`;
+    assert.equal(await fill(env, `https://${asked}/a/b.git`), host === to && to === asked ? token : "", said);
+    // git sends a header on to wherever it is redirected.
+    for (const [k, v] of Object.entries(env)) if (/^GIT_CONFIG_KEY/.test(k)) assert.doesNotMatch(v, /extraheader/i, said);
+  }));
 });

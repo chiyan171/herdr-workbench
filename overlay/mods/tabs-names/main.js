@@ -296,6 +296,11 @@ export default class Tabs extends View {
       if (pane) run("pane.focus", { pane: pane.pane });
       else run("tab.select", { id: dec.tabId });
     } else if (dec.action === "create") {
+      if (kind === "editor") { // said to all that open a file, and heard from them: one Files tab a space
+        const pending = `herdr.pendingFilesWorkspace.${space.id}`;
+        if (Date.now() - (shared(pending) ?? 0) < 1500) return;
+        setShared(pending, Date.now());
+      }
       this.pendingTools.set(pendingKey, { space: space.id, kind, key: dec.key, name: dec.name, before: dec.before, at: Date.now() });
       run("tab.new", { name: dec.name, space: space.id, mod: dec.mod, props: dec.props });
     }
@@ -323,16 +328,9 @@ export default class Tabs extends View {
       if (!this._closingWideTabs) this._closingWideTabs = new Set();
       if (this._closingWideTabs.has(wideTabId)) return;
       this._closingWideTabs.add(wideTabId);
-      const spId = space.id;
       cx.spawn(async (cx2) => {
         try {
-          run("tab.new", { space: spId });
-          for (let i = 0; i < 15; i++) {
-            await cx2.sleep(60);
-            const spNow = spaces().find(p => p.id === spId);
-            if ((spNow?.tabs ?? []).some(t => t.id !== wideTabId)) break;
-          }
-          run("tab.close", { id: wideTabId });
+          await this.closeAfterNew(space, wideTabId, cx2);
           cx2.notify();
         } finally {
           this._closingWideTabs.delete(wideTabId);
@@ -341,6 +339,18 @@ export default class Tabs extends View {
       return;
     }
     run("tab.close", { id: wideTabId });
+  }
+
+  // Closes a tab once a new terminal is there: a space goes with its last tab. Without one the tab stays.
+  async closeAfterNew(space, tabId, cx) {
+    const before = new Set(space.tabs.map(t => t.id));
+    run("tab.new", { space: space.id });
+    for (let i = 0; i < 80; i++) {
+      await cx.sleep(60);
+      if (!spaces().find(p => p.id === space.id)?.tabs?.some(t => !before.has(t.id))) continue;
+      run("tab.close", { id: tabId });
+      return;
+    }
   }
 
   dockToolToSidebar(kind, cx) {
@@ -357,26 +367,17 @@ export default class Tabs extends View {
     const wideTabId = tabTools.findToolTab(kind, space, panesByTab, shared("herdr.fileTabs"), shared("herdr.toolTabs"));
     this._dockingUntil = Date.now() + 800;
     if (wideTabId) {
-      const last = this.lastReturnTab.get(space.id) ?? null;
-      const back = (last && last !== wideTabId && (space.tabs ?? []).some(t => t.id === last))
-        ? last
-        : ((space.tabs ?? []).find(t => t.id !== wideTabId)?.id ?? null);
-      if ((space.tabs ?? []).length <= 1) {
-        const spId = space.id;
+      const back = tabTools.findWorkingTab({ space, excludeId: wideTabId, lastReturnTab: this.lastReturnTab.get(space.id), panesByTab, fileTabs: shared("herdr.fileTabs"), toolTabs: shared("herdr.toolTabs") });
+      // The dock can't show beside another module's tab either.
+      if (!back) {
         cx.spawn(async (cx) => {
-          run("tab.new", { space: spId });
-          for (let i = 0; i < 15; i++) {
-            await cx.sleep(60);
-            const spNow = spaces().find(p => p.id === spId);
-            if ((spNow?.tabs ?? []).some(t => t.id !== wideTabId)) break;
-          }
-          run("tab.close", { id: wideTabId });
+          await this.closeAfterNew(space, wideTabId, cx);
           this.openDockPanel(panelSlot, cx);
           cx.notify();
         });
         return;
       }
-      if (back && selectedTabId === wideTabId) run("tab.select", { id: back });
+      if (selectedTabId === wideTabId) run("tab.select", { id: back });
       run("tab.close", { id: wideTabId });
     }
     this.openDockPanel(panelSlot, cx);
@@ -476,6 +477,7 @@ export default class Tabs extends View {
       // 3A Strict 5-module mutex: exit the active wide module cleanly back to working terminal, then open target sidebar.
       this._dockingUntil = Date.now() + 800;
       if (dec.backTabId) run("tab.select", { id: dec.backTabId });
+      else run("tab.new", { space: space.id }); // only modules have a tab here, and those cover the dock
       this.openDockPanel(dec.panelId, cx);
       if (dec.panelId === "search" && !asked) run("project-search.open");
     } else if (dec.action === "focus") {

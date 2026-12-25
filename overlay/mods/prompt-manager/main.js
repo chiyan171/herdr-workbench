@@ -159,6 +159,7 @@ export default class PromptManager extends View {
   }
 
   close() {
+    this.closed = true;
     for (const x of this.deferredConflictDrafts) keepDraft(DRAFTS_KEY, x.draft);
     if (this.editing && this.editorText() !== this.editing.opened) keepDraft(DRAFTS_KEY, this.editorDraft());
     this.scroll?.release?.();
@@ -194,6 +195,7 @@ export default class PromptManager extends View {
 
   enqueueDeferredDraft(draft, draftSeq = 0) {
     if (!draft) return false;
+    if (this.closed) { keepDraft(DRAFTS_KEY, draft); return false; } // its save was on the way when the tab was closed
     if (!Array.isArray(this.deferredConflictDrafts)) this.deferredConflictDrafts = [];
     const key = this.draftEntryKey(draft);
     const seqNum = Number(draftSeq) || 0;
@@ -232,7 +234,7 @@ export default class PromptManager extends View {
     const next = queue.pop();
     this.deferredConflictDrafts = queue;
     const latestDraft = next.draft;
-    this.editing = { ...latestDraft.ed };
+    this.editing = { ...latestDraft.ed, opened: null }; // unsaved also when nothing more is typed
     this.edTitle?.set_value?.(latestDraft.title || "");
     this.edWhen?.set_value?.(latestDraft.when || "");
     this.edTags?.set_value?.(latestDraft.tagsRaw || "");
@@ -382,6 +384,11 @@ export default class PromptManager extends View {
     return true;
   }
 
+  /** An answer that is older than this comes too late. What another view has saved meanwhile is there at the next draw. */
+  newestRevision() {
+    return Math.max(Number(this.diskRevision) || 0, cacheState.store?.revision || 0);
+  }
+
   persistStoreSilent(cx, onRollback = null, { conflictDraft = null } = {}) {
     const payload = JSON.stringify(this.store);
     const seq = ++this.saveSeq;
@@ -449,17 +456,20 @@ export default class PromptManager extends View {
         return;
       }
       if (res?.ok) {
-        this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.seq !== seq);
+        // This save holds what the ones before it held, also those that failed.
+        this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.seq > seq);
+        this.takeBack = null;
         if (res.staleReceipt) return;
-        const revOk = !Number.isSafeInteger(res.revision) || res.revision >= this.diskRevision;
+        const revOk = !Number.isSafeInteger(res.revision) || res.revision >= this.newestRevision();
         if (this.saveEpoch === epoch && revOk && !checking()) {
+          if (cacheState.store?.revision < res.revision) cacheState.store = this.store; // another view had read the file before this save
           cacheState.rev = Math.max(this.rev, cacheState.rev || 0) + 1;
           this.rev = cacheState.rev;
           setShared("prompt-manager.rev", { rev: cacheState.rev, at: Date.now(), saved: true });
         }
       } else if (res?.conflict) {
         const conflictRev = Number(res.store?.revision ?? res.revision) || 0;
-        const isStaleConflict = (this.saveEpoch !== epoch) || (conflictRev < this.diskRevision);
+        const isStaleConflict = (this.saveEpoch !== epoch) || (conflictRev < this.newestRevision());
         if (isStaleConflict) {
           // Stale conflict receipt MUST NEVER regress diskRevision/store/cacheState or overwrite a newer draft for the same key!
           this.restorePendingConflictDraft(epoch, conflictDraft, { fallbackSeq: seq, notifyUser: true, cx });
@@ -482,14 +492,19 @@ export default class PromptManager extends View {
           notify({ title: "Prompt 库已由外部更新", body: "已加载磁盘最新版本，避免覆盖并发更改，请重新确认修改。", level: "warning", timeout: 4500 });
         }
       } else {
-        this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.seq !== seq);
+        if (this.saveEpoch === epoch) {
+          // Of several saves that fail in a row, the first knows what is on the disk.
+          if (this.takeBack?.epoch !== epoch) this.takeBack = { epoch, run: onRollback };
+          if (this.saveSeq !== seq) return; // the next save holds this change too
+        }
         notify({ title: "Prompt 库保存失败", body: res?.error || "未知错误", level: "error" });
         if (onRollback && this.saveEpoch === epoch) {
-          onRollback();
+          this.takeBack.run();
+          this.takeBack = null;
           ++this.undoSeq;
           this.undoBanner = null;
           this.rebuildPrepared({ broadcast: true });
-          if (conflictDraft) this.reopenDraft(conflictDraft, cx);
+          this.restorePendingConflictDraft(epoch, null, { notifyUser: false, cx });
           cx.notify();
         }
       }
@@ -506,13 +521,14 @@ export default class PromptManager extends View {
       try {
         const node = await findNode();
         if (!node) { this.error = "未找到 Node.js 运行时"; return; }
+        await this.saveQueue; // else the file is read without what is just being saved
         const r = await exec(node, ["--no-warnings", storeScriptPath(), "load", "--store", storeJsonPath()], { timeout: 10000 });
         if (r.code !== 0) { this.error = r.stderr || "加载失败"; return; }
         const data = JSON.parse(r.stdout || "{}");
         if (data?.ok && data.store) {
           const incomingRev = Number(data.store.revision) || 0;
           // Drop stale load results if a save/conflict/sync happened while loading or disk revision is older!
-          if (this.saveEpoch !== loadStartEpoch || this.saveSeq !== loadStartSaveSeq || incomingRev < (Number(this.diskRevision) || 0)) {
+          if (this.saveEpoch !== loadStartEpoch || this.saveSeq !== loadStartSaveSeq || incomingRev < this.newestRevision()) {
             return;
           }
           this.saveEpoch++;

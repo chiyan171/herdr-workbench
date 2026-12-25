@@ -149,6 +149,11 @@ canonical_target_path() {
 }
 
 # Ends the programs of $TARGET that run the code from before. The mod that needs one starts it again.
+# pkill reads a pattern, and a folder may be called "Herdr (old)" or "herdr.app".
+end_program() {
+  pkill -f "$(printf '%s' "$TARGET/$1" | sed 's/[][\.*^$+?(){}|]/\\&/g')" 2>/dev/null || true
+}
+
 stop_programs() {
   local daemon plist
   for daemon in \
@@ -156,14 +161,14 @@ stop_programs() {
     "docview/docview-daemon.mjs" \
     "file-editor/html-daemon.mjs" \
     "session-manager/session-daemon.mjs"; do
-    pkill -f "$TARGET/mods/$daemon" 2>/dev/null || true
+    end_program "mods/$daemon"
   done
-  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
-  pkill -f "$TARGET/data/docview/herdr-docrender" 2>/dev/null || true
-  pkill -f "$TARGET/data/docview/herdr-loconvert" 2>/dev/null || true
+  end_program "data/web-viewer/herdr-webview"
+  end_program "data/docview/herdr-docrender"
+  end_program "data/docview/herdr-loconvert"
   rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json" "$TARGET/data/session-manager/daemon.json" "$TARGET/data/file-editor-preview/html-daemon.json"
   # It ends well when told to, so launchd leaves it off. Without the login item Herdr starts it again within a minute.
-  pkill -f "$TARGET/mods/scheduler/scheduler-daemon.mjs" 2>/dev/null || true
+  end_program "mods/scheduler/scheduler-daemon.mjs"
   # One login item per user: leave it alone when it is another Herdr's. It names its program by the real path.
   plist="$HOME/Library/LaunchAgents/dev.herdr.workbench.scheduler.plist"
   if grep -qF -e "$TARGET/mods/scheduler/" -e "$(canonical_target_path "$TARGET")/mods/scheduler/" "$plist" 2>/dev/null; then

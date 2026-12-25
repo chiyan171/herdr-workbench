@@ -1490,6 +1490,7 @@ export default class Files extends View {
     // 1-frame Optimistic UI for same-root tree mutations
     const sameRoot = !quiet && r.root === this.root && (r.on ?? null) === (this.on ?? null);
     let appliedOptimistic = false;
+    const open = new Set(this.folders);
     if (sameRoot) {
       if (r.op === "move") { this.moved(r.from, r.to); appliedOptimistic = true; }
       else if (r.op === "trash") { this.gone(r.from); appliedOptimistic = true; }
@@ -1501,7 +1502,7 @@ export default class Files extends View {
       if (done.error) {
         notify({ title: done.title ?? failed(r), body: done.error, level: "error" });
         if (!quiet && !r.undo && turn === this.turn) this.last = before;
-        if (appliedOptimistic) this.refresh(cx, true);
+        if (appliedOptimistic) { if (turn === this.turn) this.folders = open; this.refresh(cx, true); }
       }
       else if (r.op === "clip") notify({ title: `Copied “${ops.base(r.from)}”`, body: "Paste it in Finder, or in a folder here" });
       else if (done.note) notify({ title: ops.base(r.from || r.to || ""), body: done.note, level: "info", timeout: 2400 });
@@ -1509,6 +1510,10 @@ export default class Files extends View {
         if (!appliedOptimistic && r.root === this.root && (r.on ?? null) === (this.on ?? null)) {
           if (r.op === "move") this.moved(r.from, r.to); else if (r.op === "trash") this.gone(r.from);
           else if (r.op === "make") this.made(r.to, Boolean(r.dir));
+        }
+        // The stars and the last opened documents follow once it is done: one that failed changes none.
+        if (r.root === this.root && (r.on ?? null) === (this.on ?? null)) {
+          if (r.op === "move") this.syncDocPaths("move", r.from, r.to); else if (r.op === "trash") this.syncDocPaths("gone", r.from);
         }
         // The editor goes on with a file it has open under its new name.
         if (r.op === "move") setShared(`${EDITOR}.moved`, { from: ops.under(r.root, r.from), to: ops.under(r.root, r.to), on: r.on ?? null, at: Date.now() });
@@ -1612,7 +1617,6 @@ export default class Files extends View {
       list.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
     }
     this.treeRev++;
-    this.syncDocPaths("move", from, to);
   }
 
   // A new entry: the folder it is in opens, so it is seen, and it shows there at once.
@@ -1631,7 +1635,6 @@ export default class Files extends View {
     this.take(path);
     for (const folder of [...this.folders]) if (ops.within(folder, path)) { this.folders.delete(folder); this.entries.delete(folder); }
     this.treeRev++;
-    this.syncDocPaths("gone", path);
   }
 
   // Takes an entry out of its folder's list, and returns it.

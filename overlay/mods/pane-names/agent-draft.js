@@ -28,10 +28,11 @@ export function boxText(screen) {
     // Without right-aligned hints, and without the cursor an agent draws.
     const first = lines[i].slice(1).replace(/\s{4,}(?:tab|esc|enter|ctrl|shift|\?).*$/i, "").replace(/[█▉▊▋▌▍▎▏▐▮▯]/g, "").trim();
     if (/^[\w.-]+@[\w.-]+.*[>$#%]$/.test(first)) continue; // a shell's prompt (`user@host ... >`)
-    if (first) return first;
-    // The person may have begun with an empty line. A box with no edges ends at the next one, and hints can follow.
-    const rest = lines.slice(i + 1), end = rest.findIndex((line) => (EDGE.test(lines[i - 1] ?? "") ? EDGE.test(line) : !line || EDGE.test(line)));
-    return rest.slice(0, end < 0 ? rest.length : end).join("\n").trim();
+    // The person may have begun with an empty line, or with one that reads like a hint. A box with no edges ends at the next
+    // empty line, and hints can follow.
+    const edged = EDGE.test(lines[i - 1] ?? ""), rest = lines.slice(i + 1), end = rest.findIndex((line) => (edged ? EDGE.test(line) : !line || EDGE.test(line)));
+    if (first && (!edged || end < 0)) return first;
+    return [first, ...rest.slice(0, end < 0 ? rest.length : end)].join("\n").trim();
   }
   return null;
 }

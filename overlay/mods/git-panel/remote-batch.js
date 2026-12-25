@@ -147,16 +147,21 @@ export async function runPinnedGitLog({
     if (expectedShallowSig && preSig && preSig !== expectedShallowSig) {
       return { code: 75, stdout: "", stderr: "", shallowChanged: true };
     }
-    const cappedTips = cleanTips.slice(0, 400);
+    // More are too long for a command line of Windows: then Git takes them from the refs, and those must still be these.
+    const many = cleanTips.length > 400;
     const args = [
       "-C", root, ...git.READ, "log",
       "--date-order", "--decorate=full", "--decorate-refs-exclude=refs/stash",
       `--skip=${Math.max(0, Number(skip) || 0)}`,
       "-n", String(Math.max(1, Number(limit) || 200)),
       `--format=${logFmt}`,
-      ...cappedTips, "--",
+      ...(many ? ["--ignore-missing", "HEAD", "--branches", "--tags", "--remotes"] : cleanTips), "--",
     ];
     const r = await execFn("git", args, { cwd: root, timeout });
+    if (many && r.code === 0) {
+      const [head, refs] = await Promise.all([["rev-parse", "-q", "--verify", "HEAD"], git.refArgs].map((a) => execFn("git", ["-C", root, ...git.READ, ...a], { cwd: root, timeout })));
+      if (extractSampledTips(refs.stdout, head.stdout).join() !== [...cleanTips].sort().join()) return { code: 75, stdout: "", stderr: "", shallowChanged: true };
+    }
     if (r.code === 0 && expectedShallowSig) {
       const postSig = await readShallowSig(root, null, execFn, { platform });
       if (postSig && postSig !== expectedShallowSig) {
@@ -574,7 +579,7 @@ fi
 printf '\\n%s:STAT\\n' "$B"
 git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --stat=100,80 $S1 2>/dev/null || true
 printf '\\n%s:DIFF\\n' "$B"
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color $S1 2>"$TMPDIR/gdiff.err.$$" || true
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color $S1 2>/dev/null || true
 printf '\\n%s:LOG\\n' "$B"
 if [ "$HASHEAD" = "1" ]; then
   git --no-optional-locks -c core.quotepath=false -c log.showSignature=false -c i18n.logOutputEncoding=UTF-8 log --no-merges -n "$EARLIER" --format="%s%n%b%x1e" 2>/dev/null || true

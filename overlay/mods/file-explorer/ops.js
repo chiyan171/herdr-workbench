@@ -24,7 +24,7 @@ import * as external from "./external-apps.js";
 import { buildRemoteTrashScript, downloadRemoteAndOpenLocal, downloadRemoteToDownloads, parseRemoteTrashOutput, uploadLocalFile } from "./remote-batch.js";
 import { daemonFetch } from "./daemon-fetch.js";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
-import { normSlash, pathBase, pathParent, pathUnder } from "./paths.js";
+import { pathBase, pathParent, pathUnder, slashed } from "./paths.js";
 import { openExternalTarget } from "./open-external.js";
 
 const KEY = "file-explorer.request";
@@ -34,13 +34,10 @@ const FRESH = 10000;
 export const join = (dir, name) => (dir ? `${dir}/${name}` : name);
 // A path under an absolute folder: a root of `/` would give `//x` (Herdr's Files, 0.1.19).
 export const under = (root, path) => pathUnder(root, path);
-export const parent = (path) => {
-  const s = normSlash(path);
-  return s.includes("/") ? pathParent(s) : "";
-};
-export const base = (path) => pathBase(path);
+export const parent = pathParent;
+export const base = pathBase;
 export const within = (path, dir) => {
-  const p = normSlash(path), d = normSlash(dir).replace(/\/+$/, "");
+  const p = slashed(path), d = slashed(dir);
   return p === d || p.startsWith(`${d}/`);
 };
 
@@ -146,9 +143,9 @@ export function openWorkspaceFile({ path, on = null, select = null, forceEditor 
   setShared("herdr.fileOpenQueue", [...curQ, {
     space: sp?.id ?? null, path, on: on ?? null, select: select ?? null, forceEditor: Boolean(forceEditor), at: now,
   }]);
-  const pend = shared("herdr.pendingFilesWorkspace");
-  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < PENDING_WORKSPACE_MS) return;
-  if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
+  const pending = `herdr.pendingFilesWorkspace.${sp?.id}`;
+  if (sp?.id && now - (shared(pending) ?? 0) < PENDING_WORKSPACE_MS) return;
+  if (sp?.id) setShared(pending, now);
   run("tab.new", { name: "Files", space: sp?.id, mod: "file-editor", props: { workspace: sp?.id ?? null } });
 }
 

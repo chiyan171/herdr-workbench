@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const S = globalThis.__fill = {};
 const appHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-fill-"))).replace(/\\/g, "/");
@@ -45,13 +46,13 @@ const kit = `
 const herdr = `
   const S = globalThis.__fill, none = () => null, list = () => [];
   export const appHome = () => ${JSON.stringify(appHome)}, home = () => ${JSON.stringify(os.homedir())}, checking = () => false, settings = () => ({}), keys = list;
-  export const window = () => ({ platform: process.platform === "win32" ? "windows" : "macos", visible: true, active: true }), app = window, theme = () => new Proxy({}, { get: () => "#112233" });
+  export const window = () => ({ platform: S.platform, visible: true, active: true }), app = window, theme = () => new Proxy({}, { get: () => "#112233" });
   export const spaces = () => S.spaces, panes = () => S.panes, focused = () => S.focused, terminals = list, agents = list, machines = list, layout = none, props = () => S.props;
   export const shared = (k) => S.shared[k] ?? null, setShared = (k, v) => { S.shared[k] = v; };
   export const notify = (n) => { S.notes.push(n); }, run = (...a) => S.run(...a), openOverlay = none, closeOverlay = none;
-  export const nextCommand = () => new Promise(() => {}), knownAgents = async () => [], pickFiles = async () => [], pickFolder = async () => null;
+  export const nextCommand = () => S.next(), knownAgents = async () => [], pickFiles = async () => [], pickFolder = async () => null;
   export const readTextFile = (p) => S.read(p), writeTextFile = (p, t, was) => S.write(p, t, was);
-  export const exec = (cmd, args) => S.exec(cmd, args ?? []), hc = async () => ({ code: 1, stdout: "", stderr: "" });`;
+  export const exec = (cmd, args) => S.exec(cmd, args ?? []), hc = (args) => S.hc(args);`;
 const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
 const hooks = registerHooks({ resolve: (spec, ctx, next) =>
   spec === "gpui-kit" || spec === "gpui-base" ? { url: url(kit), shortCircuit: true } : spec === "herdr" ? { url: url(herdr), shortCircuit: true } : next(spec, ctx) });
@@ -73,6 +74,7 @@ beforeEach(() => {
   fs.rmSync(`${appHome}/data`, { recursive: true, force: true });
   Object.assign(globalThis.__herdrPromptManagerCache ?? {}, { store: null, loaded: false, rev: 0 });
   Object.assign(S, {
+    platform: process.platform === "win32" ? "windows" : "macos", next: () => new Promise(() => {}), hc: async () => ({ code: 1, stdout: "", stderr: "" }),
     shared: {}, notes: [], ticks: [], props: {}, spaces: [], panes: [], focused: null, run() {},
     // As Herdr: null for no file, and a write only over the text that was read.
     read: async (p) => { try { return fs.readFileSync(p, "utf8"); } catch (e) { if (e.code === "ENOENT") return null; throw e; } },
@@ -121,6 +123,9 @@ async function open(mod, props = {}) {
     view,
     shows: (text) => draw().texts.some((x) => x.includes(text)),
     text: (re) => draw().texts.find((x) => re.test(x)),
+    draw, has: (id) => draw().byId.has(id),
+    /** In a dialog Esc comes as the action that leave-guard.js binds it to. */
+    key(key) { const on = draw().root.handlers; (key === "escape" && on["on_action:quick-actions.leave-form"] || on.on_key_down)({ key }, S.cx); },
     click(id) { const el = draw().byId.get(id); assert.ok(el, `${id} is on the screen`); el.handlers.on_click({}, S.cx); },
     tick() { for (const fn of S.ticks) fn(S.cx); },
   };
@@ -215,6 +220,191 @@ test("Quick Actions: a save changes one action and leaves everything else a pers
   assert.deepEqual(edited, { ...mine.actions[0], script: "make deploy ENV=prod" });
 });
 
+/** The list file in memory, and what the mod began has ended. */
+function fakeFile(text) {
+  const disk = { text, full: false };
+  S.read = async (p) => (p === ACTIONS ? disk.text : null);
+  S.write = async (p, now, was) => {
+    if (disk.full) throw new Error("disk full");
+    if (was !== disk.text) throw new Error("the file changed on disk");
+    disk.text = now;
+  };
+  return disk;
+}
+const settled = async () => { for (let i = 0; i < 2; i++) { await fs.promises.mkdir(DATA, { recursive: true }); for (let k = 0; k < 8; k++) await new Promise(setImmediate); } };
+
+const WORDS = ["Deploy", "日本", "a\"b\\c", "x y", "-1", "git pull\n  make", "{folder}"], ID = "abcXYZ019-_";
+/** One action as a person writes it: some of the keys, values and keys this mod does not know, any id it takes. */
+function handWritten(rng, i) {
+  const pick = (list) => list[Math.floor(rng() * list.length)], some = (k, v) => (rng() < 0.5 ? { [k]: v } : {});
+  return {
+    ...(rng() < 0.8 ? { id: `${i}${Array.from({ length: rng() * 62 }, () => pick(ID)).join("")}` } : {}),
+    name: pick(WORDS), script: pick(WORDS), ...some("shell", pick(["fish", "ps", "auto"])), ...some("icon", pick(["rocket", "zap"])), ...some("where", pick(["terminal", "tab", "background"])),
+    ...some("pinned", pick([true, false, "yes"])), ...some("confirm", pick([true, 1])), ...some("source", pick(["inline", "url"])), ...some("owner", { name: pick(WORDS) }), ...some("filter", pick(["", "D:/x"])),
+  };
+}
+
+test("Quick Actions: whatever a person wrote in the list file, no save loses any of it, and one that can't be used is named, never written, and read again once it is repaired", async () => {
+  const rng = mulberry32(1401), pick = (list) => list[Math.floor(rng() * list.length)], yes = (p) => rng() < p, at = (list) => Math.floor(rng() * list.length);
+  const damage = [
+    (j) => JSON.stringify(j.actions), (j) => JSON.stringify({ Actions: j.actions }), (j) => JSON.stringify({ actions: Object.fromEntries(j.actions.entries()) }), () => "null", () => "", () => "7",
+    (j) => { const t = JSON.stringify(j); return t.slice(0, 1 + Math.floor(rng() * (t.length - 1))); },
+    (j) => { j.actions.splice(at(j.actions), 0, pick(["git pull", null, 3, ["ls"]])); return JSON.stringify(j); },
+    (j) => { pick(j.actions)[pick(["name", "script", "file", "filter"])] = pick([["a", "b"], 7, { a: 1 }, true]); return JSON.stringify(j); },
+    (j) => { j.actions.push({ ...pick(j.actions), id: "same" }, { name: "x", id: "same" }); return JSON.stringify(j); },
+    (j) => { pick(j.actions).id = pick(["my deploy", "", "é", "a".repeat(65), 5, "a.b"]); return JSON.stringify(j); },
+  ];
+  for (let i = 0; i < 250; i++) {
+    const mine = { ...(yes(0.5) ? { note: pick(WORDS), "for": [1, { a: null }] } : {}), actions: Array.from({ length: 1 + rng() * 4 }, (_, k) => handWritten(rng, k)) };
+    const broken = yes(0.5) && pick(damage)(structuredClone(mine)), disk = fakeFile(broken === false ? JSON.stringify(mine) : broken), said = `seed 1401 case ${i}: ${disk.text}`;
+    S.shared = { "quick-actions.runner": { at: Date.now() } };
+    const ui = await open("quick-actions");
+    await settled();
+    if (broken !== false) {
+      assert.ok(ui.shows(DATA) && !ui.shows("No actions yet"), `the file is not named, or passes for an empty list. ${said}`);
+      ui.click("qa-new");
+      ui.view.f.name.set_value(`New ${i}`);
+      ui.view.script.set_value("echo 1");
+      ui.click("qa-save");
+      await settled();
+      assert.equal(disk.text, broken, `a save wrote over what the person left. ${said}`);
+      assert.equal(ui.view.f?.name.value(), `New ${i}`, `what was typed is gone. ${said}`);
+      disk.text = JSON.stringify(mine);
+      ui.tick();
+      await settled();
+      ui.view.endForm();
+      assert.ok(!ui.shows(DATA) && ui.view.list.length === mine.actions.length, `the repaired file is not read again. ${said}`);
+    }
+    const n = at(mine.actions), it = ui.view.list[n], what = pick(["pin", "edit", "remove", "add"]), want = structuredClone(mine);
+    if (what === "pin") { ui.view.pin(S.cx, it); want.actions[n].pinned = !(mine.actions[n].pinned === true); }
+    if (what === "remove") { ui.view.remove(S.cx, it); want.actions.splice(n, 1); }
+    if (what === "add") want.actions.push({ name: "Added", script: "ls" });
+    if (what === "edit") want.actions[n].script = "make x";
+    if (what === "add" || what === "edit") {
+      ui.view.edit(S.cx, what === "edit" ? it : null);
+      if (what === "add") ui.view.f.name.set_value("Added");
+      ui.view.script.set_value(want.actions.at(what === "add" ? -1 : n).script);
+      ui.click("qa-save");
+    }
+    await settled();
+    const now = JSON.parse(disk.text), ids = now.actions.map((a) => a.id);
+    // Each id a person gave is still there, each action has one, and only the time of the change is new.
+    assert.equal(new Set(ids.filter(Boolean)).size, ids.length, `${what}: an id is missing or there twice. ${said}`);
+    now.actions.forEach((a, k) => { const w = want.actions[k]; delete a.updatedAt; if (w && !w.id) delete a.id; if (what === "add" && k === want.actions.length - 1) for (const key of Object.keys(a)) if (!(key in w)) delete a[key]; });
+    if (what === "edit") for (const key of ["name", "script"]) now.actions[n][key] = now.actions[n][key].trim(), want.actions[n][key] = want.actions[n][key].trim();
+    assert.deepEqual(now, want, `${what} changed something else. ${said}`);
+  }
+});
+
+test("Quick Actions: whatever is clicked, typed and refused, a typed action is in the form, asked about, kept or saved; Esc answers a question before it closes anything", async () => {
+  for (let seed = 1; seed <= 30; seed++) {
+    const rng = mulberry32(1500 + seed), pick = (list) => list[Math.floor(rng() * list.length)], log = [], disk = fakeFile(null), closed = [];
+    S.shared = { "quick-actions.runner": { at: Date.now() * (seed % 2) } };
+    const start = async () => { S.ticks = []; const ui = await open("quick-actions", { overlay: "o1" }); ui.view.close_ = () => { closed.push(1); }; await settled(); return ui; };
+    let ui = await start(), n = 0;
+    const typed = new Set(); // the texts that are nowhere saved and that nobody agreed to drop
+    const saved = () => JSON.parse(disk.text ?? '{"actions":[]}').actions.map((a) => a.script);
+    for (let step = 0; step < 45; step++) {
+      const v = ui.view, form = ui.has("qa-save"), asks = ui.has("leave-form"), question = v.confirmDelete, said = () => `seed ${1500 + seed} step ${step}: ${log.join(" ")}`;
+      const does = {
+        new: !asks && ui.has("qa-new") && (() => ui.click("qa-new")),
+        edit: !form && v.list.length && (() => v.edit(S.cx, pick(v.list))),
+        type: form && !asks && (() => {
+          typed.delete(v.script.value());
+          const text = `echo #${++n}#`;
+          if (rng() < 0.7) v.f.name.set_value(`A${n}`);
+          v.script.set_value(text);
+          typed.add(text);
+        }),
+        save: form && (() => ui.click(asks ? "leave-save" : "qa-save")),
+        drop: asks && (() => { typed.delete(v.script.value()); ui.click("leave-drop"); }),
+        esc: () => ui.key("escape"),
+        enter: asks && (() => ui.key("enter")),
+        cancel: form && !asks && (() => ui.click(pick(["qa-cancel", "qa-back", "qa-close"]))),
+        // The two clicks of a delete, of which the second may never come.
+        delete: !form && v.list.length && (() => { const row = pick(v.list); if (v.confirmDelete === row.id && rng() < 0.3) { v.confirmDelete = null; v.remove(S.cx, row); } else v.confirmDelete = row.id; }),
+        disk: () => { disk.full = !disk.full; },
+        gone: async () => { v.close(S.cx); await settled(); ui = await start(); },
+      };
+      const what = pick(Object.keys(does).filter((k) => does[k]));
+      log.push(what);
+      const shut = closed.length, had = form ? v.script.value() : null;
+      await does[what]();
+      await settled();
+      if (what === "esc" && question && !form && !asks) assert.ok(!ui.view.confirmDelete && closed.length === shut, `Esc closed the dialog over a delete question. ${said()}`);
+      if (typed.has(had) && ["esc", "cancel", "new", "enter"].includes(what)) assert.ok(ui.has("qa-save") && closed.length === shut, `the form went without a question. ${said()}`);
+      const kept = [ui.view.draft && ui.view.script.value(), ...(S.shared["quick-actions.drafts"] ?? []).map((d) => d.draft.script)];
+      for (const text of saved()) typed.delete(text);
+      for (const text of typed) assert.ok(kept.includes(text), `${text} is gone. ${said()}`);
+      if (!ui.view.saving) assert.deepEqual(ui.view.list.map((a) => a.script), saved(), `the list shows what is not in the file. ${said()}`);
+    }
+  }
+});
+
+test("Quick Actions: a command that fails takes no later one with it, in the status item and in the dialog", async (t) => {
+  t.mock.method(console, "log", () => {}); // what the mod says of each
+  for (let seed = 1; seed <= 60; seed++) {
+    const rng = mulberry32(1600 + seed), wait = [], opened = [];
+    let bad = false;
+    fakeFile(null);
+    S.shared = {};
+    S.next = () => new Promise((go) => wait.push(go));
+    S.run = (...a) => { if (bad) throw new Error("no window"); opened.push(a[0]); };
+    S.cx.spawn = (fn) => { fn(S.cx).catch(() => {}); }; // as in Herdr: a loop that throws just ends
+    const ui = await open("quick-actions", { part: seed % 2 ? "status" : "dialog", overlay: "o1" });
+    await settled();
+    const after = ui.view.search && { ...S.cx.timer };
+    if (after) S.cx.timer.after = () => { if (bad) throw new Error("the view is gone"); };
+    for (let i = 0; i < 12; i++) {
+      bad = rng() < 0.4;
+      const go = wait.shift(), said = `seed ${1600 + seed} command ${i}`;
+      assert.ok(go, `nobody waits for a command any more. ${said}`);
+      const had = opened.length;
+      if (seed % 2) go("open"); else { ui.view.endForm(); go("new"); }
+      await new Promise(setImmediate);
+      if (!bad) assert.ok(seed % 2 ? opened.length > had : ui.has("qa-save"), `the command did nothing. ${said}`);
+    }
+    if (after) S.cx.timer = after;
+  }
+});
+
+test("Quick Actions: a script on any machine starts with a program that is there", async () => {
+  const rng = mulberry32(1701), yes = (p) => rng() < p, V = await import("../overlay/mods/quick-actions/vars.js"), { runAction } = await import("../overlay/mods/quick-actions/run.js");
+  fakeFile(null);
+  for (let i = 0; i < 120; i++) {
+    const on = `m${i}`, unix = yes(0.3), has = new Set(unix ? ["sh", "bash", "git"] : ["pwsh", "powershell"].filter(() => yes(0.6))), home = unix ? "/home/me" : "C:\\Users\\me", said = `seed 1701 case ${i}: ${on} has ${[...has]}`;
+    const ran = [];
+    S.exec = async (cmd, args) => {
+      if (!has.has(cmd)) { if (yes(0.5)) throw new Error(`${cmd}: not found`); return { code: 127, stdout: "", stderr: "" }; }
+      return { code: 0, stdout: cmd === "sh" ? `Linux\n${home}\n` : args.at(-1) === "$HOME" ? `${home}\r\n` : "bash=C:\\Git\\bin\\bash.exe\r\npython=py\r\n", stderr: "" };
+    };
+    S.hc = async (args) => { if (args[0] === "run") ran.push(args.slice(args.indexOf("--") + 1)); return { code: 0, stdout: JSON.stringify({ address: "t9", path: unix ? "/tmp/x.ps1" : "C:/x.ps1" }), stderr: "" }; };
+    S.spaces = [{ id: "sp", active: true, machine: on, tabs: [{ id: "tab", index: 1, name: "1" }] }];
+    S.panes = [{ pane: "p", terminal: "t1", tab: "tab", cwd: unix ? "/w" : "C:/w", program: { name: "zsh" } }];
+    const target = { space: "sp", tab: "tab", terminal: "t1", machine: on, folder: S.panes[0].cwd, branch: null };
+    if (!has.size) continue; // a Windows machine without any PowerShell can't say what it is
+    assert.deepEqual(await V.machineInfo(on), { windows: !unix, home: home.replaceAll("\\", "/") }, said);
+    if (unix) continue; // Unix scripts run with the person's own shell
+    await runAction(S.cx, { id: `a${i}`, name: "x", source: "inline", script: "ls", where: "background", shell: "auto", filter: "" }, target);
+    assert.ok(ran.length === 1 && has.has(ran[0][0]), `it starts ${ran[0]?.[0]}. ${said}`);
+  }
+});
+
+test("Quick Actions: a notice that comes and goes moves nothing on the screen", async () => {
+  const rng = mulberry32(1801), flow = (n) => (typeof n === "string" ? n : n?.kids && !("absolute" in n.props) ? [n.tag, n.props.id, n.kids.map(flow).filter((x) => x !== null)] : null);
+  for (let i = 0; i < 60; i++) {
+    fakeFile(JSON.stringify({ actions: Array.from({ length: rng() * 5 }, (_, k) => handWritten(rng, k)) }));
+    S.shared = {};
+    const ui = await open("quick-actions");
+    await settled();
+    const has = () => ui.has("qa-notice-toast"), was = flow(ui.draw().root);
+    assert.ok(has(), `seed 1801 case ${i}: without a runner it says so`);
+    S.shared["quick-actions.runner"] = { at: Date.now() };
+    assert.ok(!has(), `seed 1801 case ${i}`);
+    assert.deepEqual(flow(ui.draw().root), was, `seed 1801 case ${i}: the rows move when the notice goes`);
+  }
+});
+
 // ---- Prompts: where a prompt goes -------------------------------------------------------------
 
 const LIBRARY = `${DATA}/prompt-manager/prompts.json`;
@@ -225,6 +415,7 @@ const terminal = (id, tab, name = "zsh") => ({ pane: `pane-${id}`, terminal: id,
  * whatever has the focus. `S.pasted` holds [terminal, text] of each.
  */
 async function promptPanel(tabs, { last = null, prompts = { "P-01": "echo one" }, dock = false } = {}) {
+  Object.assign(globalThis.__herdrPromptManagerCache ?? {}, { store: null, loaded: false, rev: 0 });
   fs.mkdirSync(path.dirname(LIBRARY), { recursive: true });
   fs.writeFileSync(LIBRARY, JSON.stringify({ revision: 1, categories: [{ id: "general", label: "General" }], prompts: Object.entries(prompts).map(([id, prompt]) => ({ id, title: `title of ${id}`, prompt, category: "general" })) }));
   const list = Object.keys(tabs).map((id, i) => ({ id, index: i + 1, name: String(i + 1), named: false, active: false }));
@@ -302,6 +493,39 @@ test("Prompts: a closed terminal gets nothing, and the panel says so or names th
   assert.deepEqual(S.pasted, []);
 });
 
+test("Prompts: whatever tabs and splits are open, the named terminal gets the text whole or nobody does, and it never runs", async () => {
+  const LINES_IN = ["\n", "\r", "\r\n", "\t", "\x07"], OK = (stdout) => Promise.resolve({ code: 0, stdout, stderr: "" });
+  for (let seed = 3400; seed < 3480; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], tabs = {}, takes = {};
+    for (let i = int(4) + (seed % 8 > 0); i > 0; i--) tabs[`tab${i}`] = Array.from({ length: 1 + int(3) }, (_, k) => terminal(`t${i}${k}`, `tab${i}`, pick(["zsh", "bash", "Claude Code"])));
+    const here = Object.values(tabs).flat(), dock = here.length > 0 && r() < 0.4, last = r() < 0.15 ? "t9" : here.length ? pick(here).terminal : null;
+    const words = pick(["echo one", "- a point", "正文"]), prompt = r() < 0.5 ? words : `${words}${pick(LINES_IN)}rm -rf build`, lines = prompt !== words;
+    const lib = { ok: true, store: { revision: 1, categories: [{ id: "general", label: "General" }], prompts: [{ id: "P-01", title: "One", prompt, category: "general" }] } }, { exec } = S;
+    S.exec = (_cmd, args) => (args.includes("load") ? OK(JSON.stringify(lib)) : args.includes("save") ? OK('{"ok":true,"revision":2}') : args.some((a) => String(a).endsWith("paste-mode.mjs")) ? OK(takes[args.at(-1)] ? "1" : "0") : OK(process.execPath));
+    for (const x of here) takes[x.terminal] = r() < 0.5;
+    const ui = await promptPanel(tabs, { last: dock && last === "t9" ? here[0].terminal : last, prompts: { "P-01": prompt }, dock });
+    const start = S.focused, used = S.shared["quick-actions.target"] = last && { terminal: last, space: "sp", tab: here.find((x) => x.terminal === last)?.tab };
+    ui.view.selectDetail("P-01", S.cx);
+    if (here.length > 1 && r() < 0.25) S.close(pick(here.filter((x) => x.pane !== start.pane)).terminal);
+    const open_ = here.filter((x) => S.panes.includes(x)), named = ui.text(/^填入到|^当前 Space/), case_ = `seed ${seed}: ${JSON.stringify({ tabs: open_.map((x) => x.terminal), last: used?.terminal, dock, prompt })}, "${named}"`;
+    const called = (x) => { const split = open_.filter((y) => y.tab === x.tab), name = `标签 ${Object.keys(tabs).indexOf(x.tab) + 1} · ${x.program.name}`; return `填入到 ${name}${split.length > 1 ? `（第 ${split.indexOf(x) + 1} 个终端，共 ${split.length} 个）` : ""}`; };
+    // Beside a terminal it is the one that has the focus, else the one that was used last.
+    const target = dock ? open_.find((x) => x.pane === start.pane) : open_.find((x) => x.terminal === last) ?? open_[0];
+    if (!target) assert.match(named, /只复制到剪贴板/, case_);
+    else if (dock || open_.some((x) => x.terminal === last)) assert.equal(named, called(target), `the terminal is named before the click (${case_})`);
+    const gets = open_.find((x) => called(x) === named), goes = gets && !dock && r() < 0.2;
+    if (goes) { const { run } = S; S.run = (...a) => { if (a[0] === "tab.select" || a[0] === "pane.focus") S.close(gets.terminal); return run(...a); }; }
+    S.clipboard = null;
+    const note = await ui.fill();
+    const may = gets && !goes && (!lines || takes[gets.terminal]);
+    assert.deepEqual(S.pasted, may ? [[gets.terminal, prompt]] : [], case_);
+    assert.equal(S.clipboard, prompt, `the text is on the clipboard as it was written (${case_})`);
+    assert.match(note.title, may ? /^已填入/ : /已复制到剪贴板/, case_);
+    if (gets && lines && !takes[gets.terminal]) assert.equal(S.focused, start, `the person stays where they were (${case_})`);
+    S.exec = exec;
+  }
+});
+
 const LINES = "echo one\necho two\necho three";
 
 test("Prompts: several lines are put in only where they can't run, else they wait on the clipboard", { skip: NO_SH }, async () => {
@@ -372,4 +596,99 @@ test("Prompts: a search of two words fits in a draw, in 1500 long prompts and in
   search("number absent");
   assert.ok(ui.shows("未找到匹配"));
   await ui.view.saveQueue;
+});
+
+test("Prompts: whatever the size and the words of a library, Herdr lets it load, draw and search, and all of it is saved", async () => {
+  const WORDS = ["plan", "Review", "正文", "Ｆｕｌｌ", "“quoted”", "code，and", "why", "number"], { write, exec } = S;
+  for (let seed = 3500; seed < 3503; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], n = 900 + int(700), size = 1000 + int(2000), saved = [];
+    const body = (i) => { let s = `#${i}# `; while (s.length < size) s += `${pick(WORDS)} ${pick(WORDS)}${i % 7} `.repeat(8); return s; };
+    const ui = await promptPanel({ one: [terminal("t1", "one")] }, { last: "t1", prompts: Object.fromEntries(Array.from({ length: n }, (_, i) => [`P-${i + 1}`, body(i + 1)])) });
+    // What Herdr's writeTextFile takes, and a script that notes what it was given.
+    const files = {};
+    S.write = async (p, text) => { if (Buffer.byteLength(text) > 1 << 20) throw new Error("Text file exceeds 1 MiB"); files[p] = text; };
+    S.exec = async (_cmd, args) => { if (args.includes("save")) saved.push(args.flatMap((a, i) => (args[i - 1] === "--in" ? [files[a]] : [])).join("")); return { code: 0, stdout: '{"ok":true,"revision":2}', stderr: "" }; };
+    const at = `seed ${seed}: ${n} prompts of ${size}`;
+    assert.ok(engineMs(() => ui.view.rebuildPrepared()) < WORK, `${at}: Herdr lets the load finish`);
+    const dock = await open("prompt-manager"), id = `P-${1 + int(n)}`;
+    ui.view.togglePin(ui.view.byId.get(id), S.cx);
+    assert.ok(engineMs(() => dock.view.render(S.cx)) < DRAW, `${at}: Herdr lets the other view draw`);
+    assert.equal(dock.view.byId.get(id).pinned, true, `${at}: and it shows the edit`);
+    await ui.view.saveQueue;
+    assert.ok(saved.length && JSON.parse(saved.at(-1)).prompts.every((p) => p.prompt === ui.view.byId.get(p.id).prompt) && !S.notes.some((x) => x.level === "error"), `${at}: all of it is saved`);
+    const fold = (s) => s.normalize("NFKC").toLowerCase().replace(/[“”]/g, '"').replace(/[，]/g, ",");
+    for (let q = 0; q < 4; q++) {
+      const query = [`#${1 + int(n)}#`, pick(WORDS), pick(WORDS)].slice(q % 2, 2 + (q > 1)).join(" ");
+      ui.view.searchInput.set_value(query);
+      assert.ok(engineMs(() => ui.view.render(S.cx)) < DRAW, `${at}: Herdr lets the search for ${query} draw`);
+      assert.deepEqual(ui.view.getPlan().items.map((p) => p.id).sort(), [...ui.view.byId.values()].filter((p) => fold(query).split(" ").every((w) => fold(`${p.title} ${p.prompt} general`).includes(w))).map((p) => p.id).sort(), `${at}: ${query} finds them all`);
+    }
+    // Hundreds go at once, over what was deleted before, and undo gives back those and nothing else.
+    const { view } = ui, all = [...view.byId.values()], ids = (list) => list.map((p) => p.id).sort(), first = all.slice(0, 1 + int(5)), more = all.slice(20), older = { ...more[0], prompt: "another text that had this number" };
+    view.store.trash.push(older);
+    view.deleteImmediate(first, S.cx);
+    view.undoBanner = null; // it goes after some seconds
+    view.deleteImmediate(more, S.cx);
+    assert.deepEqual(ids(view.store.trash), ids([older, ...first, ...more]), `${at}: 回收站 has every one of ${more.length}`);
+    const banner = view.undoBanner;
+    view.switchScope("trash", { isThreePane: true });
+    assert.ok(engineMs(() => view.render(S.cx)) < DRAW, `${at}: Herdr lets 回收站 draw`);
+    const { spawn } = S.cx;
+    let beside = null; // work that a draw leaves for after it
+    S.cx.spawn = (fn) => { beside = fn; };
+    view.searchInput.set_value(`#${more[0].id.slice(2)}#`);
+    assert.ok(engineMs(() => view.render(S.cx)) < DRAW, `${at}: Herdr lets a search in 回收站 draw`);
+    S.cx.spawn = spawn;
+    await beside?.(S.cx);
+    assert.deepEqual([view.render(S.cx) && ids(view.getPlan().items)], [[more[0].id]], `${at}: and it finds the one`);
+    view.searchInput.set_value("");
+    view.switchScope("all", { isThreePane: true });
+    view.undoBanner = banner;
+    view.executeUndo(S.cx);
+    assert.deepEqual([ids(view.store.trash), view.store.trash.find((p) => p.id === older.id)?.prompt, view.store.prompts.length], [ids([older, ...first]), older.prompt, n - first.length], `${at}: undo gives back what went last, and only that`);
+    // The bin of another day: nobody has read those texts since the app began.
+    view.store.trash.push(...Array.from({ length: n }, (_, i) => ({ ...older, id: `P-${n + 1 + i}`, prompt: body(n + 1 + i) })));
+    view.switchScope("trash", { isThreePane: true });
+    assert.ok(engineMs(() => view.render(S.cx)) < DRAW, `${at}: Herdr lets a 回收站 of ${n} more draw`);
+    view.switchScope("all", { isThreePane: true });
+    await view.saveQueue;
+    await new Promise(setImmediate); // it hears of its save before the next library is there
+    Object.assign(S, { write, exec });
+  }
+});
+
+test("Prompts: it opens as wide as it was, a hair's breadth draws nothing again, and ✕ empties the search and nothing else", async () => {
+  const shape = (root) => { const out = []; (function walk(n) { if (!n?.kids) return; if (n.props.id || n.props.w) out.push([n.props.id, n.props.w]); n.kids.forEach(walk); })(root); return JSON.stringify(out); };
+  for (let seed = 3600; seed < 3614; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), width = 300 + int(1300), wide = r() < 0.5, props = wide ? { standalone: true } : {}, n = 3 + int(9);
+    const ui = await promptPanel({ one: [terminal("t1", "one")] }, { last: "t1", dock: !wide, prompts: Object.fromEntries(Array.from({ length: n }, (_, i) => [`P-${i + 1}`, `text ${i % 3} number ${i}`])) });
+    let drew = 0, stopped = 0, at = null, typing = 0;
+    S.cx.notify = () => { drew++; };
+    S.cx.stop_propagation = () => { stopped++; };
+    const size = (v, w) => { drew = 0; v.render(S.cx).handlers.on_size_change({ width: w, height: 800 }, S.cx); return drew; }, said = `seed ${seed}: ${width} px${wide ? ", in a tab" : ""}`;
+    size(ui.view, width);
+    // Herdr tells a new view its width only after the first draw.
+    const { default: Mod } = await import("../overlay/mods/prompt-manager/main.js"), next = new Mod();
+    S.props = props;
+    next.init(props, S.cx);
+    const first = shape(next.render(S.cx));
+    assert.equal(size(next, width), 0, `nothing is drawn twice (${said})`);
+    assert.equal(shape(next.render(S.cx)), first, `it jumps as it opens (${said})`);
+    assert.equal(size(next, width + 0.1 + r() * 0.8), 0, `a part of a pixel (${said})`);
+    assert.equal(size(next, width + 40), 1, `another width (${said})`);
+
+    const { view } = ui, listed = () => view.getPlan().items.map((p) => p.id), all = listed(), one = `P-${1 + int(n)}`;
+    if (width > 900) view.selectDetail(one, S.cx); // a narrow panel shows either the list or one prompt
+    const beside = view.detailId;
+    assert.ok(!ui.has("pm-q-clr"), `nothing to empty (${said})`);
+    view.searchInput.set_value(`${["number", "text", "nothing like it", " "][int(4)]} ${int(4)}`);
+    Object.assign(view, { scroll: { scroll_to_item(i) { at = i; }, release() {} } });
+    view.searchInput.focus = () => { typing++; };
+    [drew, stopped] = [0, 0];
+    ui.click("pm-q-clr");
+    assert.deepEqual([view.searchInput.value(), listed(), view.detailId, ui.has("pm-q-clr")], ["", all, beside, false], `the whole list again, and the same prompt beside it (${said})`);
+    assert.equal(stopped, 1, `the click goes through to what is below (${said})`);
+    assert.deepEqual([at, typing, drew > 0], [0, 1, true], `the list begins at its top, and the person types on (${said})`);
+    await view.saveQueue;
+  }
 });

@@ -107,7 +107,8 @@ export function normalizeMarkdownForPreview(input) {
   for (let i = 0; i < lines.length;) {
     const line = lines[i];
     const fm = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fm) {
+    // A line like ```npm i``` is code in a line, not the start of a block.
+    if (fm && (fence || fm[1][0] === "~" || !line.includes("`", fm[0].length))) {
       const mark = fm[1];
       if (!fence) fence = mark;
       else if (mark[0] === fence[0] && mark.length >= fence.length && !line.slice(fm[0].length).trim()) fence = null;

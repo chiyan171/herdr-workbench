@@ -35,13 +35,13 @@ export function computeWorktreePath(repoRoot, branchOrPr, baseDir = "") {
     throw new Error("Invalid repository root path.");
   }
   const slash = cleanRoot.lastIndexOf("/");
-  const parent = slash > 0 ? cleanRoot.slice(0, slash) : (winStyle ? `${cleanRoot.slice(0, 2)}/` : "/");
+  const parent = slash > 0 ? cleanRoot.slice(0, slash) : "/";
   const repoName = cleanRoot.slice(slash + 1) || "repo";
   const slug = slugifyBranch(branchOrPr);
   const rawBase = String(baseDir ?? "").trim();
   const normBase = rawBase ? (isWinDrivePath(rawBase) || winStyle ? rawBase.replace(/\\/g, "/") : rawBase) : "";
   const targetParent = normBase.replace(/\/+$/, "") || parent;
-  if ((!targetParent.startsWith("/") && !isWinDrivePath(targetParent)) || targetParent.split("/").includes("..") || /[\0\r\n]/.test(targetParent)) {
+  if ((!targetParent.startsWith("/") && !isWinDrivePath(`${targetParent}/`)) || targetParent.split("/").includes("..") || /[\0\r\n]/.test(targetParent)) {
     throw new Error("Invalid worktree base directory.");
   }
   const candidate = `${targetParent === "/" ? "" : targetParent}/${repoName}-wt-${slug}`;

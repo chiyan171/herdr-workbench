@@ -1,8 +1,6 @@
 // Finds the links in a text, and makes those of a Markdown document clickable.
 // No nested quantifiers: linear time also on hostile input, as QuickJS stops a mod after 50 ms.
-import { DOCVIEW_EXT, EXTERNAL_ONLY_EXT, HTML_EXT, isValidWwwHost, parseLinkPlace, validIpv4Port } from "./link-target.js";
-
-const KNOWN_TEXT_EXT = /\.(?:md|markdown|mdx|txt|log|json|jsonc|jsonl|ya?ml|toml|ini|cfg|conf|env|xml|css|scss|less|sass|js|mjs|cjs|jsx|ts|mts|cts|tsx|py|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|cxx|hpp|cs|php|sh|bash|zsh|fish|ps1|bat|sql|graphql|gql|vue|svelte|astro|lua|r|dart|ex|exs|erl|hs|ml|mli|clj|scala|zig|nim|proto|tf|tfvars|hcl|cmake|gradle|mk|tex|rst|adoc|org|diff|patch|plist|xcconfig|pbxproj|lock)$/i;
+import { isKnownPath, isValidWwwHost, parseLinkPlace, validIpv4Port } from "./link-target.js";
 
 const TRAILING_PUNCT = new Set([".", ",", ":", ";", "!", "?", "*"]);
 function trimTrailingPunctEnd(s, end) {
@@ -28,8 +26,6 @@ function trimBalanced(token) {
   }
   return end === token.length ? token : token.slice(0, end);
 }
-
-const isKnownPath = (p) => DOCVIEW_EXT.test(p) || HTML_EXT.test(p) || EXTERNAL_ONLY_EXT.test(p) || KNOWN_TEXT_EXT.test(p);
 
 function isTokenDelim(ch) {
   const c = ch.charCodeAt(0);
@@ -311,7 +307,8 @@ export function autolinkMarkdown(text) {
   let fence = null, offset = 0;
   for (const line of src.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (marker) {
+    // A line like ```npm i``` is code in a line, not the start of a block.
+    if (marker && (fence || marker[1][0] === "~" || !line.includes("`", marker[0].length))) {
       const mark = marker[1];
       if (!fence) fence = mark;
       else if (mark[0] === fence[0] && mark.length >= fence.length && !line.slice(marker[0].length).trim()) fence = null;

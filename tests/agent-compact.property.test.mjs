@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mulberry32 } from "./fuzz-rng.mjs";
 import { readFileSync, existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -754,4 +755,27 @@ test("AC8: compactOutcome reads what the real agents print", () => {
 
   assert.equal(compactOutcome({ ran: false, status: { state: "idle" }, screen: "> Nothing to compact yet.\n? for shortcuts" }).kind, "empty");
   assert.equal(compactOutcome({ ran: false, status: { state: "idle" }, screen: "Conversation compacted\n┃  /automation" }).kind, "not-run", "an older success is no proof");
+});
+
+test("AC9: the message says what became of the last compaction, whatever was tried before it and whatever stands around it", () => {
+  // What Claude Code, Codex, OpenCode, agy and Pi write at the end of one.
+  const SAID = {
+    done: [["  ⎿  Compacted (ctrl+o to see full summary)"], ["• Context compacted · 0s"], ["  ──────── Compaction ────────"], ["──── Conversation compacted ────"], [" Compacted from 1,811 tokens (ctrl+o to expand)"]],
+    failed: [["  ⎿  Error during compaction: API Error: 400 WHY"], ["  ──────── ✗ Compaction ────────", "     WHY"], ["⚠ agent executor error: pre-invocation hook: context summarization: Error 400 WHY"]],
+    empty: [["  ⎿  Error: No messages to compact"], ["  Compaction failed: Nothing to compact (session too small)"]],
+  };
+  const TALK = ["     - fix the login bug", "● I read the file.", "$ npm test", "  12 passed", "⚠ Heads up: Long threads can make the model less accurate.", "     Objective", "正文"];
+  for (let seed = 4900; seed < 5900; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], talk = (n) => Array.from({ length: int(n) }, () => pick(TALK));
+    const tried = Array.from({ length: 1 + int(3) }, () => pick(["done", "failed", "empty"])), why = (i) => `reason ${seed}-${i}`, last = tried.length - 1;
+    const screen = [...tried.flatMap((kind, i) => [...talk(4), "❯ /compact", ...pick(SAID[kind]).map((l) => l.replace("WHY", why(i))), ...(kind === "done" ? talk(4) : [])]), "────────", "❯", "────────"].join("\n");
+    // Claude keeps the error of a turn before, also when the compaction after it went well.
+    const status = r() < 0.4 ? { state: "error", msg: `API Error: 400 ${why(0)}` } : { state: pick(["done", "idle"]) };
+    const got = compactOutcome({ ran: true, status, screen }), at = `seed ${seed}: ${JSON.stringify(got)} for\n${screen}`;
+    assert.equal(got.kind, tried[last], at);
+    if (got.kind === "failed") assert.ok(got.reason.includes(why(last)), `the person is told why. ${at}`);
+    // Nothing on the screen: the agent's own word is what there is. It never ran: an older success is no proof.
+    if (status.state === "error") assert.deepEqual(compactOutcome({ ran: true, status, screen: talk(5).join("\n") }), { kind: "failed", reason: status.msg }, at);
+    assert.notEqual(compactOutcome({ ran: false, status: { state: "idle" }, screen }).kind, "done", at);
+  }
 });

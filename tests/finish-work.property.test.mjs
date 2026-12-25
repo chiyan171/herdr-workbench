@@ -8,6 +8,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import { mulberry32 } from "./fuzz-rng.mjs";
 import { agentIn, GATES } from "../scripts/finish-work.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -239,6 +240,36 @@ test("FIN11: a branch made with hooks off belongs to whoever commits on it first
   const r = L.finish("t1", "quiet");
   assert.equal(r.code, 0, r.out);
   assert.equal(L.ok("git branch --format='%(refname:short)'"), "dev\nidle");
+});
+
+test("FIN12: whoever merges, deletes and finishes a branch that was made with the hooks off, its commit and its open file are not lost, and it comes home only through its own session, whole and leaving nothing behind", posix, (t) => {
+  const SEED = 0xf12, rnd = mulberry32(SEED), pick = (list) => list[Math.floor(rnd() * list.length)], L = lab(t), log = [], who = ["t1", "t2"], me = pick(who), other = who.find((x) => x !== me), folder = L.wt("b"), text = `open ${rnd()}\n`;
+  const what = () => `seed ${SEED}, ${me} made it: ${log.join("; ")}`, open = path.join(folder, "open.txt");
+  const commit = L.ok("git -c core.hooksPath=/dev/null worktree add -q -b b ../b && cd ../b && echo b > b.txt && git add -A && git commit -qm b && git rev-parse HEAD", { as: me });
+  const check = (home = false) => {
+    const [all, dev] = L.ok("git rev-list --branches; echo =; git rev-list dev").split("=");
+    assert.deepEqual([all.includes(commit), dev.includes(commit), fs.existsSync(folder)], [true, home, !home], `${what()}: its commit is [there, in the base], and its folder is there`);
+    if (log.includes("open") && !home) assert.equal(fs.readFileSync(open, "utf8"), text, `${what()}: the open file`);
+  };
+  // No agent brings it home or takes it away by hand, not even the one that made it.
+  for (const act of ["open", "finish", "git merge -q b", "git branch -D b", "git update-ref -d refs/heads/b", "git worktree remove --force ../b; git branch -D b"].map((x) => [rnd(), x]).sort(([a], [b]) => a - b).map(([, x]) => x)) {
+    const as = act === "finish" ? other : pick(who);
+    log.push(act === "open" ? act : `${as} ${act}`);
+    if (act === "open") fs.writeFileSync(open, text);
+    else if (act === "finish") { const r = L.finish(as, "b"); assert.equal(r.code, 1, `${what()}\n${r.out}`); }
+    else L.agent(as, act);
+    check();
+  }
+  log.push(`${me} finish`);
+  const early = L.finish(me, "b");
+  assert.equal(early.code, 1, `${what()}: with an open file\n${early.out}`);
+  check();
+  fs.rmSync(open);
+  log.push("again, without the open file");
+  const r = L.finish(me, "b");
+  assert.equal(r.code, 0, `${what()}\n${r.out}`);
+  assert.deepEqual([L.sh("git rev-parse -q --verify refs/heads/b").code, L.sh("git config --get-regexp '^branch\\.b\\.finish'").code], [1, 1], `${what()}: something of it stays\n${r.out}`);
+  check(true);
 });
 
 test("FIN8: Claude is reminded once of committed work it left behind, and not while something still runs", posix, (t) => {

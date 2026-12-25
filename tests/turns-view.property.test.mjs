@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-turns-view-")));
@@ -488,5 +489,86 @@ test("TV13: when the line drops during a taking back, or right after it, the pag
     assert.equal(r.text("a.txt"), "a\n");
     assert.match(says(list), said);
     assert.ok(!every(list.render(cx)).some((n) => /^back-/.test(n.id ?? "")), "no button for what may be done already");
+  }
+});
+
+test("TV14: whatever could not be taken back, is not recorded, was written late or was lost with the line, the page says so, and has a button for what can be undone and for nothing else", posix, async () => {
+  for (const [seed, steps] of [[1, 1], [3, 2]]) {
+    reset();
+    const next = mulberry32(seed), n = (most) => Math.floor(next() * most), one = (list) => list[n(list.length)], some = (list, p) => list.filter(() => next() < p), said = [`seed ${seed}`];
+    const text = (first, last = "") => `${first}\n${"-\n".repeat(12)}${last}\n${"-\n".repeat(12)}`;
+    const names = ["top.txt", ...["d0", "d1", "d2"].flatMap((dir) => Array.from({ length: 1 + n(3) }, (_, i) => `${dir}/${i}.txt`))], r = repo(Object.fromEntries(names.map((name) => [name, text("was")]))), watch = new TurnWatch();
+    const list = () => mount({ overlay: "o", turns: { root: r.root, on: null, tab: "tab" } }), all = () => names.map((name) => r.text(name)), where = () => said.join("; ");
+    // What the page has: each row with its words, and whether it has a button.
+    const rows = (view) => every(view.render(cx)).filter((x) => /^turn-\d/.test(x.id ?? "")).map((x) => ({ id: x.id.slice(5), text: words(x).replace(/\u00a0/g, " "), button: every(x).some((k) => /^back-/.test(k.id ?? "")) }));
+    r.put("big.csv", Buffer.alloc(11 * 1048576, 65));
+    const big = next() < 0.5, changed = [names[0], ...some(names.slice(1), 0.7)];
+    await turn(watch, r, () => { for (const name of changed) r.put(name, text(`agent ${name}`)); if (big) r.put("big.csv", "short\n"); });
+    const held = new Map(some(changed, 0.6).map((name) => [name, fs.openSync(path.join(r.root, name), "a")])), inode = new Map([...held.keys()].map((name) => [name, fs.statSync(path.join(r.root, name)).ino]));
+    let view = await list();
+    for (let step = 0; step < steps; step++) {
+      // The person goes on in the middle of some: what both changed is put together, in a new file.
+      for (const name of some(names, 0.4)) if (r.text(name)) { const all = r.text(name).split("\n"); all[15] = `mine ${step}`; fs.writeFileSync(path.join(r.root, name), all.join("\n")); said.push(`${name} is edited`); }
+      const open = rows(view).filter((x) => x.button);
+      if (!open.length) break;
+      const pick = one(open), shut = some(["d0", "d1", "d2"], 0.4), cut = one([[], [], ["list"], ["back"], ["back", "list"]]), before = all();
+      said.push(`${pick.text} is pressed${shut.length ? `, ${shut} closed` : ""}${cut.length ? `, no answer to ${cut}` : ""}`);
+      await click(view, `back-${pick.id}`);
+      if (step === 0 && big) assert.match(says(view), /没有记录：big\.csv/, where());
+      if (!button(view, "turn-yes")) { assert.match(says(view), /不能|已经是那时的样子|没有能撤回的内容/, where()); view = await list(); continue; }
+      const planned = every(view.render(cx)).filter((x) => /^turn-file-/.test(x.id ?? "")).map((x) => words(x)).filter((x) => !x.includes(".herdr-")).map((x) => names.find((name) => x.includes(name))).filter(Boolean);
+      for (const dir of shut) fs.chmodSync(path.join(r.root, dir), 0o500);
+      // The line drops after the other end did it: the answer is lost, not the work.
+      W.exec = async (...a) => { const command = a[1].at(-2), answer = await real(...a); if (cut.includes(command)) throw new Error("connection closed"); return answer; };
+      try { await click(view, "turn-yes"); } finally { W.exec = real; for (const dir of shut) fs.chmodSync(path.join(r.root, dir), 0o700); }
+      const now = all(), same = planned.filter((name) => now[names.indexOf(name)] === before[names.indexOf(name)]), copies = fs.readdirSync(r.root, { recursive: true }).filter((name) => /\.herdr-\d/.test(name)), left = same.filter((name) => !copies.some((copy) => copy.startsWith(`${name}.`))), told = says(view), named = left.filter((name) => told.includes(name));
+      if (cut.includes("back")) assert.match(told, /中途断了/, where());
+      else if (left.length < same.length) assert.match(told, /旁边/, where()); // what an undo can't put in its place is beside it
+      else if (left.length) { assert.match(told, left.length === planned.length ? /一个文件都没有/ : new RegExp(`${left.length} 个没有做成`), where()); assert.ok(named.length >= Math.min(3, left.length), `${where()}: ${left} were left, it says: ${told}`); } else assert.match(told, /已(撤回|恢复) \d+ 个文件/, where());
+      if (cut.includes("list")) { assert.match(told, /没有读到/, where()); assert.deepEqual(rows(view), [], `${where()}: rows from before`); }
+      view = await list();
+      if (left.length && left.length === same.length && left.length < planned.length) assert.ok(rows(view).some((x) => x.text.includes(`${left.length} 个没有做成`) && left.some((name) => x.text.includes(name))), `${where()}: no row says what was left: ${JSON.stringify(rows(view))}`);
+      // A program that still has a file open that was taken away.
+      const name = [...held.keys()].find((name) => { try { return fs.statSync(path.join(r.root, name)).ino !== inode.get(name); } catch { return true; } });
+      if (name) {
+        fs.writeSync(held.get(name), `late ${name}\n`); fs.closeSync(held.get(name)); held.delete(name); said.push(`late into ${name}`);
+        view = await list();
+        // One that was only undone in part is offered as that.
+        const fresh = rows(view).filter((x) => /又有新内容|一部分/.test(x.text));
+        assert.ok(fresh.length && fresh.every((x) => x.button), `${where()}: nothing offers it: ${JSON.stringify(rows(view))}`);
+      }
+    }
+    for (const fd of held.values()) fs.closeSync(fd);
+    if (steps === 1) continue; // each step is some seconds of Git
+    // A turn with only what is not recorded, and a record that a power cut damaged.
+    r.put("big.csv", Buffer.alloc(11 * 1048576, 65));
+    await turn(watch, r, () => r.put("big.csv", "short\n"));
+    view = await list();
+    await click(view, `back-${rows(view)[0].id}`);
+    assert.match(says(view), /没有能撤回的内容 没有记录：big\.csv/, where());
+    view = await list();
+    const was = rows(view), hurt = one(was), store = path.join(r.root, ".git/herdr-turns"), oid = r.git(`--git-dir=${store}`, "rev-parse", `refs/turns/${hurt.id}`), at = path.join(store, "objects", oid.slice(0, 2), oid.slice(2));
+    fs.chmodSync(at, 0o644); fs.writeFileSync(at, "");
+    for (const x of rows(await list())) if (x.id === hurt.id) assert.deepEqual([x.button, /记录坏了/.test(x.text)], [false, true], where()); else assert.ok(!/坏了/.test(x.text) && (x.button || !was.find((y) => y.id === x.id).button || /撤回了|恢复了/.test(hurt.text)), `${where()}: ${x.text}`);
+  }
+});
+
+test("TV15: old turns are cleaned within a day of their time, whatever a clock that was wrong for a while said, and no folder is asked more than once an hour", async () => {
+  const HOUR = 3600000, DAY = 24 * HOUR;
+  for (let seed = 1; seed <= 12; seed++) {
+    reset();
+    const next = mulberry32(seed), n = (most) => Math.floor(next() * most), where = { store: "/w/.git/herdr-turns", base: "/w" }, said = [`seed ${seed}`];
+    const asked = []; let now = Date.now(), off = 0;
+    // What is told by the machine that has the folder: when the oldest one is a week old, by the clock it had then.
+    const due = () => now + off + n(7 * 24) * HOUR;
+    stub({ start: { root: "/w", id: "id1", where }, end: () => ({ code: 0, stdout: JSON.stringify({ files: 1, next: due() }), stderr: "" }), trim: () => { asked.push(now); return { code: 0, stdout: JSON.stringify({ left: 1, next: due() }), stderr: "" }; } });
+    const watch = new TurnWatch(), clock = Date.now, look = async (list) => { Date.now = () => now + off; try { await see(watch, list, now + off); } finally { Date.now = clock; } };
+    off = n(3) ? 0 : (n(60) - 30) * DAY; said.push(`the clock is ${off / DAY} days off`);
+    for (const status of ["idle", "working", "idle"]) await look([agent("t1", "/w", status)]);
+    off = 0;
+    asked.push(now); // it was new then
+    for (let hour = 0; hour < 20 * 24; hour += 12) { now += 12 * HOUR; if (n(20) === 0) { off = (n(40) - 20) * DAY; said.push(`for 12 hours at ${hour} h ${off / DAY} days off`); } const before = asked.length; await look([]); off = 0; assert.ok(asked.length - before <= 1, said.join("; ")); }
+    asked.push(now);
+    for (let i = 1; i < asked.length; i++) assert.ok(asked[i] - asked[i - 1] <= 8 * DAY, `${said.join("; ")}: not cleaned for ${(asked[i] - asked[i - 1]) / DAY} days`);
   }
 });

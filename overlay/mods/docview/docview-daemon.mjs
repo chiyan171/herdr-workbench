@@ -1341,7 +1341,7 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
   }
 
   if (FAST_SHEETS.has(ext)) {
-    const out = path.join(cacheDir, `${key}.v3.s${sheetIdx}.json`);
+    const out = path.join(cacheDir, `${key}.v4.s${sheetIdx}.json`);
     let data = null;
     if (exists(out)) {
       try { data = JSON.parse(await fsp.readFile(out, "utf8")); } catch { data = null; }
@@ -1356,7 +1356,7 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
           const maxPre = Math.min(wb.sheetCount, 8);
           setImmediate(async () => {
             for (let i = 1; i < maxPre; i++) {
-              const sOut = path.join(cacheDir, `${key}.v3.s${i}.json`);
+              const sOut = path.join(cacheDir, `${key}.v4.s${i}.json`);
               if (exists(sOut)) continue;
               try { await atomicWrite(sOut, JSON.stringify(wb.parseSheet(i))); } catch { break; }
             }
@@ -1583,7 +1583,7 @@ function isAlreadyCached(filePath) {
     const st = fs.statSync(filePath);
     if (!st.isFile() || st.size === 0 || st.size > PREWARM_MAX_BYTES) return true;
     const ext = extOf(filePath), key = keyOf(filePath, st);
-    if (FAST_SHEETS.has(ext)) return exists(path.join(cacheDir, `${key}.v3.s0.json`));
+    if (FAST_SHEETS.has(ext)) return exists(path.join(cacheDir, `${key}.v4.s0.json`));
     if (DELIMITED.has(ext)) return exists(path.join(cacheDir, `${key}.delim.json`));
     if (LEGACY_SHEETS.has(ext)) return exists(path.join(cacheDir, `${key}.legacy.json`));
     if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) return Boolean(findCachedPageFile(key, 1)) && exists(path.join(cacheDir, `${key}.pages`));

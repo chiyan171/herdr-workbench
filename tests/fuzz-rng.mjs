@@ -8,3 +8,15 @@ export function mulberry32(seed) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+
+/** Random picks from one seed. */
+export function dice(seed) {
+  const rng = mulberry32(seed);
+  const int = (n) => Math.floor(rng() * n);
+  const hex = (n) => Array.from({ length: n }, () => int(16).toString(16)).join("");
+  return {
+    int, hex, chance: (p) => rng() < p, pick: (xs) => xs[int(xs.length)], some: (xs) => xs.filter(() => rng() < 0.5),
+    uuid: () => [8, 4, 4, 4, 12].map(hex).join("-"),
+    shuffle: (xs) => xs.map((x) => [rng(), x]).sort((a, b) => a[0] - b[0]).map((x) => x[1]),
+  };
+}

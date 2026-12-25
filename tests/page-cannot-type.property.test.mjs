@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findChrome } from "../overlay/mods/file-editor/html-daemon.mjs";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SWIFT = path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift");
@@ -41,7 +42,8 @@ if [ "$1" = get ]; then
   runs=claude; case $3 in t1|t3|t5) runs=zsh ;; esac
   printf '{"state":"live","status":{"state":"%s"},"foreground":{"name":"%s"}}' "$(cat "$HOME/$3.status" 2>/dev/null)" $runs; exit
 fi
-if [ "$1" = put ]; then [ ! -e "$HOME/no-put" ] || { echo "box is away" >&2; exit 1; }; echo "/remote/$(basename "$3")"; exit; fi
+if [ "$1" = put ]; then [ ! -e "$HOME/no-put" ] || { echo "box is away" >&2; exit 1; }; echo "$(cat "$HOME/there" 2>/dev/null || echo /remote)/$(basename "$3")"; exit; fi
+if [ "$1" = connect ]; then read -r line; printf %s "$line" > "$HOME/long-$$"; echo '{"result":{}}'; exit; fi
 [ "$1" = send ] || exit 0
 shift; [ "$1" != --json ] || shift
 if [ "$1" = --if ]; then
@@ -49,6 +51,7 @@ if [ "$1" = --if ]; then
   shift 2
 fi
 [ "$1" != -- ] || shift
+if [ -e "$HOME/slow" ]; then mkdir "$HOME/typing-$(printf %s "$1" | tr / _)" || echo "$1" >> "$HOME/mixed"; sleep 0.05; rmdir "$HOME/typing-$(printf %s "$1" | tr / _)"; fi
 printf %s "$2" > "$HOME/sent-$(printf %s "$1" | tr / _)-$$"
 `;
 const row = (terminal, app, status) => ({ id: `tb-${terminal}`, name: terminal, terminals: [{ terminal, app, status }] });
@@ -101,6 +104,14 @@ async function attack() {
 }
 </script>`;
 
+// What a page gives to all that is in it.
+const LOOKS = ["color", "fontSize", "fontFamily", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "wordSpacing", "textTransform", "textAlign", "textIndent", "whiteSpace", "cursor", "position", "zIndex", "pointerEvents", "opacity", "filter", "transform"];
+const sheets = () => Array.from({ length: 60 }, (_, seed) => {
+  const rnd = mulberry32(seed + 1), pick = (all) => all[Math.floor(rnd() * all.length)];
+  const rule = () => pick(["color: red", "font-size: 41px", "font-family: serif", "font-weight: 900", "font-style: italic", "line-height: 3", "letter-spacing: 9px", "word-spacing: 9px", "text-transform: uppercase", "text-align: right", "text-indent: 40px", "white-space: pre", "cursor: wait", "position: static", "z-index: 1", "pointer-events: all", "opacity: 0.2", "filter: blur(3px)", "transform: scale(2)"]);
+  return `${pick(["*", "div", "html > *", "body *", "#__herdr_annotator_host", ":root, :root *"])} { ${Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => `${rule()}${rnd() < 0.7 ? " !important" : ""};`).join(" ")} }`;
+});
+
 let site, base, reports = [], daemon;
 const reported = (k, top = true) => until(`the page to report ${k}`, () => reports.find((r) => r.k === k && r.top === top));
 before(async () => {
@@ -115,6 +126,12 @@ before(async () => {
   site = http.createServer((req, res) => {
     if (req.url === "/report") { let b = ""; req.on("data", (c) => { b += c; }).on("end", () => { reports.push(JSON.parse(b)); res.end(); }); return; }
     res.setHeader("content-type", "text/html; charset=utf-8");
+    if (req.url === "/styles") return res.end(`<!doctype html><title>styles</title><style id=own></style><h1 id=hero>Hero</h1><script>(async () => {
+      const host = () => document.getElementById("__herdr_annotator_host"), looks = () => { const s = getComputedStyle(host()); return Object.fromEntries(${JSON.stringify(LOOKS)}.map((k) => [k, s[k]])); };
+      while (!host()) await new Promise((r) => setTimeout(r, 50));
+      const was = looks(), found = ${JSON.stringify(sheets())}.map((css) => { own.textContent = css; return [css, looks()]; });
+      fetch("/report", { method: "POST", body: JSON.stringify({ k: "styles", v: { was, found }, top: true }) });
+    })()</script>`);
     if (req.url === "/strict") {
       res.setHeader("content-security-policy", "default-src 'none'");
       return res.end("<!doctype html><title>strict</title><h1 id=hero>Hero</h1><script>document.title = 'broken into'</script>");
@@ -196,6 +213,61 @@ test("an annotation sent again arrives as it did the first time", { skip: NO_SH 
   } finally { fs.rmSync(path.join(tmp, "no-put")); }
 });
 
+test("whatever is sent, and however much at once: each text reaches its agent once, whole and by itself, and nothing reaches a shell", { skip: NO_SH }, async () => {
+  const shot = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=", clean = (t) => t.replace(/[^\P{Cc}\n\t]/gu, "");
+  // Where it arrived, and what: a long text goes another way.
+  const arrived = () => [...sent(), ...fs.readdirSync(tmp).filter((f) => f.startsWith("long-")).map((f) => { const { params } = JSON.parse(fs.readFileSync(path.join(tmp, f), "utf8")); fs.rmSync(path.join(tmp, f)); return { to: params.terminal.replace("/", "_"), text: params.text }; })];
+  fs.writeFileSync(path.join(tmp, "slow"), "");
+  try {
+    for (const seed of [1, 2]) {
+      forget();
+      const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], word = () => Array.from({ length: 1 + Math.floor(rnd() * 12) }, () => pick(["a", "中", " ", "$&", "$1", "%", "\n", "\t", "\r", "\x1b[201~", "\x9b", "\0", "`", "'", '"', "\\"])).join("");
+      const there = `/home/me ${pick(["$&", "$'", "$$"])}`;
+      fs.writeFileSync(path.join(tmp, "there"), there);
+      const notes = Array.from({ length: 6 }, (_, i) => ({
+        terminal: ["box/t6", "t2", "t2", pick(["t1", "t3"]), "t5", "t2"][i], globalNote: `note ${i}. ${word()}${i === 1 ? "long ".repeat(250000) : ""}`,
+        url: pick(["http://shop.test/a?b=%", "file:///tmp/100%.html", "file:///tmp/a%20b.html"]), annotations: [{ selector: `#a${word()}`, text: word(), comment: `do ${i}` }], ...((i === 0 || rnd() < 0.5) && { screenshotBase64: shot }),
+      }));
+      const order = [], answers = notes.map(async (n, i) => { const a = await annotator("/submit", n); order.push(i); return a; });
+      await sleep(30);
+      order.push((await annotator("/health")).ok);
+      const records = await Promise.all(answers);
+      for (const [i, a] of records.entries()) assert.equal(Boolean(a.record), Boolean(STATUS[notes[i].terminal]) && notes[i].terminal !== "t5", `seed ${seed}: note ${i} to ${notes[i].terminal} about ${notes[i].url}: ${a.error}`);
+      assert.equal(order[0], true, `seed ${seed}: who asks after the daemon while it sends hears from it`);
+      const check = (what, all) => {
+        const got = arrived(), wanted = all.filter(({ to }) => STATUS[to] && to !== "t5");
+        assert.deepEqual(got.map((g) => g.to).sort(), wanted.map((w) => w.to.replace("/", "_")).sort(), `seed ${seed}: ${what} goes to the agents it was for, once each`);
+        for (const { to, parts, record } of wanted) {
+          const at = got.findIndex((g) => g.to === to.replace("/", "_") && parts.every((p) => g.text.includes(p)));
+          assert.ok(at >= 0, `seed ${seed}: ${what} is whole: ${JSON.stringify(parts).slice(0, 300)}, got ${JSON.stringify(got).slice(0, 600)}`);
+          assert.equal(got[at].text, clean(got[at].text), `seed ${seed}: nothing in it ends the paste`);
+          if (record.screenshotPath) assert.ok(got[at].text.includes(`${to === "box/t6" ? there : path.join(dataRoot, "captures")}/${path.basename(record.screenshotPath)}\n`), `seed ${seed}: ${what} names the picture where the agent is: ${record.screenshotPath}`);
+          got.splice(at, 1);
+        }
+      };
+      const all = notes.map((n, i) => ({ to: n.terminal, record: records[i].record, parts: [n.url, clean(n.globalNote.trim()), `do ${i}`] }));
+      check("a note", all);
+      assert.ok(!fs.existsSync(path.join(tmp, "mixed")), `seed ${seed}: never two at once in a terminal`);
+      forget();
+      const again = [{ ...pick(all.filter((a) => a.record?.prompt.length < 1000)), to: pick(["t2", "t4"]) }];
+      for (const a of again) a.record = (await annotator("/resend", { id: a.record.id, terminal: a.to })).record ?? a.record;
+      // Its picture stays on the machine it was put on first.
+      check("a note sent again", again.map((a) => ({ ...a, record: {} })));
+    }
+  } finally { for (const f of ["slow", "there", "mixed"]) fs.rmSync(path.join(tmp, f), { force: true }); }
+});
+
+test("a note with a picture of any screen arrives, up to a full one of the largest", { skip: NO_SH }, async () => {
+  const rnd = mulberry32(5);
+  for (const mb of [1, 12, 20, 33].map((n) => n + rnd() * 10)) {
+    forget();
+    const picture = Buffer.alloc(Math.round(mb * 0.75 * 1024 * 1024), 7), said = await annotator("/submit", { terminal: "t2", globalNote: "see it", url: "http://shop.test/", annotations: [], screenshotBase64: picture.toString("base64") }).catch((e) => ({ error: e.message }));
+    assert.ok(said.record && picture.equals(fs.readFileSync(said.record.screenshotPath)), `${mb.toFixed(1)} MB: ${said.error}`);
+    assert.equal(sent().length, 1);
+    fs.rmSync(said.record.screenshotPath);
+  }
+});
+
 // Started as the web view host starts it: by its path, in a home of its own.
 const homes = [];
 function bootAnnotator(name) {
@@ -225,6 +297,28 @@ test("a new annotator daemon ends the old one of its own data folder, and no oth
   await until("the odd folder name to match itself", () => other.child.exitCode !== null || other.child.signalCode !== null);
 });
 
+test("whoever starts an annotator daemon, when and how often: in the end each data folder has one, that of its state file", { skip: NO_SH, timeout: 60000 }, async () => {
+  const gone = (d) => d.child.exitCode !== null || d.child.signalCode !== null;
+  // Folders that match each other when the name of one is read as a pattern, or as a part of another.
+  for (const [seed, names] of [["s1 (1)", "s1 1"], ["s2.b", "s2xb"]].entries()) {
+    const rnd = mulberry32(seed + 1), all = new Map(names.map((n) => [n, []]));
+    for (let step = 0; step < 4; step++) {
+      const name = names[Math.floor(rnd() * 2)], mine = all.get(name), others = [...all].filter(([n]) => n !== name).flatMap(([, ds]) => ds.filter((d) => !gone(d)));
+      // It no longer answers, or it was told to go and did not yet.
+      if (mine.length && rnd() < 0.6) fs.rmSync(mine.at(-1).state, { force: true });
+      const together = Array.from({ length: rnd() < 0.5 ? 3 : 1 }, () => bootAnnotator(name));
+      mine.push(...together);
+      const at = `seed ${seed + 1}, step ${step}, ${name}`;
+      await until(`${at}: one of them is left, and it is the one everybody asks`, () => {
+        const left = mine.filter((d) => !gone(d));
+        try { return left.length === 1 && JSON.parse(fs.readFileSync(left[0].state, "utf8")).pid === left[0].child.pid; } catch { return false; }
+      }, 5000);
+      assert.deepEqual(together.map((d) => d.child.signalCode).filter(Boolean), [], `${at}: those that start together do not end each other`);
+      assert.deepEqual(others.filter(gone), [], `${at}: the daemon of another folder stays`);
+    }
+  }
+});
+
 let hostBin = "";
 async function openHost(home) {
   const root = path.join(home, "data/web-viewer"), state = path.join(root, "daemon.json");
@@ -234,6 +328,7 @@ async function openHost(home) {
     execFileSync("/usr/bin/swiftc", ["-Onone", SWIFT, "-o", path.join(tmp, "herdr-webview"), "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 60000 });
     hostBin = path.join(tmp, "herdr-webview");
   }
+  fs.rmSync(state, { force: true }); // of the host before this one
   const child = spawn(hostBin, [state, root], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: home } }); // its web data stays out of the person's Library
   const close = async () => { child.kill(); await new Promise((r) => (child.exitCode === null && child.signalCode === null ? child.once("exit", r) : r())); };
   try {
@@ -259,6 +354,17 @@ test("WKWebView: a page and its frames cannot send, before or after the person o
     assert.ok(fs.existsSync(path.join(tmp, "asked")), "the panel itself still reaches the host: it asked for the agents");
     await host("/annotate", { tabId: "a", mode: "collapse" });
     assert.equal((await reported("shut")).v.panel, false, "a page cannot open the panel again");
+  } finally { await close(); }
+});
+
+test("WKWebView: whatever styles a page has, the panel looks as ever", { skip: NO_SH || NO_WK, timeout: 90000 }, async () => {
+  reports = [];
+  const { host, close } = await openHost(tmp);
+  try {
+    await host("/open", { tabId: "s", url: `${base}/styles`, visible: false });
+    await host("/annotate", { tabId: "s", mode: "expand" });
+    const { was, found } = (await reported("styles")).v;
+    for (const [i, [css, is]] of found.entries()) assert.deepEqual(is, was, `seed ${i + 1}: ${css}`);
   } finally { await close(); }
 });
 

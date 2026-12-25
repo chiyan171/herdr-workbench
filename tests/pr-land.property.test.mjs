@@ -1,7 +1,11 @@
 // The end of a pull request: merged now, or by the server when it may, and taken back. See forge-harness.mjs for what is real here.
 import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
-import { posix, settle, W, world } from "./forge-harness.mjs";
+import { mulberry32 } from "./fuzz-rng.mjs";
+import { gitEnv, hurry, posix, ROOT, settle, tmp, W, world } from "./forge-harness.mjs";
 
 const { saveForgeConfig } = await import("../overlay/mods/git-panel/forge-cli.js");
 const both = (name, fn) => { for (const provider of ["github", "gitlab"]) test(`${provider}: ${name}`, posix, () => fn(provider)); };
@@ -316,4 +320,90 @@ both("all of it is done as the account fixed to the repository", async (provider
     assert.equal(w.read().pulls.length, 2);
     assert.deepEqual(w.read().log.filter((l) => l.token !== "tok-work").map((l) => l.name), []);
   } finally { await saveForgeConfig({}); }
+});
+
+// ---- pr-cli.mjs by itself, many at once: each case has a server of its own
+
+// The pull request 7 on a server that all cases below share: each has a copy, and no git runs to make that. `grow` makes the
+// commits of many branches with one git: [name, from, [[message, { file: text }, the other parent of a merge]]].
+let shared = null, made = 0;
+const headOf = (bare, name) => fs.readFileSync(path.join(bare, "refs/heads", name), "utf8").trim();
+function grow(bare, branches) {
+  const data = (text) => `data ${Buffer.byteLength(text)}\n${text}\n`;
+  execFileSync("git", ["--git-dir", bare, "fast-import", "--quiet"], { env: gitEnv, input: branches.map(([name, from, commits]) => commits.map(([message, files, other], k) =>
+    `commit refs/heads/${name}\ncommitter a <a@example.com> 1 +0000\n${data(message)}${k || !from ? "" : `from ${from}\n`}${other ? `merge ${other}\n` : ""}${Object.entries(files).map(([file, text]) => `M 100644 inline ${file}\n${data(text)}`).join("")}`).join("\n")).join("\n") });
+}
+function server() {
+  if (shared) return shared;
+  const bare = path.join(tmp, "land.git"), pull = { repo: "o/r", number: 7, from: "o/r", branch: "feat", base: "main", title: "Two", body: "", draft: false, state: "open", author: "me", reviewers: [], checks: [] };
+  execFileSync("git", ["init", "-q", "--bare", "--template=", "-b", "main", bare], { env: gitEnv });
+  grow(bare, [["main", null, [["base", { "a.txt": "one\n" }]]]]);
+  grow(bare, [["feat", headOf(bare, "main"), [["two", { "a.txt": "one\ntwo\n" }], ["three", { "b.txt": "three\n" }]]]]);
+  grow(bare, [["late", headOf(bare, "feat"), [["late", { "late.txt": "x\n" }]]]]);
+  return shared = { bare, sha: headOf(bare, "feat"), late: headOf(bare, "late"), state: { me: "me", repo: "-", number: 0, log: [], faults: [], next: 12, pulls: [pull], repos: { "o/r": { id: 70, bare, parent: null, default: "main", people: ["me", "bob"] } } } };
+}
+// A copy of `from`: { bare, state }. run(op, more): what the program says.
+function alone(provider, from, set = () => {}) {
+  const dir = path.join(tmp, `x${++made}`), bare = path.join(dir, "r.git"), file = path.join(dir, "state.json"), state = structuredClone(from.state);
+  fs.mkdirSync(path.join(dir, "data/pr-review"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "data/forge-config.json"), "{}");
+  fs.cpSync(from.bare, bare, { recursive: true });
+  state.repos["o/r"].bare = bare;
+  set(state, (name, sha) => fs.writeFileSync(path.join(bare, "refs/heads", name), `${sha}\n`));
+  fs.writeFileSync(file, JSON.stringify(state));
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  return { bare, read, change: (more) => fs.writeFileSync(file, JSON.stringify({ ...read(), ...more })), run: (op, more = {}) => new Promise((done) => {
+    const job = path.join(dir, `job-${op}.json`);
+    fs.writeFileSync(job, JSON.stringify({ op, dir: path.join(dir, "data/pr-review"), bin: path.join(tmp, "bin", provider === "gitlab" ? "glab" : "gh"), pr: { provider, repo: provider === "gitlab" ? "gitlab.com/o/r" : "o/r", number: 7 }, ...more }));
+    execFile(process.execPath, [...hurry, path.join(ROOT, "overlay/mods/git-panel/pr-cli.mjs"), job], { env: { ...gitEnv, FORGE_STATE: file }, encoding: "utf8" }, (_e, stdout) => done(JSON.parse(stdout)));
+  }) };
+}
+
+both("whatever the server does and whoever pushes, only the commit that was seen is merged, and merged is said only of what is merged", async (provider) => {
+  const all = server(), gitlab = provider === "gitlab", { sha } = all;
+  // Each way it can go comes once or twice; the rest is by chance.
+  await Promise.all([["between"], ["between"], ["before"], [null, "lost"], [null, "lost"], [null, "timeout"], [null, "timeout"], [null], [null], [null]].map(async ([push, trouble = null], i) => {
+    const rand = mulberry32((i + 1) * 9973), of = (list) => list[Math.floor(rand() * list.length)], waits = trouble === "timeout"; // only what GitHub does itself later ends like that
+    const checks = waits ? of([RUNNING, FAILED]) : of([[], [], RUNNING, FAILED]), rules = { needs: waits || rand() < 0.7, queue: !gitlab && !waits && rand() < 0.2 }, later = checks.length > 0 && (rules.needs || rand() < 0.5) || rules.queue, how = of(["merge", "squash"]);
+    const fault = trouble === "timeout" && gitlab ? "lost" : trouble, merge = later && !gitlab ? "graphql Enable$" : "^PUT ";
+    const x = alone(provider, all, (S, put) => {
+      Object.assign(S.repos["o/r"], rules); Object.assign(S.pulls[0], { checks });
+      if (push === "before") put("feat", all.late);
+      if (push === "between") S.then = { match: gitlab ? "^GET projects/o%2Fr$" : "graphql Queue$", bare: S.repos["o/r"].bare, branch: "feat", sha: all.late };
+      if (fault) S.faults = [{ match: merge, times: 1, how: fault }];
+    });
+    const said = await x.run("merge", { sha, later, method: how, deleteBranch: rand() < 0.3 }), now = x.read(), p = now.pulls[0];
+    const about = `seed ${i + 1}: ${JSON.stringify({ checks: checks[0]?.state, ...rules, later, how, push, fault })}: ${JSON.stringify(said)}`;
+    assert.equal(p.state === "merged" || Boolean(p.auto) || Boolean(p.queued), said.ok && said.outcome !== "open", about);
+    if (said.ok) assert.equal(said.outcome === "merged", p.state === "merged", about);
+    if (push) assert.deepEqual([p.state, p.auto ?? null, said.error?.kind], ["open", null, "moved"], `${about}: a commit that nobody looked at`);
+    // An answer that got lost is looked for: the server is there, so nobody is left in doubt.
+    else if (p.state === "merged" || p.auto || p.queued) assert.equal(said.ok, true, about);
+    else assert.ok(!fault || said.error?.kind === "refused" || said.outcome === "open", about);
+    assert.equal(now.log.filter((l) => new RegExp(merge).test(typeof l.body === "string" ? `${l.name} ${l.body}` : l.name)).length <= 1, true, `${about}: asked once`);
+  }));
+});
+
+both("what takes a merged one back takes back all of it and nothing else, whatever is on the target and wherever the first try broke off", async (provider) => {
+  const all = server(), gitlab = provider === "gitlab", rand = mulberry32(65537), of = (list) => list[Math.floor(rand() * list.length)];
+  // What the server leaves of a merge, each way. What came on main after it is on a branch of its own for each case.
+  const files = { "a.txt": "one\ntwo\n", "b.txt": "three\n" }, main = headOf(all.bare, "main"), { bare } = alone(provider, all);
+  grow(bare, [["merge", main, [["Merge pull request #7", files, all.sha]]], ["squash", main, [["Two (#7)", files]]]]);
+  const own = 'Revert "something else"', faults = [null, { how: "down", blind: true }, { how: "lost" }, gitlab ? { how: "lost", blind: true } : { how: "timeout" }];
+  const cases = faults.map((fault, i) => ({ i, how: i % 2 ? "merge" : "squash", fault, after: [...Array.from({ length: Math.floor(rand() * 3) }, () => "Another one"), ...(i === 1 || rand() < 0.5 ? [i === 1 ? own : of([own, "Revert it"])] : [])],
+    match: !gitlab ? "graphql Revert$" : i === 1 ? "/revert$" : of(["/revert$", "^POST .*/repository/branches"]) }));
+  grow(bare, cases.filter((c) => c.after.length).map(({ i, how, after }) => [`after${i}`, headOf(bare, how), after.map((message, k) => [message, { [`after${k}.txt`]: `${k}\n` }])]));
+  await Promise.all(cases.map(async ({ i, how, fault, after, match }) => {
+    const main = headOf(bare, after.length ? `after${i}` : how), about = `case ${i}: ${how}, then ${JSON.stringify(after)}, ${fault ? `${match} ${JSON.stringify(fault)}` : "no fault"}`;
+    const x = alone(provider, { bare, state: all.state }, (S, put) => { put("main", main); Object.assign(S.pulls[0], { state: "merged", how, sha: all.sha, merged: headOf(bare, how) }); if (fault) S.faults = [{ match, times: 1, ...fault }]; });
+    let said = await x.run("revert");
+    // Nobody answered any more: the person asks again later.
+    if (fault?.blind) { assert.equal(said.ok, false, about); x.change({ faults: [], blind: false }); said = await x.run("revert"); }
+    const { pulls } = x.read(), p = pulls.at(-1);
+    assert.equal(said.ok, true, `${about}: ${said.error?.message}`);
+    assert.deepEqual([pulls.length, p.state, p.base, headOf(x.bare, "main")], [2, "open", "main", main], about);
+    // What main has more than before the merge, once this is in too, is what came after it.
+    const diff = execFileSync("git", ["--git-dir", x.bare, "diff", "--name-only", `${pulls[0].merged}^1`, p.branch], { env: gitEnv, encoding: "utf8" });
+    assert.deepEqual(diff.split("\n").filter(Boolean), after.map((_, k) => `after${k}.txt`), about);
+  }));
 });

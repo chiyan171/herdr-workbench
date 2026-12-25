@@ -14,6 +14,7 @@ const REPLAY = [8, 18, 20, 41, 53, 63, 75, 99, 109, 132, 141, 179, 181, 244, 389
   15173, 17907, 18921, 19833, 25428, 32758, 37474, 40105, 42032, 53940, 54542, 55874, 62901, 63225, 76389, 89853, 97446, 126141, 136283, 165641, 190120, 242665, 441312, 1000027, 1000104, 1000172, 1000290, 1000590, 1001188, 1001484, 1001844, 1002030, 1005408, 1007554, 1028437, 1065227, 1085395, 1087146, 1123061, 1151646, 1174928, 1233480, 3001166, 3002202, 3004917, 3005758];
 const CASES = Number(process.env.FUZZ_CASES || 300), FROM = Number(process.env.FUZZ_FROM || 1_000_001);
 const LIMITS = 1_000_000; // runs with a seed above it have usage limits too; those below stay as they were
+const TYPING = 4_000_000; // above this one the person also types for a long time, and agents draw a suggestion into an empty box
 
 const G = globalThis.__aoFuzz = { w: null };
 globalThis[Symbol.for("herdr.nodeBin.v1")] = "node";
@@ -31,8 +32,8 @@ const kit = `const el = () => new Proxy(() => {}, { get: (_t, k) => k === "then"
   export const div = el, v_flex = el, h_flex = el, svg = el, Scrollbar = { vertical: el, horizontal: el }, ScrollHandle = { new: el }, Input = { new: el }, Textarea = Input, InputState = { new: () => new F() }, TextareaState = InputState, v_virtual_list = el;`;
 const fsp = `${w}
   const gone = (p) => { if (!W().disk.has(p)) throw new Error("ENOENT " + p); };
-  export const mkdir = async () => {}, access = (p) => W().io(() => gone(p)), readFile = (p) => W().io(() => { gone(p); return W().disk.get(p); });
-  export const unlink = (p) => W().io(() => { W().disk.delete(p); }), writeFile = (p, text) => W().io(() => W().write(p, text));`;
+  export const mkdir = async () => {}, access = (p) => W().io(() => gone(p)), readFile = (p) => W().io(() => { gone(p); if (W().locked === p) throw new Error("EACCES"); return W().disk.get(p); });
+  export const unlink = (p) => W().io(() => { W().disk.delete(p); }), writeFile = async (p, text) => { await W().io(() => W().write(p, text.slice(0, text.length / 2))); await W().io(() => W().write(p, text)); }; // not at once, as on a real disk`;
 const stubs = { herdr, "gpui-kit": kit, "gpui-base": kit, "fs/promises": fsp };
 const hooks = registerHooks({ resolve: (spec, ctx, next) => (stubs[spec] && ctx.parentURL?.includes("/overlay/") ? { url: url(stubs[spec]), shortCircuit: true } : next(spec, ctx)) });
 after(() => hooks.deregister());
@@ -45,7 +46,7 @@ const START = 1_800_000_000_000, ADDRS = ["t1", "t2", "box/t1"];
 const MAIN = "/r/demo", token = (text) => /#\d+#/.exec(text)?.[0];
 /** Until every promise that can go on has gone on. Asked for from a promise, a tick comes after all of them; setImmediate takes ten times as long. */
 const calm = () => new Promise(process.nextTick);
-class Broken extends Error {}
+class Broken extends assert.AssertionError { constructor(message) { super({ message }); } }
 /** Kept in the world as well: thrown out of an exec(), it lands in a catch of the app and looks like a send that failed. */
 const must = (ok, what) => { if (!ok) throw G.w.broken ??= new Broken(what); };
 
@@ -56,7 +57,7 @@ class World {
     this.disk = new Map(); this.shared = {}; this.notes = []; this.crashes = [];
     this.slow = this.rng() < 0.3; this.full = false; this.faults = true;
     this.machines = [{ name: null, layout: "ready" }, { name: "box", layout: "ready" }];
-    this.limits = seed > LIMITS; this.pids = 0;
+    this.limits = seed > LIMITS; this.typing = seed > TYPING; this.pids = 0;
     this.terms = new Map(ADDRS.map((a) => [a, this.agent()]));
     this.texts = 0; this.items = new Map(); // what became of each prompt, by the #n# in its text
     this.paused = new Map(); this.pausedAt = new Map(); this.wasPaused = new Set(); this.holds = []; this.undo = null;
@@ -118,8 +119,9 @@ class World {
   // ---- hc, git and Herdr
   exec(cmd, args = []) {
     const quick = 5 + this.rng() * 40, slow = this.faults && this.rng() < 0.05 ? 3000 * this.rng() : 0;
-    if (args.some((a) => String(a).endsWith("agent-send.mjs"))) return this.send(args.slice(3), quick + slow);
+    if (args.some((a) => String(a).endsWith("agent-send.mjs"))) return this.send(args.slice(2), quick + slow);
     if (cmd === "git") return this.later(quick + slow, () => this.git(args));
+    must(cmd !== "hc" || ["get", "read", "ls"].includes(args[0]), `keys go to a terminal one by one: hc ${args.join(" ")}`); // its command menu would take them
     if (args[2] === "limits") return this.later(quick + slow, () => {
       const t = [...this.terms.values()].find((x) => x.pid === Number(args[3]));
       if (!t || t.mute > this.now) { if (t && this.rng() < 0.5) throw new Error("took longer than 15 s"); return { code: 0, stdout: "", stderr: "" }; }
@@ -130,11 +132,11 @@ class World {
     return this.later(quick + slow, () => {
       const read = args.includes("read") || args.some((a) => String(a).endsWith("typed-screen.mjs")), addr = args.find((a) => this.terms.has(a)), t = this.terms.get(addr);
       if (!t || this.layout(addr) !== "ready") return { code: 1, stdout: "", stderr: "no such terminal" };
-      if (read) return { code: 0, stdout: `done\n❯ ${t.draft}\n`, stderr: "" };
+      if (read) return { code: 0, stdout: `done\n❯ ${t.draft || (args.includes("read") && t.hint) || ""}\n`, stderr: "" }; // only typed-screen.mjs knows a suggestion
       return { code: 0, stdout: JSON.stringify({ address: addr, state: t.state, status: t.shell ? null : { state: t.status }, turn: t.turn, foreground: { name: t.shell ? "zsh" : "claude" } }), stderr: "" };
     });
   }
-  async send([states, addr, text], ms) {
+  async send([limit, states, addr, text], ms) {
     const no = (kind) => ({ code: 1, stdout: "", stderr: JSON.stringify({ error: { kind, message: kind, said: kind } }) });
     const refused = () => { const t = this.terms.get(addr); return !t || t.shell || !states.split(",").includes(t.status) ? no("status_mismatch") : null; };
     if (text === undefined) return this.later(ms, () => refused() ?? { code: 0, stdout: "", stderr: "" }); // it only looks
@@ -158,7 +160,15 @@ class World {
     }
     const roll = this.faults ? this.rng() : 1;
     if (item) item.out = true;
-    return this.later(ms + (roll < 0.1 ? 50000 : 300), () => {
+    const cut = this.now + Number(limit);
+    // Herdr's core holds a text back until 60 s after the person's last key, also when they have deleted theirs, and types it behind what is there then.
+    const typed = () => {
+      const t = this.terms.get(addr), free = this.typing && t?.key ? t.key + 60000 : 0;
+      if (free > this.now) return free < cut ? this.later(free - this.now, typed) : this.later(cut - this.now, () => { if (item) item.out = false; return no("held_up"); });
+      must(!this.typing || !t?.draft, `${text.slice(0, 20)} is sent together with what the person was typing in ${addr}`);
+      return arrive();
+    };
+    const arrive = () => {
       if (item) item.out = false;
       const t = this.terms.get(addr), not = refused();
       if (not) return not;
@@ -167,7 +177,8 @@ class World {
       if (arrives) { t.got.push(text); if (item) { item.got = (item.got ?? 0) + 1; item.gotAt = this.now; } this.turn(t); }
       if (roll < 0.16) { if (item) item.uncertain = this.now; return no(roll < 0.1 ? "timeout" : "agent_left"); } // nobody can tell
       return { code: 0, stdout: '{"started":true}', stderr: "" };
-    });
+    };
+    return this.later(ms + (roll < 0.1 ? 50000 : this.quiet ?? 300), typed);
   }
   turn(t) {
     t.status = "working"; t.turn++; const n = t.turn;
@@ -279,7 +290,16 @@ class World {
       } return;
       case "work": if (t && !t.shell && t.status !== "working") this.turn(t); return;
       case "ask": if (t && !t.shell) { t.status = "blocked"; t.turn++; this.at(2000 + b * 9000, () => { if (t.status === "blocked") t.status = "idle"; }); } return;
-      case "type": if (t) { t.draft = "half a thought"; this.at(b * 20000, () => { t.draft = ""; }); } return;
+      case "type": if (t && this.typing) {
+        if (c < 0.3) { t.hint = "Try fixing the tests"; return; }
+        Object.assign(t, { draft: "half a thought", key: this.now });
+        return this.at(b * 90000, () => { // they send it, or delete it, which is a key too
+          if (!t.draft) return;
+          Object.assign(t, { draft: "", key: c < 0.6 ? 0 : this.now });
+          if (c < 0.6 && !t.shell) this.turn(t);
+        });
+      }
+        if (t) { t.draft = "half a thought"; this.at(b * 20000, () => { t.draft = ""; }); } return;
       case "quit": if (t) { t.shell = true; this.at(b * 20000, () => { t.shell = false; t.status = "idle"; }); } return;
       case "close": this.terms.delete(addr); if (b < 0.6) this.at(b * 30000, () => { if (!this.terms.has(addr)) this.terms.set(addr, c < 0.5 && t ? t : this.agent()); }); return;
       case "away": this.machines[1].layout = b < 0.5 ? "loading" : "unavailable"; return this.at(c * 30000, () => { this.machines[1].layout = "ready"; });
@@ -455,7 +475,7 @@ async function shorten(seed, why) {
 }
 
 test(`Controller: ${CASES} runs of random and hostile actions lose nothing, send nothing twice or unasked, and never stop without a word`, { timeout: 3_600_000 }, async () => {
-  const seeds = process.env.FUZZ_SEED ? [Number(process.env.FUZZ_SEED)] : [...REPLAY, ...Array.from({ length: CASES }, (_, i) => FROM + i)];
+  const seeds = process.env.FUZZ_SEED ? [Number(process.env.FUZZ_SEED)] : [...REPLAY, ...Array.from({ length: CASES }, (_, i) => FROM + i), ...Array.from({ length: Math.ceil(CASES / 3) }, (_, i) => FROM + TYPING + i)];
   const broken = new Map();
   let actions = 0;
   const heap = [];
@@ -540,6 +560,24 @@ test("Controller: what is asked for before the files are read waits, and a hundr
   assert.ok(writes < 8, `${writes} writes`);
 }));
 
+test("Controller: however many changes come while the disk writes, it writes once at a time and all of them at the next, and loses none", async () => {
+  const rng = mulberry32(537);
+  for (let i = 0; i < 12; i++) await calmWorld(async (w, pass) => {
+    await pass(1000);
+    Object.assign(w.terms.get("t1"), { status: "working" });
+    await pass(2000);
+    const many = 20 + Math.floor(rng() * 100), gap = 20 + rng() * 100, slow = 500 + rng() * 4000, write = w.write.bind(w);
+    let writes = 0;
+    w.io = (fn) => w.later(slow, fn);
+    w.write = (...a) => { writes++; write(...a); };
+    for (let k = 0; k < many; k++) { add(w, "t1", `n${k}`); await pass(gap); }
+    const most = Math.ceil(many * gap / slow) + 2;
+    await pass(slow * 20);
+    assert.deepEqual(w.onDisk().t1.items.map((x) => x.text), Array.from({ length: many }, (_, k) => `n${k}`), `case ${i}`);
+    assert.ok(writes <= most, `case ${i}: ${writes} writes for ${many} changes in ${Math.round(many * gap)} ms, ${Math.round(slow)} ms each`);
+  });
+});
+
 test("Controller: a click on a queue that has stopped since does nothing, and says why", () => calmWorld(async (w, pass) => {
   await pass(1000);
   Object.assign(w.terms.get("t1"), { status: "working" });
@@ -586,3 +624,114 @@ test("Controller: a queue that is cleared while its agent's screen is read is no
   await pass(10000);
   assert.deepEqual([w.terms.get("t1").got, w.store().t1.paused, w.notes], [[], false, []]);
 }));
+
+test("Controller: what the person types never becomes one message with a prompt or a compact, whenever they type, and the prompt goes out once", async () => {
+  const rng = mulberry32(512);
+  for (let i = 0; i < 90; i++) await calmWorld(async (w, pass) => {
+    Object.assign(w, { typing: true, quiet: rng() * 6000 }); // the core looks at the box for some seconds first
+    const t = w.terms.get("t1"), compact = rng() < 0.3;
+    if (rng() < 0.3) t.hint = "Try fixing the tests";
+    await pass(1000);
+    const ask = () => (compact ? w.op({ kind: "compact", terminal: "t1", preset: "default" }) : add(w, "t1", "do it")), late = compact && i % 2; // asked for when the words stand there already
+    if (!late) ask();
+    await pass(rng() * 9000);
+    Object.assign(t, { draft: ["half a thought", "Ask Claude", 'try "npm test"'][Math.floor(rng() * 3)], key: w.now }); // it can read like an agent's own hint
+    if (late) { await pass(61000); ask(); }
+    await pass(rng() * 130000);
+    Object.assign(t, { draft: "", key: rng() < 0.5 ? 0 : w.now }); // sent, or deleted, which is a key too
+    await pass(200000);
+    assert.ok(t.got.length === 1 || (compact && !t.got.length), `case ${i}: sent ${t.got.length} times; ${JSON.stringify(w.store().t1)}`);
+  });
+});
+
+test("Controller: a prompt that can't be sent at all is tried once, says why, and keeps its place and all behind it", async () => {
+  const rng = mulberry32(513), int = (n) => Math.floor(rng() * n);
+  for (let i = 0; i < 40; i++) await calmWorld(async (w, pass) => {
+    const texts = Array.from({ length: 1 + int(4) }, (_, k) => `prompt ${k}`), bad = int(texts.length), kind = ["unavailable", "failed", "unread", "not_found"][int(4)], send = w.send.bind(w);
+    let tries = 0;
+    w.send = (args, ms) => (args[3] === texts[bad] ? (tries++, w.later(ms, () => ({ code: 1, stdout: "", stderr: JSON.stringify({ error: { kind, message: kind, said: `it says ${kind}` } }) }))) : send(args, ms));
+    await pass(1000);
+    for (const x of texts) add(w, "t1", x);
+    await pass(400000);
+    const q = w.store().t1, said = `case ${i}: ${kind} for ${bad} of ${texts.length}, ${JSON.stringify(q)}`;
+    assert.equal(tries, 1, `it is tried again and again. ${said}`);
+    assert.deepEqual([w.terms.get("t1").got, q.items.map((x) => x.text), q.paused], [texts.slice(0, bad), texts.slice(bad), true], said);
+    assert.ok(w.notes.some((n) => `${n.title} ${n.body}`.includes(`it says ${kind}`)), `nobody is told why. ${said}`);
+  });
+});
+
+/** What a crash, a merge or a hand leaves of a file. */
+function damage(text, rng) {
+  const at = Math.floor(rng() * text.length), some = 1 + Math.floor(rng() * 40);
+  return [text.slice(0, at), "", "null", "[]", text.slice(0, at) + text.slice(at + some), `${text.slice(0, at)}\n<<<<<<< HEAD\n${text.slice(at)}`, text.replace(/"(byTerminal|profiles|runs)"/, '"old"'), text.replace(/\{\s*"id"/, 'null, {"id"'), text.replace(/"(text|command|path)"/, '"was"'), "\0".repeat(at)][Math.floor(rng() * 10)];
+}
+const FILES = {
+  queues: [(ids) => ({ v: 1, byTerminal: { t1: { paused: true, items: ids.map((x) => ({ id: x, text: `text ${x}`, createdAt: 1 })) } } }), (w) => add(w, "t1", "a new one")],
+  profiles: [(ids) => ({ v: 1, defaultId: ids[0], profiles: ids.map((x) => ({ id: x, name: `name ${x}`, command: "claude", args: [], env: {}, badge: "" })) }), (w) => w.op({ kind: "profiles-save", store: { ...w.app.profilesStore, profiles: [...w.app.profilesStore.profiles, { id: "new", name: "a new one", command: "codex" }] } })],
+  worktrees: [(ids) => ({ v: 1, setups: {}, runs: ids.map((x) => ({ id: x, step: "done", path: `/r/${x}`, branch: x })) }), (w) => w.op({ kind: "worktree", act: "command", key: "k", text: "a new one" })],
+};
+const fileOf = (kind) => `/h/data/agent-orchestrator/${kind}.json`;
+
+test("Controller: whatever has happened to a file, before the start or while the app runs, no save replaces what it holds, and the person is told", async () => {
+  const rng = mulberry32(77);
+  for (let i = 0; i < 240; i++) await calmWorld(async (w, pass) => {
+    const kind = Object.keys(FILES)[i % 3], file = fileOf(kind), [make, change] = FILES[kind], ids = Array.from({ length: 1 + Math.floor(rng() * 4) }, (_, k) => `own-${k}-${i}`);
+    const good = JSON.stringify(make(ids), null, 2), running = rng() < 0.4, locked = rng() < 0.15, bad = locked ? good : damage(good, rng), said = `case ${i}, ${kind}${running ? ", while it runs" : ""}: ${JSON.stringify(bad.slice(0, 300))}`;
+    const names = ids.filter((x) => bad.includes(x)), broken = (() => { try { JSON.parse(bad); return false; } catch { return true; } })();
+    w.check = () => {}; // it takes a damaged file for a fault of the app
+    if (locked) w.locked = file;
+    w.terms.get("t1").status = "working"; // so that nothing goes out
+    w.gen++;
+    w.disk.set(file, running ? good : bad);
+    w.boot();
+    await pass(3000);
+    if (running && !locked) w.disk.set(file, bad);
+    for (let k = 0; k < 3; k++) { change(w); await pass(4000); w.locked = null; }
+    const told = w.shared["agent-orchestrator.files"]?.[kind] ?? "", kept = [...w.disk].filter(([, text]) => text === bad).map(([p]) => p);
+    for (const x of names) assert.ok([...w.disk.values()].some((text) => text.includes(x)), `${x} is on no disk any more. ${said}`);
+    if (locked) return assert.ok(w.disk.get(file) === bad && told.includes("不会保存"), `a file nobody could read was saved over. ${said}`);
+    assert.ok(w.disk.get(file)?.includes("a new one"), `the app goes on. ${said}`);
+    if (broken) assert.ok(kept.some((p) => told.includes(p)), `the damaged file is not kept, or nobody is told where. ${said}`);
+  });
+});
+
+test("Controller: a save that is cut off at any moment leaves the file as it was or as it is to be", async () => {
+  const rng = mulberry32(78);
+  for (let i = 0; i < 120; i++) await calmWorld(async (w, pass) => {
+    const kind = Object.keys(FILES)[i % 3], file = fileOf(kind), [make, change] = FILES[kind];
+    w.gen++;
+    w.disk.set(file, JSON.stringify(make([`own-${i}`])));
+    w.boot();
+    await pass(2000);
+    change(w);
+    await pass(700 + rng() * 60); // the tick that takes it, and the save
+    w.gen++;
+    const text = w.disk.get(file);
+    assert.doesNotThrow(() => JSON.parse(text), `case ${i}, ${kind}: ${text}`);
+    assert.ok(text.includes(`own-${i}`), `case ${i}, ${kind}`);
+  });
+});
+
+test("Controller: a queue whose terminal was away for a while is all there and waits for the person, and goes on by itself after a moment's gap only", async () => {
+  const rng = mulberry32(79);
+  for (let i = 0; i < 100; i++) await calmWorld(async (w, pass) => {
+    const addr = rng() < 0.5 ? "t1" : "box/t1", far = addr !== "t1" && rng() < 0.6, t = w.terms.get(addr), n = 1 + Math.floor(rng() * 3), long = rng() < 0.7, away = long ? 7000 + rng() * 200000 : rng() * 2500;
+    await pass(1000);
+    t.status = "working";
+    for (let k = 0; k < n; k++) add(w, addr, `do ${k}`);
+    await pass(2000);
+    if (far) w.machines[1].layout = "unavailable"; else w.terms.delete(addr);
+    await pass(away / 2);
+    if (rng() < 0.3) { w.gen++; w.boot(); } // the app is started again meanwhile
+    await pass(away / 2);
+    t.status = "idle";
+    w.machines[1].layout = "ready"; w.terms.set(addr, t);
+    await pass(30000);
+    const q = w.store()[addr], said = `case ${i}: ${addr} away for ${away} ms, ${JSON.stringify([t.got, q])}`;
+    if (!long) return assert.equal(t.got.length + (q?.items.length ?? 0), n, said);
+    assert.deepEqual([t.got, q?.items.map((x) => x.text), q?.paused, Boolean(q?.lastError)], [[], Array.from({ length: n }, (_, k) => `do ${k}`), true, true], said);
+    w.op({ kind: "pause", terminal: addr, paused: false, seen: q.lastError });
+    await pass(60000);
+    assert.equal(t.got.length, n, said);
+  });
+});

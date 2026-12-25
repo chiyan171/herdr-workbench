@@ -102,6 +102,7 @@ const REAL = await watcher();
 
 test("PN1: comments and reviews: each is told once, however many come and whatever the agent does meanwhile", async (t) => {
   holds(t, "comments", await run(REAL, TALK, BIG ? 12 : 9));
+  holds(t, "more ids than are kept", await run(REAL, { says: 5 }, 11));
 });
 test("PN2: with checks, conflicts, cut sends and crashes: nothing is told twice, and what is not told is said", async (t) => {
   holds(t, "everything", await run(REAL, ALL, BIG ? 6 : 4));

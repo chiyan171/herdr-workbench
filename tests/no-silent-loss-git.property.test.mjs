@@ -8,6 +8,7 @@ import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__noLossGit = { folder: null, overlays: [], shared: {}, exec: null, panes: [], terminals: [], notes: [], props: {}, ran: [] };
 
@@ -314,6 +315,41 @@ test("NLG4b: a push goes to the branch's own place, and to another branch only w
   p = await panel(r.root); W.overlays = [];
   p.push(cx); await settle();
   assert.deepEqual([W.overlays, there("alice/own"), there("own")], [[], r.git("rev-parse", "HEAD").out, ""], "its own name with a prefix is no question");
+});
+
+test("NLG4c: whatever a branch was made from, no push reaches another branch before the person said yes to that one", async () => {
+  const r = repo(), bare = `${r.root}.git`, main = r.git("rev-parse", "HEAD").out;
+  r.git("clone", "-q", "--bare", r.root, bare); r.git("remote", "add", "origin", bare);
+  r.git("commit", "-q", "--allow-empty", "-m", "more");
+  const head = r.git("rev-parse", "HEAD").out, rand = mulberry32(1), of = (list) => list[Math.floor(rand() * list.length)];
+  const heads = () => Object.fromEntries(r.git("--git-dir", bare, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads").out.split("\n").map((l) => l.slice(11).split(" ")));
+  // What it follows, and whether that is its own place: its name with somebody's in front, or a branch that it was only made from.
+  const cases = Array.from({ length: 7 }, (_, i) => {
+    const name = of([`feat-${i}`, `ann/fix-${i}`]), [there, own] = [[of(["develop", "release/2.0", "main", "qa", "Next"]), false], [`bob/other-${i}`, false], [`x${name}`, false], [`bob/${name}`, true], [name, true]][i % 5];
+    return { name, there, own };
+  });
+  const refs = (list, sha) => [...new Set(list)].map((n) => `update refs/heads/${n} ${sha}\n`).join("");
+  spawnSync("git", ["--git-dir", bare, "update-ref", "--stdin"], { env, input: refs(cases.map((c) => c.there), main) });
+  spawnSync("git", ["update-ref", "--stdin"], { cwd: r.root, env, input: refs(cases.map((c) => c.name), head) });
+  fs.appendFileSync(path.join(r.root, ".git/config"), cases.map((c) => `[branch "${c.name}"]\n\tremote = origin\n\tmerge = refs/heads/${c.there}\n`).join(""));
+  r.git("fetch", "-q", "origin");
+  // Sent there by name, as the menu of a branch asks for it: first all of them, then the yes to each that asked.
+  let was = heads();
+  const [{ name, there }] = cases.splice(1, 1), rest = cases; // one that follows the branch of somebody else: for the button
+  const asked = await Promise.all(rest.map((c) => perform({ op: "push", root: r.root, on: null, branch: c.name, remote: "origin", remoteBranch: c.there, track: false })));
+  rest.forEach((c, i) => assert.equal(asked[i].confirm?.title.includes(c.there) ?? false, !c.own, `${c.name} to ${c.there}: ${JSON.stringify(asked[i])}`));
+  assert.deepEqual(heads(), was = { ...was, ...Object.fromEntries(rest.filter((c) => c.own).map((c) => [c.there, head])) }, JSON.stringify(rest));
+  await Promise.all(asked.map(({ confirm }) => confirm && perform(confirm.request)));
+  assert.deepEqual(heads(), was = { ...was, ...Object.fromEntries(rest.map((c) => [c.there, head])) }, `after the yes: ${JSON.stringify(rest)}`);
+  // The push button of the panel names the branch's own place instead.
+  r.git("symbolic-ref", "HEAD", `refs/heads/${name}`);
+  const p = await panel(r.root);
+  p.push(cx); await settle();
+  const { confirm } = W.overlays[0].props;
+  assert.ok(confirm.title.includes(`origin/${name}`), `${name} follows ${there}: ${confirm.title}`);
+  assert.deepEqual(heads(), was);
+  p.ask(confirm.request, cx); await settle();
+  assert.deepEqual(heads(), { ...was, [name]: head });
 });
 
 test("NLG5: a hunk of a file that is not in conflict can be staged from the diff during a merge", async () => {

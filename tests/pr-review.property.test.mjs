@@ -1,14 +1,15 @@
 // Reviewing a pull request line by line. See forge-harness.mjs for what is real here.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { cx, click, find, ForgeController, GitDiff, GitPanel, gitEnv, kept, posix, says, settle, tmp, W, all, words } from "./forge-harness.mjs";
+import { mulberry32 } from "./fuzz-rng.mjs";
+import { cx, click, find, ForgeController, GitDiff, GitPanel, gitEnv, hurry, kept, posix, ROOT, says, settle, tmp, W, all, words } from "./forge-harness.mjs";
 
 const review = await import("../overlay/mods/git-diff/review.js");
 const { withTalk } = await import("../overlay/mods/git-diff/talk.js");
-const { askReview, reviewKey, savedReview } = await import("../overlay/mods/git-panel/pr-store.js");
+const { askReview, prId, READ_AGAIN, reviewKey, savedReview } = await import("../overlay/mods/git-panel/pr-store.js");
 
 // ---- a repository, its server and a pull request
 
@@ -687,4 +688,128 @@ test("the talk of a file keeps every row of the diff, in both layouts", () => {
     assert.equal(withTalk(rows, { threads, drafts: [], folds: new Map(), columns: 40, old: false }).filter((r) => r.part === "head").length, 1);
     assert.equal(withTalk(rows, { threads: [], drafts: [], folds: new Map(), columns: 40 }), rows);
   }
+});
+
+// ---- the same rules over made-up reviews
+
+const dice = (seed) => { const rand = mulberry32(seed); return { yes: (p = 0.5) => rand() < p, of: (list) => list[Math.floor(rand() * list.length)], mix: (list) => list.map((x) => [rand(), x]).sort((a, b) => a[0] - b[0]).map(([, x]) => x) }; };
+// Places in the diff of `world`: a line that was added, one that was removed, one that stayed, and a whole new file.
+const SPOTS = [["a.txt", "+", 32, 30], ["a.txt", "+", 32, 31], ["a.txt", "-", 30, 30], ["a.txt", "-", 31, 30], ["sub/fresh.txt", "+", 1, 1], ["sub/fresh.txt", "+", 1, 2], ["new name.txt", " ", 11, 11, "old name.txt"]];
+
+let sends = null; // the pull request of both tests
+for (const provider of ["github", "gitlab"]) test(`${provider}: whoever sends and whatever gets lost, a review is public once, and only what is public is called sent`, posix, async () => {
+  const { w, dir: home } = sends ??= { w: world(), dir: path.dirname(W.stateFile) }, gitlab = provider === "gitlab", clean = (text) => text.replaceAll("\r\n", "\n").trim();
+  // Seeds that found a fault once, and some more.
+  await Promise.all((gitlab ? [2, 6, 7] : [2, 5, 6, 7, 9, 12]).map(async (seed) => {
+    const i = seed - 1, d = dice(seed), dir = path.join(home, `${provider}${i}`), file = path.join(dir, "state.json"), noDrafts = gitlab && d.yes(0.35);
+    const event = d.of(["comment", "approve", "approve", ...(noDrafts ? [] : ["request_changes"])]), first = d.of(["me", "work"]);
+    const comments = d.mix(SPOTS).slice(0, d.of([0, 1, 2, 3])).map(([name, kind, old, now, oldPath], k) => ({ id: `c${k}`, body: d.of(["same", "same", " padded \n", "two\r\nlines"]), at: { tip: w.state.head, path: name, oldPath, line: { kind, old, new: now }, start: null } }));
+    const body = d.yes(0.4) || (event === "request_changes" && !gitlab) || (!comments.length && event !== "approve") ? "All of it" : "";
+    fs.mkdirSync(dir);
+    fs.writeFileSync(file, JSON.stringify({ ...w.state, noDrafts, reviewer: event === "request_changes" ? "unreviewed" : undefined }));
+    const read = () => JSON.parse(fs.readFileSync(file, "utf8")), put = (more) => fs.writeFileSync(file, JSON.stringify({ ...read(), blind: false, faults: [], ...more }));
+    const there = () => { const S = read(); return (gitlab
+      ? S.threads.map(({ notes: [{ position: p, body }] }) => (p ? `${p.new_path} ${p.new_line ? `new ${p.new_line}` : `old ${p.old_line}`}: ${clean(body)}` : clean(body)))
+      : [...S.threads.map((t) => `${t.path} ${t.diffSide === "LEFT" ? "old" : "new"} ${t.line}: ${clean(t.comments[0].body)}`), ...S.reviews.map((r) => clean(r.body)).filter(Boolean)]).sort(); };
+    const one = ({ body, at: { path, line: l } }) => `${path} ${l.kind === "-" ? `old ${l.old}` : `new ${l.new}`}: ${clean(body)}`;
+    const submit = (me, more) => new Promise((done) => {
+      put({ me, ...more });
+      const job = path.join(dir, "job.json");
+      fs.writeFileSync(job, JSON.stringify({ op: "submit", dir, id: "it", bin: path.join(W.home, "bin", gitlab ? "glab" : "gh"), pr: { ...w.pr, provider }, event, head: w.state.head, sendId: "all", body, comments }));
+      execFile(process.execPath, [...hurry, path.join(ROOT, "overlay/mods/git-panel/review-cli.mjs"), job], { env: { ...gitEnv, FORGE_STATE: file }, encoding: "utf8" }, (_e, stdout) => done(JSON.parse(stdout)));
+    });
+    const how = d.of([null, "lost", "lost", "down"]), match = !gitlab ? "POST .*/reviews$" : noDrafts ? "POST .*/discussions$" : d.of(["bulk_publish", "bulk_publish", "POST .*/draft_notes$"]);
+    let about = `seed ${i + 1}: ${event}, ${comments.length} lines, body "${body}", ${first} ${how} ${match}`, dismissed = false;
+    let said = await submit(first, how ? { faults: [{ match, times: 1, how, blind: d.yes(0.7) }] } : {});
+    for (let n = 0; ; n++) {
+      const sent = said.sent ?? said.error.sent, all = there();
+      for (const c of comments) if (sent.includes(c.id)) assert.ok(all.includes(one(c)), `${about}: ${c.id} is not public`);
+      if (said.ok || n === 2) break;
+      const S = read(), again = d.of(["me", "work"]);
+      dismissed = S.reviews.length > 0 && event !== "comment" && d.yes();
+      if (dismissed) S.reviews[0].state = "DISMISSED";
+      said = await submit(again, { reviews: S.reviews });
+      about += `, then ${again}${dismissed ? " after a push" : ""}`;
+    }
+    assert.equal(said.ok, true, `${about}: ${said.error?.message}`);
+    assert.deepEqual(there(), [...comments.map(one), ...(body ? [body] : [])].sort(), about);
+    const S = read();
+    if (gitlab) assert.deepEqual([Boolean(S.approved), S.reviewer], [event === "approve", event === "request_changes" ? "requested_changes" : undefined], about);
+    else assert.deepEqual([S.reviews.map((r) => r.state), Boolean(said.dismissed)], [[dismissed ? "DISMISSED" : { comment: "COMMENTED", approve: "APPROVED", request_changes: "CHANGES_REQUESTED" }[event]], dismissed], about);
+  }));
+});
+
+// The dialog of a review by itself: what the pane read is put on disk here, and `answer(job)` stands in for review-cli.mjs.
+async function review7(provider, page, threads, answer) {
+  W.reset(); kept.clear();
+  const pr = { provider, repo: "o/r", number: 7 }, dir = path.join(tmp, "data/git-panel/pr-review"), file = path.join(dir, `${prId(pr)}.json`), jobs = [];
+  fs.mkdirSync(dir, { recursive: true });
+  const pull = (head) => fs.writeFileSync(file, JSON.stringify({ title: "Change 7", url: "u", state: "open", author: "alice", me: "me", head, base: "b", headRef: "feat", baseRef: "main", threads, draftsOnWeb: 0 }));
+  W.answer = (_cmd, args) => { const job = JSON.parse(fs.readFileSync(args.at(-1), "utf8")); jobs.push(job); return { code: 0, stdout: JSON.stringify({ ok: true, state: {}, ...answer(job) }), stderr: "" }; };
+  const start = "0".repeat(40);
+  pull(start);
+  W.overlays.push({ props: { prReview: { pr, tip: start, fork: "f", root: tmp, on: null, tab: "t1", page } } });
+  const view = await dialog(GitPanel);
+  return { view, jobs, pull, pr, state: () => W.shared[reviewKey(pr)] ?? {} };
+}
+
+test("the commit that the last step names is the one that is approved, whenever another one comes", async () => {
+  for (let seed = 1; seed <= 20; seed++) {
+    const d = dice(seed * 9973), provider = d.of(["github", "gitlab"]), sha = () => Array.from({ length: 40 }, () => d.of([..."0123456789abcdef"])).join(""), { view, jobs, pull, pr } = await review7(provider, "send", [], ({ op }) => (op === "submit" ? { sent: [] } : {}));
+    let there = view.other.tip, at = 0, sent = 0;
+    for (let round = 1; round <= 5; round++) {
+      await click(view, "event-approve");
+      const steps = d.mix(["ask", ...["push", "read", "read", "ask"].filter(() => d.yes(0.6))]), was = jobs.length;
+      for (const step of steps) {
+        if (step === "push") there = sha();
+        else if (step === "read") { pull(there); W.shared[READ_AGAIN] = { id: prId(pr), at: `${++at}`, tip: there, fork: "f" }; view.render(cx); await settle(); } // as the pane does
+        else if (find(view, "submit").click) await click(view, "submit");
+      }
+      const named = /提交这次评审？.*?提交 ([0-9a-f]{7}) /s.exec(says(view))?.[1];
+      if (find(view, "last-yes")) await click(view, "last-yes");
+      for (const { head } of jobs.slice(was)) { sent++; assert.equal(head.slice(0, 7), named, `seed ${seed}, round ${round}: ${steps}`); }
+    }
+    assert.ok(sent > 0, `seed ${seed}`);
+  }
+});
+
+test("a reply takes only its own text out of the box, whatever is typed while it is sent", async () => {
+  const ids = ["T1", "T2", "T3"], threads = ids.map((id, i) => ({ id, path: "a.txt", side: "new", line: 30, resolved: false, outdated: false, canReply: true, replyTo: 5 + i, comments: [{ id: 5 + i, author: "bob", body: "why?", at: 0, url: "u" }] }));
+  for (let seed = 1; seed <= 12; seed++) {
+    const { view, jobs, state } = await review7("github", "talk", threads, () => ({})), dies = dice(seed * 9973), kept = {}, box = view.other.reply;
+    const open = async (id) => { if (view.other.replying !== id) await click(view, `reply-${id}`); assert.equal(box.value(), kept[id] ?? "", `the box of ${id}`); };
+    for (let step = 1; step <= 8; step++) {
+      const id = dies.of(ids), text = `${dies.of(["", " "])}answer ${step}${dies.of(["", "\n"])}`, then = dies.of(["nothing", "more", "less", "elsewhere"]), other = dies.of(ids.filter((x) => x !== id));
+      await open(id); box.type(text);
+      view.other.sendReply(cx);
+      kept[id] = then === "more" ? `${text}, and this` : then === "less" ? "" : undefined;
+      if (then === "more" || then === "less") box.type(kept[id]);
+      if (then === "elsewhere") { await open(other); box.type(kept[other] = `for ${other} at ${step}`); }
+      await settle();
+      const said = `seed ${seed}, step ${step}, ${id}, ${then}`, job = jobs.at(-1);
+      assert.deepEqual([jobs.length, job.op, job.thread.id, job.body], [step, "reply", id, text.trim()], said);
+      for (const x of ids) assert.equal(state().replies?.[x] ?? "", kept[x] ?? "", `${said}: ${x}`);
+      if (view.other.replying) assert.equal(box.value(), kept[view.other.replying] ?? "", said);
+    }
+  }
+});
+
+for (const provider of ["github", "gitlab"]) test(`${provider}: a right click on any file in the list turns its viewed mark over and leaves the others alone`, posix, async () => {
+  const names = ["has space.md", "deep/er/x.js", "q'uote.txt", "字.txt"], w = world(provider, { edit: ({ write }) => { for (const n of names) write(n, ["new"]); } }), d = await pane(w), on = new Set(), there = new Set(), paths = d.all().map((f) => f.path), dies = dice(5);
+  assert.equal(paths.length, 8);
+  W.answer = (_cmd, args) => { // in place of review-cli.mjs, which starts gh for each mark
+    const job = JSON.parse(fs.readFileSync(args.at(-1), "utf8"));
+    assert.equal(job.op, "viewed"); if (job.on) there.add(job.path); else there.delete(job.path);
+    return { code: 0, stdout: '{"ok":true}', stderr: "" };
+  };
+  for (let step = 1; step <= 40; step++) {
+    const file = dies.of(paths), said = `${provider}, step ${step}: ${file}`;
+    assert.doesNotThrow(() => find(d, "gd-files-vlist").pickRight(`f:files:${file}`), said);
+    if (!on.delete(file)) on.add(file);
+    d.render(cx);
+    if (dies.yes(0.2)) { await settle(); d.render(cx); }
+    assert.deepEqual(marks(d).sort(), [...on].sort(), said);
+  }
+  await settle();
+  if (provider === "github") assert.deepEqual([...there].sort(), [...on].sort());
 });
