@@ -943,7 +943,7 @@ export async function createSchedulerDaemon({
         if (otherAgent && !("sessionId" in patch)) Object.assign(patch, { sessionBindMode: "new", sessionId: null, sessionInitialized: false, turnsInSession: 0 });
         if (otherAgent) patch.liveTerminal ??= null;
         // Its run switched it off, not the person, so a new time switches it on again.
-        if (existing && !existing.enabled && ["ok", "sent"].includes(existing.lastStatus) && onceDue(existing, existing.lastRunAt)
+        if (existing && !existing.enabled && ["ok", "sent"].includes(existing.lastStatus) && onceDue(existing, existing.lastRunAt - existing.lastDurationMs)
           && JSON.stringify(patch.schedule) !== JSON.stringify(existing.schedule)) patch.enabled ??= true;
         const merged = normalizeJob({ ...(existing || {}), ...patch, id: existing?.id || body.id, updatedAt: Date.now() });
         // What an agent writes never runs without the person: it asks for permission as it runs, or waits to be switched on.
