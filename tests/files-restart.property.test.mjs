@@ -42,13 +42,16 @@ W.exec = async (cmd, args, { on } = {}) => {
 };
 W.run = (name, args) => { W.runs.push([name, args]); };
 
+// A short pause is waited for by `settle`, a long one is not.
+let pauses = 0;
+const pause = (ms, fn) => { const short = ms <= 12; if (short) pauses++; return setTimeout(() => { if (short) pauses--; fn(); }, ms); };
 const cx = {
   notify() {}, focus_handle: () => W.el,
-  sleep: (ms) => new Promise((done) => { setTimeout(done, ms).unref(); }),
-  timer: { every: () => W.el, after: (_ms, fn) => { setTimeout(() => fn(cx), 0); return W.el; } },
+  sleep: (ms) => new Promise((done) => { pause(ms, done).unref(); }),
+  timer: { every: () => W.el, after: (_ms, fn) => { pause(0, () => fn(cx)); return W.el; } },
   spawn: (fn) => { Promise.resolve().then(() => fn(cx)); },
 };
-const settle = async () => { for (let i = 0; i < 12; i++) await new Promise((done) => setTimeout(done, 1)); };
+const settle = async () => { for (let quiet = 0; quiet < 3; quiet = pauses ? 0 : quiet + 1) await new Promise((done) => { setImmediate(done); }); };
 
 const head = "const W = globalThis.__filesRestart, no = () => null, el = W.el;";
 const kit = `${head}
