@@ -248,7 +248,8 @@ export function claimPendingTab(pending, allSpaces, space, currentMap, now = Dat
   if (!space || pending.space !== space.id) return { claimed: false, expired: false, nextMap: null, tabId: null };
   const shown = space.tabs ?? [];
   const before = new Set(pending.before ?? []);
-  const created = shown.find((t) => !before.has(t.id) && t.name === pending.name) ?? shown.find((t) => !before.has(t.id));
+  // By name only: another new tab is someone else's, a second module opened right after this one, say.
+  const created = shown.find((t) => !before.has(t.id) && t.name === pending.name);
   if (!created) return { claimed: false, expired: false, nextMap: null, tabId: null };
   const valid = new Set((allSpaces ?? []).flatMap((s) => (s.tabs ?? []).map((t) => t.id)));
   const nextMap = {};
