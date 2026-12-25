@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { SHARED_MIRRORS, checkSharedMirrors } from "../scripts/sync-shared.mjs";
 import { DOC_CATEGORIES, DOCVIEW_EXT, IGNORE_DIRS } from "../overlay/mods/file-explorer/docs.js";
 import { CAT_IDS as IDX_CAT_IDS, EXT_TO_CI as IDX_EXT_TO_CI, IGNORE_DIRS as IDX_IGNORE_DIRS } from "../overlay/mods/file-explorer/doc-index.mjs";
-import { DOCVIEW_EXT as LINK_DOCVIEW_EXT } from "../overlay/mods/docview/link-target.js";
+import { DOCVIEW_EXT as LINK_DOCVIEW_EXT } from "../overlay/mods/file-editor/link-target.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MODS_DIR = path.join(REPO_ROOT, "overlay", "mods");

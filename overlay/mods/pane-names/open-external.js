@@ -1,11 +1,6 @@
 // Opens a file or an address in the app the system or the settings name.
 import { isWinPlatform, psQuote } from "./platform-runtime.js";
 
-export function saveFileToDownloadsWin(srcPath, name, { exec, home = "" } = {}) {
-  const ps = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; $dir=Join-Path ${psQuote(home)} 'Downloads'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $base=[IO.Path]::GetFileNameWithoutExtension(${psQuote(name)}); $ext=[IO.Path]::GetExtension(${psQuote(name)}); $dst=Join-Path $dir ${psQuote(name)}; $n=1; while(Test-Path -LiteralPath $dst){ $dst=Join-Path $dir "$base ($n)$ext"; $n++ }; Copy-Item -LiteralPath ${psQuote(srcPath)} -Destination $dst -Force; [Console]::Write($dst)`;
-  return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 15000 });
-}
-
 export function openExternalTarget(target, { exec, platform = "macos", browserCfg = null } = {}) {
   const t = String(target ?? "").trim();
   if (!t || typeof exec !== "function") return Promise.resolve(null);

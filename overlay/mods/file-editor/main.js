@@ -77,7 +77,7 @@ import {
   prefetchPages as dvPrefetchPages, relAppPath as dvRelAppPath,
   revalidateRemote as dvRevalidateRemote, thumbsOf as dvThumbsOf,
 } from "./docview-engine.js";
-import { shouldApplyExactUpgrade as dvShouldApplyExactUpgrade } from "./docview-core.js";
+import { shouldApplyExactUpgrade as dvShouldApplyExactUpgrade } from "./docview-view.js";
 import { Viewer as DvViewer, markDecodedPath as dvMarkDecodedPath, renderStrip as dvRenderStrip, stripPlacement as dvStripPlacement } from "./docview-viewer.js";
 import { SheetView as DvSheetView } from "./docview-sheet.js";
 import { wvAction, wvAnnotate, wvBackdrop, wvClose, wvOpen, wvState, wvSync } from "./webview-bridge.js";

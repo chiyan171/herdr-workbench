@@ -642,8 +642,8 @@ if (/\bthis\.scroll\b/.test(feSrc)) {
   fail(feRel, 1, "LINT-ARCH-2", "file-explorer/main.js must not reference dead this.scroll (use this.treeScroll)");
 }
 
-// LINT-LINKS-1: Every TextView.markdown(...) in file-editor, docview, and git-panel must wire .on_link_click(
-for (const mdRel of ["overlay/mods/file-editor/main.js", "overlay/mods/docview/main.js", "overlay/mods/git-panel/pr-view.js"]) {
+// LINT-LINKS-1: Every TextView.markdown(...) in file-editor and git-panel must wire .on_link_click(
+for (const mdRel of ["overlay/mods/file-editor/main.js", "overlay/mods/git-panel/pr-view.js"]) {
   const mdSrc = fs.readFileSync(path.join(REPO_ROOT, mdRel), "utf8");
   for (const m of mdSrc.matchAll(/\bTextView\.markdown\s*\(/g)) {
     const windowSlice = mdSrc.slice(m.index, m.index + 260);

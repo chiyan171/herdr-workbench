@@ -106,7 +106,6 @@ const treeCachePath = (tk) => `${appHome()}/data/file-explorer/tree-cache/${crea
 const findNodeBin = () => resolveNodeBin({ exec, home: home(), appHome: appHome(), platform: window()?.platform });
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
 const EDITOR = "file-editor";
-const DOCVIEW = "docview";
 // The Search panel, which its own command shows.
 const SEARCH = "project-search";
 const CLEAR = "#00000000";
@@ -1756,7 +1755,6 @@ export default class Files extends View {
       root: this.root,
       on: this.on ?? null,
       editorShown: shared(`${EDITOR}.shown`),
-      docviewShown: shared(`${DOCVIEW}.shown`),
       fileTabs: shared("herdr.fileTabs"),
       tabPanes: panes(),
     });

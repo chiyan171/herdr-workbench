@@ -14,10 +14,8 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { openXlsxWorkbook, parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer } from "./ooxml.mjs";
-import {
-  CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, needsRegistryWrite,
-} from "./core.js";
-import { MAC_FONTS_TAG, macFonts, sheetsFromHtml, sizeFromBytes } from "./office-html.js";
+import { CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS } from "./core.js";
+import { MAC_FONTS_TAG, macFonts, needsRegistryWrite, sheetsFromHtml, sizeFromBytes } from "./office-html.js";
 
 const execFileAsync = promisify(execFile);
 const rawArgs = process.argv.slice(2);

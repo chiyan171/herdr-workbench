@@ -7,12 +7,10 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import {
-  CONVERT_IMAGES, IMAGES, LEGACY_OFFICE, NATIVE_IMAGES, clampView, displayWidth, extractErrorLine, logicalBox,
-  needsRegistryWrite, parseDelimited, resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen,
-} from "../overlay/mods/docview/core.js";
-import { macFonts, sheetsFromHtml, sizeFromBytes } from "../overlay/mods/docview/office-html.js";
-import { DOCVIEW_EXT } from "../overlay/mods/docview/link-target.js";
+import { CONVERT_IMAGES, IMAGES, LEGACY_OFFICE, NATIVE_IMAGES, displayWidth } from "../overlay/mods/docview/core.js";
+import { clampView, extractErrorLine, logicalBox, parseDelimited, shouldApplyExactUpgrade } from "../overlay/mods/file-editor/docview-view.js";
+import { macFonts, needsRegistryWrite, sheetsFromHtml, sizeFromBytes } from "../overlay/mods/docview/office-html.js";
+import { DOCVIEW_EXT } from "../overlay/mods/file-editor/link-target.js";
 import {
   parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer, parseXlsxBuffer, resolveZipPath,
 } from "../overlay/mods/docview/ooxml.mjs";
@@ -209,17 +207,14 @@ test("P11: sheetsFromHtml parses localized headings and displayWidth is additive
   assert.equal(csv.rows[1][1].align, "right");
 });
 
-// P12: DOCVIEW_EXT routing & shared("docview.open") tab-isolation / monotonic timestamps.
-test("P12: DOCVIEW_EXT routes Office, Sheet, PDF & Image formats cleanly and shouldConsumeOpen enforces tab isolation & monotonicity", () => {
+// P12: DOCVIEW_EXT routing.
+test("P12: DOCVIEW_EXT routes Office, Sheet, PDF & Image formats cleanly", () => {
   for (const ext of ["doc", "docx", "DOCX", "xls", "xlsx", "xlsm", "ppt", "pptx", "odt", "ods", "odp", "rtf", "hwp", "hwpx", "hml", "csv", "CSV", "tsv", "pdf", "PDF", "png", "jpg", "svg", "webp", "ico", "heic", "tiff"]) {
     assert.ok(DOCVIEW_EXT.test(`/tmp/报告.${ext}`), ext);
   }
   for (const ext of ["js", "ts", "md", "markdown", "mdx", "html", "htm", "json", "py"]) {
     assert.ok(!DOCVIEW_EXT.test(`/tmp/file.${ext}`), ext);
   }
-  assert.equal(shouldConsumeOpen("t1", 100, { tab: "t2", path: "/a.xlsx", at: 200 }), false);
-  assert.equal(shouldConsumeOpen("t1", 100, { tab: "t1", path: "/a.xlsx", at: 100 }), false);
-  assert.equal(shouldConsumeOpen("t1", 100, { tab: "t1", path: "/a.xlsx", at: 101 }), true);
   // Also verify parseDocxBuffer with headings + Chinese + tables
   const docx = buildZip([["word/document.xml",
     `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`
@@ -229,18 +224,6 @@ test("P12: DOCVIEW_EXT routes Office, Sheet, PDF & Image formats cleanly and sho
     + `</w:body></w:document>`]]);
   const md = parseDocxBuffer(docx);
   assert.ok(md.includes("# 季度总结") && md.includes("| 指标 | 结果 |") && md.includes("| 速度 | 100x |"));
-});
-
-// P13 (I11): Explicit prop on=null must never fall back to a remote space's machine via nullish coalescing.
-test("P13 [I11]: resolveTargetMachine preserves explicit null over remote space machine", () => {
-  for (const propOn of [undefined, null, "remote-a", "srv-a"]) {
-    for (const spaceMachine of [undefined, null, "remote-a", "srv-b"]) {
-      const got = resolveTargetMachine(propOn, spaceMachine);
-      if (propOn === null) assert.equal(got, null);
-      else if (propOn === undefined) assert.equal(got, spaceMachine ?? null);
-      else assert.equal(got, propOn);
-    }
-  }
 });
 
 // P14 (I13): Zoom-invariant logicalBox + clampView keeps pages symmetrically centered at any zoom (e.g. zoom=0.8).

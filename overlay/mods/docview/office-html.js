@@ -1,4 +1,4 @@
-// The HTML that LibreOffice writes: its fonts, its sheets, and the sizes of pictures in a file.
+// LibreOffice: its settings, its fonts, the sheets in the HTML it writes, and the sizes of pictures in a file.
 import { MAX_COLS, MAX_ROWS, displayWidth } from "./core.js";
 
 export const MAC_FONTS_TAG = "docview-fonts-v2";
@@ -80,3 +80,5 @@ export function sheetsFromHtml(html) {
   if (!sheets.length) { const tbl = html.match(/<table\b[\s\S]*?<\/table>/i)?.[0]; if (tbl) sheets.push({ name: "Sheet1", ...parseTbl(tbl) }); }
   return sheets;
 }
+
+export const needsRegistryWrite = (c) => !String(c ?? "").includes("<value>zh-CN</value>");

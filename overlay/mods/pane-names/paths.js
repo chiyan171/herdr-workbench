@@ -1,7 +1,6 @@
 // Paths of either kind, `/` or `\`.
 
 export const normSlash = (p) => String(p ?? "").replace(/\\/g, "/");
-export const isAbsPath = (p) => /^(?:[/~]|[a-zA-Z]:[\\/])/.test(String(p ?? ""));
 
 export function pathBase(p) {
   const s = normSlash(p).replace(/\/+$/, "");

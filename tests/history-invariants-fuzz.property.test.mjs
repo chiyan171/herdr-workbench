@@ -16,7 +16,7 @@ import {
 } from "../overlay/mods/git-panel/forge-core.js";
 import { resolveRevealInFinderCommand, revealInFinderLabel } from "../overlay/mods/editor-links/open-command.js";
 import { normalizeTargetUrl, parseAgentTerminals } from "../overlay/mods/browser-annotator/annotator-core.js";
-import { columnName } from "../overlay/mods/docview/core.js";
+import { columnName } from "../overlay/mods/file-editor/docview-view.js";
 import { colIndex, resolveZipPath } from "../overlay/mods/docview/ooxml.mjs";
 import { extractVariables, renderPromptTemplate } from "../overlay/mods/prompt-manager/core.js";
 import { computeNextRuns, parseCronField } from "../overlay/mods/scheduler/schedule-engine.js";

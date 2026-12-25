@@ -29,7 +29,6 @@ import { scrollLane } from "./scroll-lane.js";
 
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
 const EDITOR = "file-editor";
-const DOCVIEW = "docview";
 const PENDING_WORKSPACE_MS = 1500;
 function openInFilesWorkspace({ path, on = null, select = null, forceEditor = false }) {
   const sp = spaces().find((s) => s.active);
@@ -115,7 +114,7 @@ export default class GoToFile extends View {
     const pane = f?.pane ? here.find((p) => p.pane === f.pane) : null;
     // A terminal block of the layout is no pane: its machine is in its address.
     const on = (f && f.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine) ?? null;
-    const shown = tab ? (shared(`${EDITOR}.shown`)?.[tab] ?? shared(`${DOCVIEW}.shown`)?.[tab]) : null;
+    const shown = tab ? shared(`${EDITOR}.shown`)?.[tab] : null;
     const file = shown?.path && (shown.on ?? null) === on ? shown.path : null;
     let cwd = pane?.mod ? null : pane?.cwd || f?.cwd || null;
     if (pane?.mod) {

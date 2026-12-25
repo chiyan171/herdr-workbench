@@ -4,15 +4,12 @@ import * as fsp from "fs/promises";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import * as herdr from "herdr";
 import { appHome, exec, home, readTextFile, setShared, shared } from "herdr";
-import {
-  DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN, address, columnName,
-  extractErrorLine, parseDelimited, shouldRetryDaemonError,
-} from "./docview-core.js";
+import { DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN } from "./docview-core.js";
+import { address, columnName, extractErrorLine, parseDelimited, shouldRetryDaemonError } from "./docview-view.js";
 import { daemonFetch } from "./daemon-fetch.js";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import { findToolBin } from "./tool-bin.js";
-import { isAbsPath, normSlash, pathBase, pathUnder } from "./paths.js";
-import { openExternalTarget, saveFileToDownloadsWin } from "./open-external.js";
+import { normSlash, pathBase } from "./paths.js";
 export { address, columnName };
 
 const TEXT_LIMIT = 1024 * 1024, PREVIEW_LIMIT = 300 * 1000 * 1000, STAT_TTL = 4000, waitFor = (on) => (on ? 600000 : 120000); // hc-stream.mjs may take 10 minutes
@@ -22,8 +19,6 @@ const why = (r, fb) => extractErrorLine(r?.stderr, r?.stdout, fb);
 export const dataDir = (sub) => `${appHome()}/data/docview/${sub}`;
 export const baseName = (p) => pathBase(p) || String(p);
 export const extension = (p) => { const n = baseName(p), i = n.lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; };
-export const isAbsolute = (p) => isAbsPath(p);
-export const join = (d, n) => (!d ? n : pathUnder(d, n));
 export const relAppPath = (p) => { const b = normSlash(appHome()).replace(/\/+$/, ""), f = normSlash(String(p ?? "")).replace(/\/+$/, ""); if (!b) return null; return f.startsWith(`${b}/`) || (isWin() && f.toLowerCase().startsWith(`${b.toLowerCase()}/`)) ? f.slice(b.length + 1) : null; };
 export const pathExists = (p) => (typeof fsp.exists === "function" ? fsp.exists(p) : fsp.access(p).then(() => true)).catch(() => false);
 const rmPath = (p) => (isWin() ? unlink(p).catch(() => {}) : runSh('rm -rf -- "$1"', [p]).catch(() => {}));
@@ -53,12 +48,6 @@ let prunedAt = 0;
 export function pruneCache() {
   if (Date.now() - prunedAt < 60000) return; prunedAt = Date.now();
   if (!isWin()) runSh('cd "$1" 2>/dev/null || exit 0; n=0; total=0; ls -t | while IFS= read -r f; do case "$f" in *.work.*|*.tmp.*) continue;; esac; n=$((n+1)); s=$(du -sk -- "$f" | cut -f1); total=$((total+s)); if [ "$n" -gt 600 ] || [ "$total" -gt 1000000 ]; then rm -rf -- "$f"; fi; done', [dataDir("cache")]).catch(() => {});
-}
-export async function openLocal(p) { const r = await openExternalTarget(p, { exec, platform: plat() || "macos" }); if (r && r.code !== 0) throw new Error(why(r, "Open failed")); }
-export async function saveToDownloads(p, name) {
-  const r = isWin() ? await saveFileToDownloadsWin(p, name, { exec, home: home() }) : await runSh('dir="$3/Downloads"; mkdir -p "$dir"; b="${2%.*}"; e="${2##*.}"; [ "$b" = "$2" ] && e="" || e=".$e"; d="$dir/$2"; n=1; while [ -e "$d" ]; do d="$dir/$b ($n)$e"; n=$((n+1)); done; cp "$1" "$d" && printf %s "$d"', [p, name, home()]);
-  if (r.code !== 0) throw new Error(why(r, "Save failed"));
-  return r.stdout.trim();
 }
 let toolsCache = null;
 async function findTools() {

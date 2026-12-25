@@ -78,7 +78,7 @@ test("RF1: docview high-res cache key eliminates same-second same-size & cross-m
 
   // Verify docview-daemon.mjs and engine.js both use high-res key including on + mtimeKey + ino
   const daemonSrc = fs.readFileSync(new URL("../overlay/mods/docview/docview-daemon.mjs", import.meta.url), "utf8");
-  const engineSrc = fs.readFileSync(new URL("../overlay/mods/docview/engine.js", import.meta.url), "utf8");
+  const engineSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/docview-engine.js", import.meta.url), "utf8");
   assert.ok(daemonSrc.includes("fetchRemoteToCache(") && daemonSrc.includes('"/fetch"'), "docview-daemon must support /fetch streaming");
   assert.ok(daemonSrc.includes("zlib.createGunzip()"), "docview-daemon must support streaming gzip decompression");
   assert.ok(engineSrc.includes('daemonPost("/fetch"'), "docview engine localCopy must use streaming daemon /fetch");

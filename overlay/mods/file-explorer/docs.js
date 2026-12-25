@@ -474,7 +474,7 @@ export function ancestorDirs(relPath) {
   return out;
 }
 
-export function resolveActiveFileEntry({ tabId, root, on = null, editorShown = null, docviewShown = null, fileTabs = null, tabPanes = null } = {}) {
+export function resolveActiveFileEntry({ tabId, root, on = null, editorShown = null, fileTabs = null, tabPanes = null } = {}) {
   if (!tabId || !root) return null;
   const panesArr = Array.isArray(tabPanes) ? tabPanes : [];
   const wantOn = on ?? null;
@@ -482,11 +482,6 @@ export function resolveActiveFileEntry({ tabId, root, on = null, editorShown = n
   if (typeof ed?.path === "string" && (ed.on ?? null) === wantOn && panesArr.some((p) => p.tab === tabId && p.mod === "file-editor")) {
     const rel = computeRelativePath(ed.path, root);
     if (rel !== null) return { absPath: ed.path, relPath: rel, on: wantOn };
-  }
-  const dv = docviewShown?.[tabId];
-  if (typeof dv?.path === "string" && (dv.on ?? null) === wantOn && panesArr.some((p) => p.tab === tabId && p.mod === "docview")) {
-    const rel = computeRelativePath(dv.path, root);
-    if (rel !== null) return { absPath: dv.path, relPath: rel, on: wantOn };
   }
   if (wantOn === null && fileTabs && typeof fileTabs === "object") {
     for (const [k, tid] of Object.entries(fileTabs)) {

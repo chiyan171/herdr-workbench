@@ -20,7 +20,6 @@ export const SHARED_MIRRORS = [
       "overlay/mods/agent-orchestrator/scroll-lane.js",
       "overlay/mods/back-and-forward/scroll-lane.js",
       "overlay/mods/browser-annotator/scroll-lane.js",
-      "overlay/mods/docview/scroll-lane.js",
       "overlay/mods/file-editor/scroll-lane.js",
       "overlay/mods/file-explorer/scroll-lane.js",
       "overlay/mods/git-diff/scroll-lane.js",
@@ -62,7 +61,6 @@ export const SHARED_MIRRORS = [
     name: "link-router.js",
     source: "overlay/mods/file-editor/link-router.js",
     mirrors: [
-      "overlay/mods/docview/link-router.js",
       "overlay/mods/editor-links/link-router.js",
       "overlay/mods/git-panel/link-router.js",
       "overlay/mods/spaces-sidebar/link-router.js",
@@ -72,7 +70,6 @@ export const SHARED_MIRRORS = [
     name: "link-target.js",
     source: "overlay/mods/file-editor/link-target.js",
     mirrors: [
-      "overlay/mods/docview/link-target.js",
       "overlay/mods/editor-links/link-target.js",
       "overlay/mods/git-panel/link-target.js",
     ],
@@ -80,16 +77,12 @@ export const SHARED_MIRRORS = [
   {
     name: "link-scan.js",
     source: "overlay/mods/file-editor/link-scan.js",
-    mirrors: [
-      "overlay/mods/docview/link-scan.js",
-      "overlay/mods/git-panel/link-scan.js",
-    ],
+    mirrors: ["overlay/mods/git-panel/link-scan.js"],
   },
   {
     name: "open-command.js",
     source: "overlay/mods/file-editor/open-command.js",
     mirrors: [
-      "overlay/mods/docview/open-command.js",
       "overlay/mods/editor-links/open-command.js",
       "overlay/mods/git-panel/open-command.js",
       "overlay/mods/spaces-sidebar/open-command.js",
@@ -145,21 +138,6 @@ export const SHARED_MIRRORS = [
     mirrors: [
       "overlay/mods/file-editor/docview-core.js",
     ],
-  },
-  {
-    name: "markdown-normalize.js",
-    source: "overlay/mods/file-editor/markdown-normalize.js",
-    mirrors: [
-      "overlay/mods/docview/markdown-normalize.js",
-    ],
-  },
-  {
-    name: "docview-engine",
-    source: "overlay/mods/docview/engine.js",
-    mirrors: [
-      "overlay/mods/file-editor/docview-engine.js",
-    ],
-    transform: (buf) => Buffer.from(buf.toString("utf8").replace('from "./core.js";', 'from "./docview-core.js";'), "utf8"),
   },
   {
     name: "git-guard.js",
@@ -219,7 +197,6 @@ export const SHARED_MIRRORS = [
       "overlay/mods/agent-orchestrator/platform-runtime.js",
       "overlay/mods/agent-usage/platform-runtime.js",
       "overlay/mods/browser-annotator/platform-runtime.js",
-      "overlay/mods/docview/platform-runtime.js",
       "overlay/mods/editor-links/platform-runtime.js",
       "overlay/mods/file-explorer/platform-runtime.js",
       "overlay/mods/git-diff/platform-runtime.js",
@@ -258,7 +235,6 @@ export const SHARED_MIRRORS = [
     source: "overlay/mods/file-editor/daemon-fetch.js",
     mirrors: [
       "overlay/mods/browser-annotator/daemon-fetch.js",
-      "overlay/mods/docview/daemon-fetch.js",
       "overlay/mods/file-explorer/daemon-fetch.js",
       "overlay/mods/pane-names/daemon-fetch.js",
       "overlay/mods/scheduler/daemon-fetch.js",
@@ -270,7 +246,6 @@ export const SHARED_MIRRORS = [
     source: "overlay/mods/file-editor/tool-bin.js",
     mirrors: [
       "overlay/mods/agent-orchestrator/tool-bin.js",
-      "overlay/mods/docview/tool-bin.js",
       "overlay/mods/git-diff/tool-bin.js",
       "overlay/mods/git-panel/tool-bin.js",
       "overlay/mods/prompt-manager/tool-bin.js",
@@ -281,7 +256,6 @@ export const SHARED_MIRRORS = [
     source: "overlay/mods/file-editor/paths.js",
     mirrors: [
       "overlay/mods/agent-orchestrator/paths.js",
-      "overlay/mods/docview/paths.js",
       "overlay/mods/file-explorer/paths.js",
       "overlay/mods/git-diff/paths.js",
       "overlay/mods/git-panel/paths.js",
@@ -296,7 +270,6 @@ export const SHARED_MIRRORS = [
     name: "open-external.js",
     source: "overlay/mods/file-editor/open-external.js",
     mirrors: [
-      "overlay/mods/docview/open-external.js",
       "overlay/mods/editor-links/open-external.js",
       "overlay/mods/file-explorer/open-external.js",
       "overlay/mods/git-panel/open-external.js",
@@ -433,8 +406,7 @@ export function checkSharedMirrors(root = REPO_ROOT) {
       drifts.push({ name: group.name, source: group.source, mirror: group.source, reason: "canonical source missing" });
       continue;
     }
-    const rawBuf = fs.readFileSync(srcPath);
-    const expectedBuf = typeof group.transform === "function" ? group.transform(rawBuf) : rawBuf;
+    const expectedBuf = fs.readFileSync(srcPath);
     const srcHash = sha(expectedBuf);
     for (const rel of group.mirrors) {
       const dstPath = path.join(root, rel);
@@ -459,8 +431,7 @@ export function checkSharedMirrors(root = REPO_ROOT) {
 export function syncSharedMirrors(root = REPO_ROOT) {
   const updated = [];
   for (const group of SHARED_MIRRORS) {
-    const rawBuf = fs.readFileSync(path.join(root, group.source));
-    const expectedBuf = typeof group.transform === "function" ? group.transform(rawBuf) : rawBuf;
+    const expectedBuf = fs.readFileSync(path.join(root, group.source));
     for (const rel of group.mirrors) {
       const dstPath = path.join(root, rel);
       const cur = fs.existsSync(dstPath) ? fs.readFileSync(dstPath) : null;

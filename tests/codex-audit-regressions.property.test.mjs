@@ -466,10 +466,10 @@ exec "$@"
 
     const feSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
     const dvDaemonSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/docview-daemon.mjs"), "utf8");
-    const dvEngSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/engine.js"), "utf8");
+    const dvEngSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/docview-engine.js"), "utf8");
     assert.ok(feSrc.includes("doc.wvOpenSeq"), "file-editor must bind WebView SWR callback to wvOpenSeq");
     assert.ok(feSrc.includes("dvDocPreviewEpoch("), "file-editor must verify DocView _epoch before applying SWR update");
-    assert.ok(dvEngSrc.includes("docPreviewEpoch"), "docview/engine.js must export per-doc epoch");
+    assert.ok(dvEngSrc.includes("docPreviewEpoch"), "docview-engine.js must export per-doc epoch");
     assert.ok(dvDaemonSrc.includes("remoteFetchEpoch"), "docview-daemon must gate remoteCacheIndex writes with remoteFetchEpoch");
     assert.ok(dvDaemonSrc.includes("this.spawnPromise"), "LokConverter must coalesce concurrent spawnWorker()");
   } finally {
@@ -1256,10 +1256,10 @@ test("CA12 [R2-HTML-DOCVIEW-EPOCH-DEPS-EPIPE-AND-CI]: html-daemon rootBumpSeq/kn
       daemon.close();
     }
 
-    // 2. P1-14: docview/engine.js concurrent revalidateRemote A (slow) vs B (fast) drops out-of-order A!
+    // 2. P1-14: docview-engine.js concurrent revalidateRemote A (slow) vs B (fast) drops out-of-order A!
     fs.mkdirSync(path.join(tmp, "data/docview"), { recursive: true });
     fs.writeFileSync(path.join(tmp, "data/docview/daemon.json"), JSON.stringify({ v: 1, port: 19999, token: "tok" }));
-    const engineHref = new URL("../overlay/mods/docview/engine.js", import.meta.url).href;
+    const engineHref = new URL("../overlay/mods/file-editor/docview-engine.js", import.meta.url).href;
     const engDriver = `
       import assert from "node:assert/strict";
       import { register } from "node:module";
@@ -1318,9 +1318,7 @@ test("CA12 [R2-HTML-DOCVIEW-EPOCH-DEPS-EPIPE-AND-CI]: html-daemon rootBumpSeq/kn
     assert.ok(dvDaemonSrc.includes("publishCompiledBinary("), "docview-daemon must coordinate binary publish with recovery .op.lock");
     assert.ok(dvDaemonSrc.includes('child.stdin?.on?.("error", onDead)'), "both NativeRenderer & LokConverter must handle child.stdin EPIPE");
     assert.ok((dvDaemonSrc.match(/child\.stdin\?\.on\?\.\("error", onDead\)/g) || []).length >= 2);
-    const dvMainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/main.js"), "utf8");
     const feMainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
-    assert.ok(dvMainSrc.includes("this.preview.key !== origKey"), "docview selectSheet must guard against workbook swap");
     assert.ok(feMainSrc.includes("cur.key !== origKey"), "file-editor selectDocViewSheet must guard against workbook swap");
     const installSh = fs.readFileSync(path.join(REPO_ROOT, "install.sh"), "utf8");
     assert.ok(installSh.includes("cleanup_on_exit()"), "install.sh must use unified EXIT trap releasing lock and temp dir");
@@ -1905,12 +1903,10 @@ test("CA16 [R3-HTML-CONCURRENT-REVAL-SIBLING-CSS-DOCVIEW-KEY-AND-LINK-ON]: concu
 
     // 3. DocView PDF page-turn key guard & WKWebView .op.lock + SRC_SIG coordination
     const feMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
-    const dvMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/main.js"), "utf8");
     const wvBridge = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/webview-bridge.js"), "utf8");
     const wvMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/main.js"), "utf8");
     assert.ok(feMain.includes("dv.preview?.key !== origKey"), "file-editor PDF page turn must guard against SWR doc key swap");
     assert.ok(feMain.includes("(meta?.cached || meta?.needsRevalidate)"), "file-editor WebView SWR must also revalidate when shared sibling assets are cached");
-    assert.ok(dvMain.includes("this.preview?.key !== origKey"), "docview PDF page turn must guard against SWR doc key swap");
     assert.ok(wvBridge.includes(".op.lock") && wvBridge.includes("SRC_SIG"), "file-editor webview-bridge must coordinate compile publish with .op.lock and SRC_SIG");
     assert.ok(wvMain.includes(".op.lock") && wvMain.includes("SRC_SIG"), "web-viewer main must coordinate compile publish with .op.lock and SRC_SIG");
   } finally {
@@ -3039,101 +3035,6 @@ test("CA22 [R5-HTML-CONCURRENT-BROWSE-LATE-CSS-REVAL-AND-DOCVIEW-SWR-HANDOFF]: c
       daemon.close();
     }
 
-    // 2. P1-8 (R4): Real DocView SWR handoff across key swap: user clicks 3, 4, 5 while key2 renders 2, 3, 4 -> hands off page 5 to key2!
-    const dvHref = new URL("../overlay/mods/docview/main.js", import.meta.url).href;
-    const dvDriver = `
-      import assert from "node:assert/strict";
-      import { register } from "node:module";
-      let releaseOldNav = null;
-      const requested = [];
-      let clickSteps = [3, 4, 5];
-      let dvInst = null;
-      const hookSrc = \`
-        export async function resolve(s, c, next) {
-          if (s === "herdr") return { url: "herdr-dv22:///herdr.mjs", shortCircuit: true };
-          if (s === "gpui-kit") return { url: "herdr-dv22:///kit.mjs", shortCircuit: true };
-          if (s === "gpui-base") return { url: "herdr-dv22:///base.mjs", shortCircuit: true };
-          if (s.endsWith("/engine.js") || s === "./engine.js") return { url: "herdr-dv22:///engine.mjs", shortCircuit: true };
-          return next(s, c);
-        }
-        export async function load(u, c, next) {
-          if (u === "herdr-dv22:///kit.mjs") return { format: "module", shortCircuit: true, source: "export class View {} export const div = () => ({}); export const svg = () => ({}); export const image = () => ({});" };
-          if (u === "herdr-dv22:///base.mjs") return { format: "module", shortCircuit: true, source: "export const v_flex = () => ({}); export const h_flex = () => ({}); export const Editor = () => ({}); export const EditorState = { new: () => ({ release() {} }) }; export const Scrollbar = {}; export const ScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) }; export const TextView = {}; export const h_virtual_list = () => ({}); export const v_virtual_list = () => ({}); export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) };" };
-          if (u === "herdr-dv22:///herdr.mjs") return { format: "module", shortCircuit: true, source: "export const appHome = () => '/tmp'; export const home = () => '/tmp'; export const checking = () => true; export const run = () => {}; export const cmd = () => {}; export const exec = async () => ({ code: 0, stdout: '', stderr: '' }); export const focused = () => null; export const hc = async () => ({}); export const layout = () => ({}); export const nextCommand = () => {}; export const notify = () => {}; export const panes = () => []; export const props = () => ({}); export const setShared = () => {}; export const settings = () => ({}); export const shared = () => null; export const openOverlay = () => {}; export const terminals = () => []; export const spaces = () => []; export const theme = () => ({}); export const watchFolder = () => ({ cancel() {} }); export const window = () => ({ active: true }); export const writeClipboard = () => {};" };
-          if (u === "herdr-dv22:///engine.mjs") return { format: "module", shortCircuit: true, source: \\\`
-            export const address = () => "";
-            export const baseName = (p) => String(p || "");
-            export const cachedPageSync = () => null;
-            export const cachedPreviewSync = () => null;
-            export const columnName = () => "A";
-            export const copyLocal = async () => "";
-            export const docPreviewEpoch = () => 1;
-            export const extension = () => "pdf";
-            export const invalidateStat = () => {};
-            export const isAbsolute = () => true;
-            export const join = (...a) => a.join("/");
-            export const loadPreview = async () => {};
-            export const loadXlsxSheet = async () => ({});
-            export const localCopy = async () => "";
-            export const openLocal = async () => {};
-            export const pageOf = (pdf, key, page) => globalThis.__DV22__.pageOf(pdf, key, page);
-            export const pageText = async () => "";
-            export const pagesOf = async () => [];
-            export const previewKind = () => "pages";
-            export const relAppPath = () => "";
-            export const revalidateRemote = async () => ({ changed: false });
-            export const saveToDownloads = async () => "";
-            export const shouldApplyExactUpgrade = () => true;
-            export const statFile = async () => null;
-            export const thumbsOf = async () => [];
-          \\\` };
-          return next(u, c);
-        }
-      \`;
-      globalThis.__DV22__ = {
-        pageOf: async (pdf, key, page) => {
-          requested.push({ key, page });
-          if (key === "k1") {
-            await new Promise((r) => { releaseOldNav = r; });
-            return { page, path: "/tmp/old.png", ext: "png", width: 100, height: 100 };
-          }
-          if (clickSteps.length) {
-            const nextClick = clickSteps.shift();
-            dvInst.go(nextClick, cx);
-          }
-          return { page, path: \`/tmp/\${key}-\${page}.png\`, ext: "png", width: 100, height: 100 };
-        },
-      };
-      register("data:text/javascript;base64," + Buffer.from(hookSrc).toString("base64"));
-      const mod = await import(${JSON.stringify(dvHref)});
-      const tasks = [];
-      const cx = { notify() {}, sleep: () => Promise.resolve(), spawn(fn) { tasks.push(fn(cx)); } };
-      const dv = new mod.default();
-      dvInst = dv;
-      dv.token = 1;
-      dv.file = { path: "/a.pdf", on: "ssh-box" };
-      dv.viewer = { show: async () => true, showSyncIfReady: () => false };
-      dv.strip = { key: null, thumbs: null, scroll: { scroll_to_item() {} } };
-      dv.preview = { state: "ready", kind: "pages", pdf: "/p1.pdf", key: "k1", page: 1, pages: 10, path: "/tmp/k1-1.png", ext: "png", width: 100, height: 100 };
-      // Start old key1 navigation to page 2 (hangs in pageOf)
-      dv.go(2, cx);
-      while (!releaseOldNav) await new Promise((r) => setTimeout(r, 2));
-      // Now SWR apply() arrives with new key2 (page 1); during its 3-try loop user clicks 3, 4, 5!
-      await dv.apply(
-        { state: "ready", kind: "pages", pdf: "/p2.pdf", key: "k2", page: 1, pages: 10, path: "/tmp/k2-1.png", ext: "png", width: 100, height: 100, _epoch: 1 },
-        dv.file,
-        () => true,
-        cx,
-      );
-      releaseOldNav();
-      while (tasks.length) { const batch = tasks.splice(0); await Promise.all(batch); }
-      assert.equal(dv.preview.key, "k2");
-      assert.equal(dv.preview.page, 5, "SWR key swap must hand off page 5 to key2 navigation instead of stopping at page 4");
-      assert.ok(requested.some((r) => r.key === "k2" && r.page === 5), "key2 must actually request page 5");
-      console.log("CA22_DV_OK");
-    `;
-    const { stdout: dvOut } = await execFileAsync(process.execPath, ["--input-type=module", "-e", dvDriver], { timeout: 15000 });
-    assert.ok(dvOut.includes("CA22_DV_OK"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

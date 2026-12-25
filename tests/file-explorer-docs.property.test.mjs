@@ -39,15 +39,8 @@ import {
   rowMeta,
   shouldRefreshIndex,
 } from "../overlay/mods/file-explorer/docs.js";
-import { DOCVIEW_EXT as CORE_DOCVIEW_EXT } from "../overlay/mods/docview/link-target.js";
-import {
-  FAST_SHEETS,
-  LEGACY_SHEETS,
-  DELIMITED,
-  FAST_DOCS,
-  LEGACY_OFFICE,
-  IMAGES,
-} from "../overlay/mods/docview/core.js";
+import { DOCVIEW_EXT as CORE_DOCVIEW_EXT } from "../overlay/mods/file-editor/link-target.js";
+import { FAST_SHEETS, LEGACY_SHEETS, DELIMITED, FAST_DOCS, LEGACY_OFFICE, IMAGES } from "../overlay/mods/docview/core.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -184,7 +177,7 @@ test("D5 [I5]: every extension in DOC_CATEGORIES has an explicit working opener 
         assert.ok(SOURCE_EDITABLE_EXT.test(sample), `html ext .${ext} must allow Open Source in Editor`);
       } else {
         assert.ok(DOCVIEW_EXT.test(sample), `${cat.id} ext .${ext} must route to docview`);
-        assert.ok(docviewHandled(ext), `${cat.id} ext .${ext} must be handled in docview/engine.js (no Binary fallback!)`);
+        assert.ok(docviewHandled(ext), `${cat.id} ext .${ext} must be handled in docview-engine.js (no Binary fallback!)`);
       }
     }
   }
@@ -412,7 +405,7 @@ test("D11 [FP1/FP2]: computeRelativePath, relativeToRoots, ancestorDirs & resolv
   assert.deepEqual(ancestorDirs("file.md"), []);
   assert.deepEqual(ancestorDirs(""), []);
 
-  // resolveActiveFileEntry works across file-editor, docview, and html-browser tabs
+  // resolveActiveFileEntry works across file-editor and html-browser tabs
   const root = "/home/dev/proj";
   const edHit = resolveActiveFileEntry({
     tabId: "t1", root, on: null,
@@ -420,13 +413,6 @@ test("D11 [FP1/FP2]: computeRelativePath, relativeToRoots, ancestorDirs & resolv
     tabPanes: [{ tab: "t1", mod: "file-editor" }],
   });
   assert.deepEqual(edHit, { absPath: "/home/dev/proj/docs/readme.md", relPath: "docs/readme.md", on: null });
-
-  const dvHit = resolveActiveFileEntry({
-    tabId: "t2", root, on: null,
-    docviewShown: { t2: { path: "/home/dev/proj/specs/deck.pptx", on: null } },
-    tabPanes: [{ tab: "t2", mod: "docview" }],
-  });
-  assert.deepEqual(dvHit, { absPath: "/home/dev/proj/specs/deck.pptx", relPath: "specs/deck.pptx", on: null });
 
   const htmlHit = resolveActiveFileEntry({
     tabId: "t3", root, on: null,
@@ -436,8 +422,8 @@ test("D11 [FP1/FP2]: computeRelativePath, relativeToRoots, ancestorDirs & resolv
   assert.deepEqual(htmlHit, { absPath: "/home/dev/proj/dist/report.html", relPath: "dist/report.html", on: null });
 });
 
-// D12 [FP3/FP4]: Reveal & copy-path contracts across file-explorer, file-editor & docview (plus dead this.scroll removal)
-test("D12 [FP3/FP4]: file-explorer, file-editor & docview wire targeted reveal, copy abs/rel path, and remove dead this.scroll", () => {
+// D12 [FP3/FP4]: Reveal & copy-path contracts across file-explorer & file-editor (plus dead this.scroll removal)
+test("D12 [FP3/FP4]: file-explorer & file-editor wire targeted reveal, copy abs/rel path, and remove dead this.scroll", () => {
   const baseDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods");
   const feMain = fs.readFileSync(path.join(baseDir, "file-explorer/main.js"), "utf8");
   assert.ok(!/\bthis\.scroll\b/.test(feMain), "file-explorer/main.js must remove dead this.scroll references");
@@ -450,10 +436,6 @@ test("D12 [FP3/FP4]: file-explorer, file-editor & docview wire targeted reveal, 
   }
   assert.ok(!edMain.includes("if (!d || focused()?.tab !== this.tab) return;"), "revealInFiles must not silently drop during popup focus transition");
 
-  const dvMain = fs.readFileSync(path.join(baseDir, "docview/main.js"), "utf8");
-  for (const tok of ["dv-reveal", "dv-copy", "dv-copy-rel", "docview.shown", "file-explorer.reveal"]) {
-    assert.ok(dvMain.includes(tok), `docview/main.js missing ${tok}`);
-  }
 });
 
 // D13 [I-SEARCH-CLEAR-UNIFIED]: Zero-CLS inline ✕ clear buttons across all 5 modules (8 files, 17 search/filter boxes)

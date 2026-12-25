@@ -12,7 +12,7 @@ import {
 } from "../overlay/mods/file-explorer/docs.js";
 import { indexDirectoryAsync } from "../overlay/mods/file-explorer/doc-index.mjs";
 import { sheetsFromHtml } from "../overlay/mods/docview/office-html.js";
-import { shouldRetryDaemonError } from "../overlay/mods/docview/core.js";
+import { shouldRetryDaemonError } from "../overlay/mods/file-editor/docview-view.js";
 import { MAX_ENTRY_BYTES, extractEntry, openXlsxWorkbook, parseXlsxBuffer, readZipIndex } from "../overlay/mods/docview/ooxml.mjs";
 import { createHtmlDaemon } from "../overlay/mods/file-editor/html-daemon.mjs";
 

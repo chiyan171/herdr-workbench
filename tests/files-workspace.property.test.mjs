@@ -36,7 +36,7 @@ import {
   WV_HEARTBEAT_INTERVAL_MS,
 } from "../overlay/mods/file-editor/workspace-core.js";
 import { shouldRetryWebViewDaemonError as wvShouldRetryDaemonError } from "../overlay/mods/web-viewer/core.js";
-import { clampView, logicalBox, shouldRetryDaemonError as dvShouldRetryDaemonError } from "../overlay/mods/file-editor/docview-core.js";
+import { clampView, logicalBox, shouldRetryDaemonError as dvShouldRetryDaemonError } from "../overlay/mods/file-editor/docview-view.js";
 import {
   PANEL_TO_WIDE_KIND, TOOL_SPEC, WIDE_KIND_TO_PANEL, decidePanelAction, findActiveWideKind, indexPanesByTab,
   shouldAutoHidePanelOnTab, shouldShowWideFilesPanel,
@@ -389,7 +389,6 @@ test("FW9 [P2 HTML-SWITCH-NO-MIXUP]: 300-round fuzz (seed=2026121109) proves str
 // FW10 [P3 / 44e31da]: Full original DocView engine parity (Viewer + Strip + SheetView) & adversarial clampView/logicalBox fuzz
 test("FW10 [P3 DOCVIEW-FULL-ENGINE]: full docview Viewer/Strip/SheetView ported, simplified bridge deleted, 300-round clampView fuzz (seed=2026121110)", () => {
   assert.equal(fs.existsSync(path.join(ROOT, "overlay/mods/file-editor/docview-bridge.js")), false, "obsolete simplified docview-bridge.js must stay deleted");
-  assert.equal(readRepo("overlay/mods/file-editor/docview-core.js"), readRepo("overlay/mods/docview/core.js"), "docview-core.js must stay byte-identical with docview/core.js");
   const feMain = readRepo("overlay/mods/file-editor/main.js");
   assert.ok(!feMain.includes("Math.min(920"), "hardcoded 920px PDF width cap must remain deleted");
   for (const sym of ["DvViewer", "dvRenderStrip", "dvStripPlacement", "DvSheetView", "ensureDocViewSession", "docViewKey"]) {
@@ -785,7 +784,6 @@ test("FW16 [1A+3A STRICT-5MOD-MUTEX]: 400-round stateful fuzz (seed=2026121116) 
 
 // FW17 [PERF-HISTORY-REGRESSION-GUARD]: Locks all historical Git speed optimizations (d3a364c, 7145d31, 13863cf, eff3267)
 test("FW17 [PERF-HISTORY-REGRESSION-GUARD]: dual daemon prewarm, speculative /preload+/prewarm, 502 retry & Frame-0 cache stay wired", () => {
-  assert.equal(readRepo("overlay/mods/docview/core.js"), readRepo("overlay/mods/file-editor/docview-core.js"), "docview-core.js must stay byte-identical");
   for (const status of [401, 403, 502, 503, 504]) {
     assert.equal(dvShouldRetryDaemonError(Object.assign(new Error(`HTTP ${status}`), { httpStatus: status })), true, `docview HTTP ${status} must retry`);
   }
@@ -795,9 +793,8 @@ test("FW17 [PERF-HISTORY-REGRESSION-GUARD]: dual daemon prewarm, speculative /pr
   assert.equal(dvShouldRetryDaemonError(new Error("host task limit")), false);
 
   const dvEng = readRepo("overlay/mods/file-editor/docview-engine.js");
-  const dvEngOrig = readRepo("overlay/mods/docview/engine.js");
   assert.ok(dvEng.includes('shared("docview.daemon")') && dvEng.includes("cachedDocPreviewSync"), "file-editor/docview-engine.js must share daemon & Frame-0 cache");
-  assert.ok(dvEngOrig.includes('shared("docview.daemon")') && dvEngOrig.includes("cachedDocPreviewSync"), "docview/engine.js must stay in parity");
+
 
   const feOps = readRepo("overlay/mods/file-explorer/ops.js");
   assert.ok(feOps.includes("/preload") && feOps.includes("/prewarm") && feOps.includes("enterWideFilesOnOpen"), "file-explorer/ops.js must run speculative preload & 1A auto-wide");
@@ -931,7 +928,7 @@ test("FW20 [DOCVIEW-DAEMON-LIFO-RESILIENCE & LRU]: 300-round fuzz (seed=20261211
   assert.ok(daemonSrc.includes("loInteractiveByKey") && daemonSrc.includes("cand.waiters <= 0"), "docview-daemon must refcount interactive waiters so deduped live callers are never falsely aborted");
   assert.ok(daemonSrc.includes("LO_CONCURRENCY = 2") && daemonSrc.includes("loProfSlot") && daemonSrc.includes('const jobProf = path.join(work, "prof")'), "docview-daemon must use 2-slot warm profile pool with isolated per-job fallback");
 
-  for (const rel of ["overlay/mods/file-editor/docview-engine.js", "overlay/mods/docview/engine.js"]) {
+  for (const rel of ["overlay/mods/file-editor/docview-engine.js"]) {
     const eng = readRepo(rel);
     assert.ok(eng.includes("const live = await readLiveDaemon(sleepFn);") && eng.includes("if (live && live.port === st.port) throw e;"), `${rel} must probe /health before deleting daemon.json on timeout`);
     assert.ok(eng.includes("*.work.*|*.tmp.*") && eng.includes('"$n" -gt 600'), `${rel} pruneCache() must skip active .work./.tmp. dirs and keep >=600 file budget`);

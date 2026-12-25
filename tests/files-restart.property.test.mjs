@@ -89,7 +89,6 @@ const { default: ProjectSearch } = await import(`${mods}/project-search/main.js`
 const { default: GitPanel } = await import(`${mods}/git-panel/main.js`);
 const { ForgeController } = await import(`${mods}/git-panel/pr-view.js`);
 const { handleLink } = await import(`${mods}/editor-links/link.js`);
-const { default: DocView } = await import(`${mods}/docview/main.js`);
 const { decideToolAction } = await import(`${mods}/tabs-names/tab-tools.js`);
 
 // A space on `on`, with one terminal tab, and the files a.js and b.js.
@@ -139,8 +138,6 @@ const openers = {
   "the Git panel": { go: (on) => Object.assign(new GitPanel(), { root: "/w", on }).edit("a.js") },
   "a link in a pull request": { go: (on) => Object.create(ForgeController.prototype).openRichLink("/w/a.js", [], { root: "/w", on }, cx) },
   "a link in a terminal": { go: (on) => handleLink({ link: { kind: "file", raw: "/w/a.js:2:2" }, source: { tab: "t1", cwd: "/w", machine: on } }), cursor: 5 },
-  // A tab of that one file, named after it.
-  "a link in a document": { go: (on) => Object.assign(new DocView(), { file: { path: "/w/read.md", on } }).openMarkdownLink("/w/a.js:2:2", cx), cursor: 5 },
 };
 
 for (const on of [null, "box"]) {

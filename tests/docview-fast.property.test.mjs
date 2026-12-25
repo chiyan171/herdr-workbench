@@ -15,8 +15,7 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SWIFT_SRC = path.join(REPO_ROOT, "overlay/mods/docview/native/herdr-docrender.swift");
 const DAEMON_JS = path.join(REPO_ROOT, "overlay/mods/docview/docview-daemon.mjs");
-const ENGINE_JS = path.join(REPO_ROOT, "overlay/mods/docview/engine.js");
-const MAIN_JS = path.join(REPO_ROOT, "overlay/mods/docview/main.js");
+const ENGINE_JS = path.join(REPO_ROOT, "overlay/mods/file-editor/docview-engine.js");
 const FE_MAIN_JS = path.join(REPO_ROOT, "overlay/mods/file-explorer/main.js");
 const FE_PREVIEW_JS = path.join(REPO_ROOT, "overlay/mods/file-editor/preview.js");
 
@@ -396,11 +395,10 @@ test("DV3 [1-RTT-REMOTE-PROTOCOL]: REMOTE_STAT_AND_STREAM_SH handles U/G/R/M/D/L
   }
 });
 
-// DV4 + DV5 + DV6: Structural invariants (no dead warmLoProc, preemption, format-agnostic viewer, slimmed engine.js, cached IPC)
-test("DV4/DV5/DV6 [STRUCTURAL-INVARIANTS]: preemption, zero dead warmLoProc, format-agnostic JPG/PNG, cached IPC, and >40% engine.js reduction", () => {
+// DV4 + DV6: Structural invariants (no dead warmLoProc, preemption, slimmed engine.js, cached IPC)
+test("DV4/DV6 [STRUCTURAL-INVARIANTS]: preemption, zero dead warmLoProc, cached IPC, and >40% engine.js reduction", () => {
   const daemonSrc = fs.readFileSync(DAEMON_JS, "utf8");
   const engineSrc = fs.readFileSync(ENGINE_JS, "utf8");
-  const mainSrc = fs.readFileSync(MAIN_JS, "utf8");
   const feMainSrc = fs.readFileSync(FE_MAIN_JS, "utf8");
   const fePrevSrc = fs.readFileSync(FE_PREVIEW_JS, "utf8");
 
@@ -409,12 +407,6 @@ test("DV4/DV5/DV6 [STRUCTURAL-INVARIANTS]: preemption, zero dead warmLoProc, for
   assert.ok(daemonSrc.includes("preemptPrewarmLo()") && daemonSrc.includes("loInteractiveQueue"), "interactive /open must preempt prewarm LibreOffice");
   assert.ok(daemonSrc.includes("REMOTE_TTL_MS") && daemonSrc.includes("REMOTE_STAT_AND_STREAM_SH"), "1-RTT SSH + TTL cache must be active");
   assert.equal(/if\s*\(\(ci === 2 \|\| ci === 4\)[\s\S]{0,120}office\.push/.test(feMainSrc), false, "file-explorer must not queue heavy Office LibreOffice jobs in /prewarm");
-
-  // DV5: Format-agnostic ext propagation & zero serial blocking statFile before loadPreview
-  assert.equal(mainSrc.includes('ext: next.kind === "pages" ? "png"'), false, "docview/main.js must not hardcode png for pages");
-  assert.ok(mainSrc.includes("const ext = next.ext || \"png\""));
-  const showFileBody = mainSrc.slice(mainSrc.indexOf("  showFile("), mainSrc.indexOf("  prefetchNext("));
-  assert.equal(showFileBody.includes("await statFile("), false, "showFile must not block on serial statFile shell exec before loadPreview");
 
   // DV6: engine.js single-source-of-truth code diet (>30% smaller than 413 lines, zero duplicate backends) & cachedDaemon IPC
   const engineLines = engineSrc.split("\n").length;
@@ -512,7 +504,7 @@ test("DV7 [UPSCALE-FULLBLEED-ALL-ROTATIONS]: herdr-docrender fills 100% edge-to-
   // Structural invariants run on all platforms
   const daemonSrc = fs.readFileSync(DAEMON_JS, "utf8");
   assert.ok(daemonSrc.includes('PAGE_RENDER_VER = "r2"'), "docview-daemon must version rendered page cache to bypass old shrunk rasters");
-  for (const rel of ["overlay/mods/file-editor/docview-viewer.js", "overlay/mods/docview/viewer.js"]) {
+  for (const rel of ["overlay/mods/file-editor/docview-viewer.js"]) {
     const vSrc = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
     assert.ok(vSrc.includes("const showThumb = Boolean(visible && turning &&"), `${rel} must gate showThumb strictly on turning === true (no thumbnail halo behind active page)`);
   }
