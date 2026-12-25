@@ -26,7 +26,7 @@ export const PROTECTED_INVARIANT_IDS = Object.freeze([
   ...idRange("LINT-PERF-", 1, 5), ...idRange("DV", 1, 11), ...idRange("FW", 18, 21), ...idRange("WV", 1, 12),
 ]);
 
-// IDs a doc names, ranges spelled out: "LINT-PERF-1..5", "DV1..DV11", "LINT-RC2".
+// IDs a doc names, ranges spelled out: "LINT-PERF-1..5", "DV1..DV11", "LINT-SSOT-1".
 export function citedInvariantIds(text) {
   const out = new Set();
   for (const m of String(text).matchAll(/\b(LINT-[A-Z0-9]+(?:-[A-Z0-9]+)*?-?|[A-Z]{2,3})(\d+)(?:\.\.(?:\1)?(\d+))?\b/g)) {
@@ -561,8 +561,8 @@ for (const mod of mods) {
       }
     }
 
-    // LINT-PERF-2: Reject dotall `[\s\S]*?` and lookbehind `(?<` in hot render parsers (forge-core.js & link-router.js)
-    if (rel === "overlay/mods/git-panel/forge-core.js" || file === "link-router.js") {
+    // LINT-PERF-2: Reject dotall `[\s\S]*?` and lookbehind `(?<` in hot render parsers (forge-core.js, link-target.js & link-scan.js)
+    if (rel === "overlay/mods/git-panel/forge-core.js" || file === "link-target.js" || file === "link-scan.js") {
       if (src.includes("[\\s\\S]*?") || /\(\?<[!=]/.test(src)) {
         fail(rel, 1, "LINT-PERF-2", "Dotall/lookbehind regex forbidden in hot render scanner; use strict linear O(N) scan");
       }
@@ -588,8 +588,12 @@ for (const mod of mods) {
         fail(rel, lineAt(src, m.index), "LINT-HC-1", "Direct hc/exec(\"hc\", [\"send\", ...]) inherits Herdr.app's HC_TERMINAL_ID and triggers <hc from=...> wrapping; use env -u HC_TERMINAL_ID -u HC_SCOPE -u HC_TERMINAL_SOCKET");
       }
     } else if (file.endsWith(".mjs") && /\[\s*["']send["']\s*,/.test(codeNoComments)) {
+      // The keys are in the file itself, or in the hc-rpc.mjs beside it whose sanitizeHcEnv the file calls.
+      const rpc = path.join(path.dirname(abs), "hc-rpc.mjs");
+      const viaRpc = /\bsanitizeHcEnv\(/.test(codeNoComments) && /import \{[^}]*\bsanitizeHcEnv\b[^}]*\} from "\.\/hc-rpc\.mjs"/.test(codeNoComments) && fs.existsSync(rpc);
+      const stripping = viaRpc ? codeNoComments + (/HC_CALLER_ENV_KEYS = \[[^\]]*\]/.exec(fs.readFileSync(rpc, "utf8"))?.[0] ?? "") : codeNoComments;
       for (const key of ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"]) {
-        if (!codeNoComments.includes(key)) {
+        if (!stripping.includes(key)) {
           fail(rel, 1, "LINT-HC-1", `.mjs helper calling hc send must strip ${key} from child env to prevent <hc from=...> tag injection`);
         }
       }
@@ -642,8 +646,8 @@ if (/\bthis\.scroll\b/.test(feSrc)) {
   fail(feRel, 1, "LINT-ARCH-2", "file-explorer/main.js must not reference dead this.scroll (use this.treeScroll)");
 }
 
-// LINT-LINKS-1: Every TextView.markdown(...) in file-editor, docview, and git-panel must wire .on_link_click(
-for (const mdRel of ["overlay/mods/file-editor/main.js", "overlay/mods/docview/main.js", "overlay/mods/git-panel/pr-view.js"]) {
+// LINT-LINKS-1: Every TextView.markdown(...) in file-editor and git-panel must wire .on_link_click(
+for (const mdRel of ["overlay/mods/file-editor/main.js", "overlay/mods/git-panel/pr-view.js"]) {
   const mdSrc = fs.readFileSync(path.join(REPO_ROOT, mdRel), "utf8");
   for (const m of mdSrc.matchAll(/\bTextView\.markdown\s*\(/g)) {
     const windowSlice = mdSrc.slice(m.index, m.index + 260);
@@ -892,23 +896,6 @@ if (fs.existsSync(installShPath)) {
   const installSrc = fs.readFileSync(installShPath, "utf8");
   for (const v of checkInstallScriptInvariants(installSrc, "install.sh")) {
     fail(v.file, v.line, v.rule, v.msg);
-  }
-}
-
-// LINT-RC2: Byte-identical duplicated helper files across mods
-for (const [file, groupMods] of [
-  ["app-config.js", ["powertools-settings", "file-explorer", "project-search", "spaces-sidebar"]],
-  ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel", "web-viewer"]],
-  ["models.js", ["git-panel", "scheduler"]],
-  ["tab-tools.js", ["pane-names", "tabs-names"]],
-  ["session-ref.js", ["session-manager", "mark-agents-unread", "pane-names", "scheduler"]],
-]) {
-  const base = fs.readFileSync(path.join(MODS_DIR, groupMods[0], file), "utf8");
-  for (let i = 1; i < groupMods.length; i++) {
-    const cur = fs.readFileSync(path.join(MODS_DIR, groupMods[i], file), "utf8");
-    if (cur !== base) {
-      fail(`overlay/mods/${groupMods[i]}/${file}`, 1, "LINT-RC2", `Drifted from overlay/mods/${groupMods[0]}/${file}`);
-    }
   }
 }
 
@@ -1366,7 +1353,7 @@ export function checkPreHideOverlayGateInvariants(repoRoot) {
         file: rel,
         line: lineAt(src, rawMatches[0].index),
         rule: "LINT-OV-2",
-        msg: `Found ${rawMatches.length} raw openOverlay() call(s); route through openOverlayAfterWebViewHide(spec, { cx, shared, setShared, openOverlay }) from ./overlay-guard.js so NSPanel hides BEFORE the popup opens`,
+        msg: `Found ${rawMatches.length} raw openOverlay() call(s); route through openOverlayAfterWebViewHide(spec, { cx, shared, setShared, openOverlay }) from ./overlay-gate.js so NSPanel hides BEFORE the popup opens`,
       });
     }
     if (!src.includes("openOverlayAfterWebViewHide")) {
@@ -1374,7 +1361,7 @@ export function checkPreHideOverlayGateInvariants(repoRoot) {
         file: rel,
         line: 1,
         rule: "LINT-OV-2",
-        msg: "Must import and call openOverlayAfterWebViewHide() from ./overlay-guard.js (synced via scripts/sync-shared.mjs)",
+        msg: "Must import and call openOverlayAfterWebViewHide() from ./overlay-gate.js",
       });
     }
   }

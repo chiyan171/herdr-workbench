@@ -23,9 +23,9 @@ import {
   runSaveStateAction,
   runSendBatchAction,
   runSuspendAction,
-  sanitizeHcEnv,
   terminateAgentTerminal,
 } from "../overlay/mods/session-manager/session-suspend.mjs";
+import { sanitizeHcEnv } from "../overlay/mods/session-manager/hc-rpc.mjs";
 import { mergeInstallConfigs, mergeKeys } from "../scripts/install-lib.mjs";
 
 function makeRng(seed = 20261211) {

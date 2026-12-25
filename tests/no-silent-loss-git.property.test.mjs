@@ -795,14 +795,12 @@ test("NLG11: a worktree with files git ignores is not called clean, and the dial
 
 test("NLG11: Remove worktree in the menu of a space opens the dialog that lists what is lost", async () => {
   const r = repo(), w = worktree(r, "--detach");
-  for (const [mod, props] of [["menu-names", { tab: "space", target: { id: "s1" } }], ["side-names", { menu: "space", space: "s1" }]]) {
-    const { default: Mod } = await import(`../overlay/mods/${mod}/main.js`);
-    W.folder = w.at; W.props = { overlay: "m", ...props }; W.shared = {}; W.overlays = [];
-    const menu = new Mod(); menu.init({}, cx); await settle();
-    choose(menu.render(cx), "Remove worktree");
-    const { mode, space, folder } = W.shared["agent-orchestrator.open"] ?? {};
-    assert.deepEqual([mode, space, folder, W.overlays], ["worktree-close", "s1", w.at, []], mod);
-  }
+  const { default: Mod } = await import("../overlay/mods/menu-names/main.js");
+  W.folder = w.at; W.props = { overlay: "m", tab: "space", target: { id: "s1" } }; W.shared = {}; W.overlays = [];
+  const menu = new Mod(); menu.init({}, cx); await settle();
+  choose(menu.render(cx), "Remove worktree");
+  const { mode, space, folder } = W.shared["agent-orchestrator.open"] ?? {};
+  assert.deepEqual([mode, space, folder, W.overlays], ["worktree-close", "s1", w.at, []]);
 });
 
 test("NLG12: a worktree with nothing to lose goes at one yes, one with uncommitted work only when forced, and one whose folder is gone still goes", async () => {

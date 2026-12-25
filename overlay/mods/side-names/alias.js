@@ -24,13 +24,6 @@ const PROJECTS = [
 ];
 const SUFFIXES = ["-api", "-web", "-app", "-cli", "-site", "-docs"];
 
-const FOLDERS = [
-  "Clients", "Tools", "Lab", "Personal", "Infra", "Archive", "Sites", "Experiments", "Libraries", "Services",
-  "Sandbox", "Work", "Studio", "Ops", "Research", "Design", "Docs", "Apps", "Backends", "Frontends",
-  "Data", "Scripts", "Playground", "Learning", "Plugins", "Templates", "Mobile", "Games", "Hardware", "Notes",
-  "Ideas", "Forks", "Demos", "Prototypes", "Utilities", "Websites", "Themes", "Integrations", "Internal", "Later",
-];
-
 const VERBS = [
   "Fix", "Refactor", "Add", "Update", "Review", "Clean up", "Speed up", "Document", "Test", "Migrate",
   "Rework", "Polish", "Debug", "Simplify", "Split", "Rename", "Remove", "Profile", "Port", "Draft",
@@ -61,10 +54,10 @@ const HERE = new Set(["this computer", "this mac"]);
 // Labels that are no one's name: a program, a shell, a tab's number.
 const PLAIN = new Set(["terminal", "shell", "zsh", "bash", "fish", "sh", "nu", "pwsh", "program"]);
 
-const norm = (s) => String(s ?? "").trim().toLowerCase();
+export const norm = (s) => String(s ?? "").trim().toLowerCase();
 
 // FNV-1a, 32 bits; `seed` makes a second, independent hash of the same text.
-function hash(s, seed = 0) {
+export function hash(s, seed = 0) {
   let h = (0x811c9dc5 ^ seed) >>> 0;
   for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
   return h >>> 0;
@@ -80,22 +73,6 @@ export function project(name) {
   const word = PROJECTS[h % PROJECTS.length];
   const n = hash(s, 0x2b3c) % 16;
   return word + (n < SUFFIXES.length ? SUFFIXES[n] : "");
-}
-
-// A sidebar folder's name. `taken`: names already given to other folders, to avoid: the next free
-// one in a stable order, else a number.
-export function folder(name, taken) {
-  const s = norm(name);
-  if (s === "") return "";
-  const start = hash(s, 0x7f01) % FOLDERS.length;
-  for (let i = 0; i < FOLDERS.length; i++) {
-    const f = FOLDERS[(start + i) % FOLDERS.length];
-    if (!taken || !taken.has(f)) return f;
-  }
-  for (let n = 2; ; n++) {
-    const f = `${FOLDERS[start]} ${n}`;
-    if (!taken.has(f)) return f;
-  }
 }
 
 // A tab's name or an agent's task title: "Refactor search index". "" stays.
@@ -128,21 +105,4 @@ export function machine(name) {
   const s = norm(name);
   if (s === "" || HERE.has(s)) return String(name ?? "");
   return pick(HOSTS, s, 0x6d);
-}
-
-// A folder path, for a pane header: home is `~`; else `~/<fake project>`, named after the segment
-// that is the space's real name when there is one (then `/…` when the folder is deeper), else after
-// the last segment. No real segment is ever shown.
-export function path(cwd, home, spaceName) {
-  if (!cwd) return "";
-  const trim = (p) => String(p ?? "").replace(/\/+$/, "");
-  const c = trim(cwd), h = trim(home);
-  if (c === "" || c === h || c === "~") return "~";
-  const segs = c.split("/").filter(Boolean);
-  if (!segs.length) return "~";
-  const want = norm(spaceName);
-  let at = -1;
-  if (want && want !== "~") for (let i = segs.length - 1; i >= 0; i--) if (norm(segs[i]) === want) { at = i; break; }
-  if (at >= 0) return `~/${project(segs[at])}${at < segs.length - 1 ? "/…" : ""}`;
-  return `~/${project(segs[segs.length - 1])}`;
 }

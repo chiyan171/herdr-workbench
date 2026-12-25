@@ -3,7 +3,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, setShared, theme } from "herdr";
-import { buildModelMenuRows } from "./models.js";
+import { buildModelMenuRows } from "./agent-models.js";
 
 export const MODEL_PICK_KEY = "scheduler.modelPick";
 

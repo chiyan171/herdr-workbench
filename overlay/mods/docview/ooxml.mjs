@@ -15,17 +15,6 @@ export const decodeXml = (s) => String(s ?? "").replace(/&(#x[0-9a-f]+|#\d+|[a-z
   return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
 });
 export const displayWidth = (s) => { let w = 0; for (const ch of String(s ?? "")) w += CJK.test(ch) ? 2 : 1; return w; };
-export const columnName = (n) => {
-  const v = Number(n);
-  if (!Number.isFinite(v) || v < 0) return "";
-  let cur = Math.floor(v) + 1;
-  let s = "";
-  while (cur > 0) {
-    s = String.fromCharCode(65 + ((cur - 1) % 26)) + s;
-    cur = Math.floor((cur - 1) / 26);
-  }
-  return s;
-};
 export const colIndex = (ref) => {
   const str = typeof ref === "string" ? ref : "";
   let n = 0;

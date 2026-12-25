@@ -10,11 +10,13 @@ import {
   formatShortAge, maskForgeToken, normalizeForgeMarkdown, normalizeGithubPr, normalizeGitlabMr, resolveForgeRepoTarget,
   resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, resolveVerifiedRemoteEntry, shortRepoName,
   hostTrouble,
-  upsertForgeProfile,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
-import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
-import { openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
+import { autolinkMarkdown } from "./link-scan.js";
+import { classifyTarget } from "./link-target.js";
+import { openBuiltinWebOrHtml } from "./link-router.js";
+import { openExternalTarget } from "./open-external.js";
+import { pathBase, pathParent } from "./paths.js";
 import { agentsFor, sendItemToAgent } from "./pr-agent.js";
 import { CreateForm } from "./pr-create.js";
 import { Landing } from "./pr-land.js";
@@ -405,7 +407,6 @@ export class ForgeController {
     const trouble = hostTrouble(this.cfgHost.value());
     if (trouble) { this.testResult = { ok: false, detail: `没有保存。${trouble}` }; cx.notify(); return; }
     this.commitFormToLocalProfiles();
-    const defHost = this.provider === "github" ? "github.com" : "";
     const activeId = this.cfgEditingId || this.cfgProfiles[0]?.id || "default";
     const defaultSyncDir = this.cfgSyncDir.value().trim();
     this.busy = "保存配置";

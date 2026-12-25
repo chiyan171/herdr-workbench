@@ -21,18 +21,19 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  buildShellResumeArgv, cleanSessionTitle, collectCandidateTitles, inferAgentFromTerminal, isDirMatch, isLiveBackAtShell, isShellWrappedTerminal, isTerminalBusy,
+  buildShellResumeArgv, cleanSessionTitle, collectCandidateTitles, inferAgentFromTerminal, isDirMatch, isShellWrappedTerminal, isTerminalBusy,
   liveSessionKey, matchStrictSessionFallback, normalizeDir, normalizeMachine, normalizeResumeArgv, parseResumeFromArgv, parseResumeFromScreen, prepareSessions, RUNNING_ELSEWHERE,
   isAutomatedHelperPrompt, isConfirmedShell, isScheduledSession, reconcileLiveTerminals, sessionItemKey, SUSPEND_STORE_VERSION, withoutSkipPermissions,
 } from "./core.js";
 import {
   buildShellRestartCommand, detectBrandNewEmptyAgent, detectTargetShell, detectUnsentDraftHeuristic, printedResume,
 } from "./restart-core.js";
+import { buildSafeEnv } from "./hc-rpc.mjs";
 import { runRemotePython } from "./remote-exec.js";
 import { collectSessions } from "./session-index.mjs";
 import { cleanWorkbenchMetadataForSession, isSafeSessionId, purgeLocalSession, runningClaude } from "./session-ops.mjs";
 import {
-  buildSafeEnv, makeHcRunner, readJsonSafe, runSendBatchAction, terminateAgentTerminal, writeJsonAtomic,
+  makeHcRunner, readJsonSafe, runSendBatchAction, terminateAgentTerminal, writeJsonAtomic,
 } from "./session-suspend.mjs";
 import { withFileLock } from "./state-file.mjs";
 
