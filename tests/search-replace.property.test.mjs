@@ -9,6 +9,7 @@ import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { dice } from "./fuzz-rng.mjs";
 
 const W = globalThis.__searchReplace = {};
 // Every element and handle: any call on it gives itself back.
@@ -386,15 +387,27 @@ async function readLate(script, args) {
   return out;
 }
 
-test("SR-PIPE: an answer longer than a pipe holds arrives whole", async () => {
-  const root = project(Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`f${i}.txt`, `needle ${"x".repeat(2000)}\n`])));
+test("SR-PIPE: an answer longer than a pipe holds arrives whole, whatever its length", async () => {
+  const d = dice(20270901), sizes = Array.from({ length: 6 }, () => 300000 + d.int(900000)); // more than the pipe and the reader hold, so that it still writes when the reading begins
+  const root = project(Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`f${i}.txt`, `needle ${"x".repeat(1000 + d.int(1500))}\n`])));
   const found = search.parse(await readLate("project-search/search-files.mjs", [root, "2000", "3000000", ...search.args({ ...O, query: "needle" })]), true);
   assert.equal(found.count, 300);
-  const text = "é".repeat(400000);
-  const server = http.createServer((_req, res) => res.end(text)).listen(0, "127.0.0.1");
+  const text = (i) => "é".repeat(sizes[i] >> 1), server = http.createServer((q, res) => res.end(text(Number(q.url.slice(1))))).listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
   try {
-    const got = await readLate("file-editor/win-loopback-rpc.mjs", [JSON.stringify({ port: server.address().port, path: "/" })]);
-    assert.equal(JSON.parse(got).text, text);
+    const got = await Promise.all(sizes.map((_, i) => readLate("file-editor/win-loopback-rpc.mjs", [JSON.stringify({ port: server.address().port, path: `/${i}` })])));
+    for (const [i, out] of got.entries()) assert.ok(out.endsWith("}") && JSON.parse(out).text === text(i), `seed 20270901: ${sizes[i]} bytes came as ${out.length}`);
   } finally { server.close(); }
+});
+
+test("SR-SLOW: where opening a file takes long, many are opened at once, never too many, and the answer is the same", posix, async () => {
+  const real = fs.promises.readFile;
+  for (let seed = 20270910; seed < 20270916; seed++) {
+    const d = dice(seed), n = 40 + d.int(80), root = project(Object.fromEntries(Array.from({ length: n }, (_, i) => [`d${d.int(3)}/f${i}.txt`, d.chance(0.7) ? `needle ${i}\n` : "hay\n"])), { git: d.chance(0.5) });
+    const quick = await engines.node(root, { ...O, query: "needle" });
+    let open = 0, most = 0;
+    fs.promises.readFile = async (...a) => { most = Math.max(most, ++open); await new Promise((r) => setTimeout(r, d.int(12))); try { return await real(...a); } finally { open--; } };
+    try { assert.deepEqual(await engines.node(root, { ...O, query: "needle" }), quick, `seed ${seed}`); } finally { fs.promises.readFile = real; }
+    assert.ok(most >= 16 && most <= 64, `seed ${seed}: ${most} of ${n} files open at once`);
+  }
 });

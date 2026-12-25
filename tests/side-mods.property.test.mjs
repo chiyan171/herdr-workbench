@@ -2,7 +2,7 @@
 // command failed, rests while the window is hidden, draws only real colours, and gives back what it took.
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { W, all, install, makeCx, reset } from "./mod-window.mjs";
+import { W, all, install, makeCx, reset, words } from "./mod-window.mjs";
 import { dice } from "./fuzz-rng.mjs";
 
 const hooks = install();
@@ -138,5 +138,24 @@ test("MW5: every colour drawn is a colour, whatever the theme writes its colours
       }
       quit(s);
     }
+  }
+});
+
+test("MW7: an agent whose session restarts keeps its row while its shell is in front, and only then", async () => {
+  for (let i = 0; i < 60; i++) {
+    const seed = 20270800 + i, d = dice(seed);
+    reset({ store: {} });
+    const s = start("mark-agents-unread", desk(d)), a = d.pick(W.D.agents), told = `seed ${seed}: ${a?.address}`;
+    const row = () => (W.D.checking = false, words(s.draw()).includes(a.title));
+    if (!a) { quit(s); continue; }
+    for (const x of W.D.agents) x.status = d.pick(["working", "blocked"]); // a list that hides idle agents still shows these
+    if (!row()) { quit(s); continue; } // another view hides it
+    const on = d.chance(0.6), late = d.chance(0.3), t = W.D.terminals.find((x) => x.address === a.address);
+    // The agent has quit: Herdr no longer lists it, and the terminal shows its shell.
+    W.D.agents = W.D.agents.filter((x) => x !== a);
+    Object.assign(t, { status: null, program: { key: "zsh", agent: false }, foreground: { pid: 10, name: "zsh" } });
+    if (on) W.shared["session-manager.restarting"] = { [a.address]: { token: "k", expiresAt: Date.now() + (late ? -1 : 60000) } };
+    assert.equal(row(), on && !late, told);
+    quit(s);
   }
 });

@@ -61,7 +61,8 @@ class World {
     return p;
   }
   spawnSync(bin, args) { const p = this.procs.get(Number(args.at(-1))); return { stdout: p ? new RealDate(p.born).toUTCString().replace(" GMT", "") : "" }; }
-  kill(pid, sig) { if (pid === 7 || pid === 8) return; if (!this.procs.has(Math.abs(pid))) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" }); if (sig === "SIGTERM") this.timer(() => this.gone(1), 10, []).dies = true; }
+  kill(pid, sig) { if (pid >= 7 && pid <= 10) return; // the daemons
+    if (!this.procs.has(Math.abs(pid))) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" }); if (sig === "SIGTERM") this.timer(() => this.gone(1), 10, []).dies = true; }
   gone(code) {
     const [p] = this.procs.values();
     if (!p) return;
@@ -184,24 +185,21 @@ for (const [id, what, bounds, deep] of [["PS1", "overlap skipped", SKIP, 5], ["P
   });
 }
 
-/** Two daemons at work on the same files, as the race for an old boot lock allows (PL1): the runs of three times, and who is left. */
-async function twoDaemons(module) {
-  const w = G.W = new World(module, {}), start = () => w.boot("/d/s/daemon.json");
-  await start();
-  const first = w.d;
-  w.me = 8;
-  await start();
+/** Daemons at work on the same files, as the race for an old boot lock allows (PL1), that tick in the order `order`: the runs of one time, and who is left. */
+async function daemons(module, order) {
+  const w = G.W = new World(module, {}), all = new Map();
+  for (let pid = 7; pid < 7 + order.length; pid++) { w.me = pid; await w.boot("/d/s/daemon.json"); all.set(pid, w.d); }
   let runs = 0;
   w.spawn = (bin) => { if (bin === "sh") runs++; return Object.assign(new EventEmitter(), { pid: 0, stdout: new EventEmitter(), stderr: new EventEmitter() }); };
   w.now = START + 4 * MIN;
-  for (const [pid, d] of [[7, first], [8, w.d]]) { w.me = pid; if (!w.quit.includes(pid)) d.tick(); await w.settle(); }
-  return { runs, gone: w.quit };
+  for (const i of order) { w.me = 7 + i; if (!w.quit.includes(w.me)) all.get(w.me).tick(); await w.settle(); }
+  return { runs, left: [...all.keys()].filter((pid) => !w.quit.includes(pid)) };
 }
-test("PS6: of two daemons that both started, one goes at its first tick, before it runs anything", async () => {
-  assert.deepEqual(await twoDaemons(REAL), { runs: 1, gone: [7] });
-  assert.equal((await twoDaemons(await daemon([["if (replaced()) { close(true); return; }", ""]]))).runs, 2, "without that each time runs twice");
+const orders = (list) => (list.length < 2 ? [list] : list.flatMap((x) => orders(list.filter((y) => y !== x)).map((rest) => [x, ...rest])));
+test("PS6: of two to four daemons that all started, in whatever order they tick, only the last one stays, and a time runs once", async () => {
+  for (const n of [2, 3, 4]) for (const order of orders([...Array(n).keys()])) assert.deepEqual(await daemons(REAL, order), { runs: 1, left: [6 + n] }, `order ${order}`);
+  assert.equal((await daemons(await daemon([["if (replaced()) { close(true); return; }", ""]]), [0, 1])).runs, 2, "without that each time runs twice");
 });
-
 test("PS0: each of these rules, broken on purpose, is noticed", async () => {
   const broken = async (what, from, to, bounds, depth) => finds(what, await run(await daemon([[from, to]]), bounds, depth));
   await broken("a time is not noted before its run starts", "for (const { job } of due) job.lastTriggeredSlot = curSlot;", "", SKIP, 4);
