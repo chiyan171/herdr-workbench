@@ -33,7 +33,7 @@ run)
   [ -e "name-$name" ] && { echo '{"error":{"kind":"name_taken"}}' >&2; exit 1; }
   i=$(( $(ls | grep -c '^n[0-9]*$') + 1 )); while ! mkdir "made$i" 2>/dev/null; do i=$((i + 1)); done; new=n$i
   echo "{\\"state\\":\\"live\\",\\"argv\\":[\\"$2\\"],\\"reported\\":false,\\"status\\":null}" > $new
-  (sleep 2.5; echo "{\\"state\\":\\"live\\",\\"argv\\":[\\"$2\\"],\\"reported\\":true,\\"status\\":{\\"state\\":\\"idle\\"}}" > $new) >/dev/null 2>&1 &
+  (sleep $(cat ready 2>/dev/null || echo 2.5); echo "{\\"state\\":\\"live\\",\\"argv\\":[\\"$2\\"],\\"reported\\":true,\\"status\\":{\\"state\\":\\"idle\\"}}" > $new) >/dev/null 2>&1 &
   echo "{\\"address\\":\\"$new\\"}" ;;
 send)
   [ ! -e refuses ] || { cat refuses >&2; exit 1; }
@@ -1697,7 +1697,7 @@ for (let i = 0; i < all.length; i += Number(size)) await new Promise((r) => proc
 });
 
 test("SR43: however daemons begin and end, one is at work, a task has one copy and one word in its history, and no other program is touched", { skip: NO_SH }, async (t) => {
-  const SEED = 0x5443, { int, pick } = chance(SEED), rounds = ["SIGKILL", "SIGTERM", "SIGKILL", "SIGSTOP", "SIGKILL", "SIGTERM"];
+  const SEED = 0x5443, { int, pick } = chance(SEED), rounds = ["SIGKILL", "SIGTERM", "SIGKILL", "SIGSTOP", "SIGKILL", "slow", "SIGTERM", "slow"];
   const LONG = (id) => `echo $$ >> pids-${id}; sh -c 'trap "" TERM; echo $$ >> pids-${id}; while [ -e jobs.json ] && [ ! -e enough-${id} ]; do sleep 0.1; done'`;
   await Promise.all(rounds.map(async (end, round) => {
     const b = box(t), what = `seed ${SEED}, round ${round}, ${end}`, ids = ["a", "b", "c"], pids = (id) => b.text(`pids-${id}`).split("\n").filter(Boolean).map(Number), up = (id) => pids(id).filter(alive).length;
@@ -1711,6 +1711,17 @@ test("SR43: however daemons begin and end, one is at work, a task has one copy a
     const first = await boot(1 + int(3));
     for (const id of ids) { await b.save(LONG(id), { id }); await b.req("/jobs/run", { id }); }
     await until(`${what}: the tasks run`, () => ids.every((id) => pids(id).length === 2));
+    if (end === "slow") {
+      // It stands still for a while. Whoever comes meanwhile waits, and leaves it to its work.
+      first.kill("SIGSTOP");
+      setTimeout(() => first.kill("SIGCONT"), 1500 + int(4000));
+      const others = Array.from({ length: 1 + int(3) }, () => spawn(process.execPath, [DAEMON, b.stateFile, b.dir], { stdio: "ignore" }));
+      t.after(() => { for (const d of others) d.kill("SIGKILL"); });
+      await until(`${what}: the others go`, () => others.every((d) => d.exitCode !== null), 20000);
+      assert.deepEqual([first.exitCode, first.signalCode], [null, null], `${what}: it is at work`);
+      for (const id of ids) assert.deepEqual([(await b.job(id)).running, up(id), await history(id)], [true, 2, []], `${what}, ${id}: its task goes on`);
+      return;
+    }
     first.kill(end);
     if (end !== "SIGSTOP") await gone(first);
 
@@ -1754,6 +1765,8 @@ test("SR45: whatever has become of the terminal of a task, its prompt is typed w
   const SEED = 0x5445, { rnd, pick, text } = chance(SEED), b = box(t), seen = {};
   await b.open();
   const ends = { done: "ok", idle: "ok", error: "error", blocked: "blocked", exit: "error" };
+  fs.writeFileSync(path.join(HC, "ready"), "6"); // how long a new agent takes
+  t.after(() => fs.rmSync(path.join(HC, "ready")));
   await Promise.all(Array.from({ length: 48 }, async (_, i) => {
     const agent = pick(Object.keys(KINDS)), queue = rnd() < 0.5, addr = `live${SEED}x${i}`, id = `p${i}`;
     const is = ["idle", "done", "error", "working", "blocked", "shell", "quits", "shell in a shell", "another", "gone", "silent", "dead core"][i % 12], what = `seed ${SEED}, case ${i}: ${agent}, ${is}, ${queue ? "waits" : "skips"}`;
@@ -1894,4 +1907,46 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
     assert.deepEqual([await b.job(id), JSON.parse(b.text("jobs.json")).jobs.some((j) => j.id === id)], [undefined, false], `seed ${SEED + n}: deleted while it ran`);
   }));
   assert.deepEqual(Object.keys(seen).sort(), ["again", "agent", "choose", "fail", "rename", "reset", "stop", "switch", "well"]);
+});
+
+test("SR53: while nothing can be saved nothing runs by itself, the daemon stays and says why, and what came meanwhile runs once afterwards", { skip: NO_SH || (process.getuid() === 0 && "root may write anywhere") }, async (t) => {
+  const SEED = 0x5453, { rnd, int, pick } = chance(SEED), out = fs.mkdtempSync(path.join(os.tmpdir(), "sched-out-")), seen = { due: 0, asked: 0 };
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }));
+  clock(t, "2027-06-01T08:00:00");
+  for (let round = 0; round < 12; round++) {
+    const b = box(t), start = new Date(2027, 5, 1 + round, 8, 0, 10).getTime(), at = (m) => `${String(8 + Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+    t.mock.timers.setTime(start);
+    await b.open();
+    const tasks = Array.from({ length: 3 }, (_, i) => ({ id: `d${round}t${i}`, min: 1 + int(30) }));
+    for (const x of tasks) await b.save(`echo x >> '${out}/${x.id}'`, { id: x.id, name: x.id, schedule: pick([daily(at(x.min)), once(`2027-06-${String(1 + round).padStart(2, "0")} ${at(x.min)}`)]), missedRunGraceMinutes: 60 });
+    const runs = () => tasks.map((x) => { try { return fs.readFileSync(path.join(out, x.id), "utf8").split("\n").length - 1; } catch { return 0; } });
+    fs.chmodSync(b.dir, 0o500);
+    let now = 0;
+    const what = () => `seed ${SEED}, round ${round}, ${tasks.map((x) => at(x.min))}, at ${at(now)}`;
+    try {
+      for (let step = 0; step < 4; step++) {
+        now += 1 + int(8); t.mock.timers.setTime(start + now * 60000);
+        try { b.daemon.tick(); } catch (e) { assert.fail(`${what()}: it would end here: ${e.message}`); }
+        if (rnd() < 0.5) {
+          const { id } = pick(tasks), before = await b.job(id), names = (await b.req("/jobs")).jobs.map((j) => j.id), ep = pick(["save", "save", "toggle", "delete", "reset-session", "new"]);
+          const { error } = await b.req(ep === "new" ? "/jobs/save" : `/jobs/${ep}`, { id: ep === "new" ? "more" : id, enabled: false, prompt: "true", schedule: daily("23:00") });
+          assert.match(error ?? "", /EACCES|EPERM/, `${what()}: ${ep} can't be kept and is refused`);
+          assert.deepEqual([(await b.req("/jobs")).jobs.map((j) => j.id), await b.job(id)], [names, before], `${what()}: ${ep} was refused, so nothing is changed`);
+          seen.asked++;
+        }
+      }
+      await sleep(150);
+      const due = tasks.map((x) => x.min <= now);
+      assert.deepEqual(runs(), [0, 0, 0], `${what()}: nothing runs that can't be noted`);
+      if (due.some(Boolean)) { seen.due++; assert.match((await b.req("/jobs")).saveError ?? "", /存不了盘/, what()); }
+    } finally { fs.chmodSync(b.dir, 0o700); }
+    t.mock.timers.setTime(start + ++now * 60000);
+    b.daemon.tick();
+    await until("the runs end", async () => (await b.req("/jobs")).jobs.every((j) => !j.running));
+    b.daemon.tick(); await sleep(50);
+    assert.deepEqual(runs(), tasks.map((x) => x.min <= now ? 1 : 0), `${what()}: once it can be saved`);
+    assert.equal((await b.req("/jobs")).saveError, undefined, what());
+    await b.daemon.close();
+  }
+  for (const [k, n] of Object.entries(seen)) assert.ok(n > 1, `${k}: ${n}`);
 });

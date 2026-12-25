@@ -885,6 +885,7 @@ export async function createSchedulerDaemon({
         return send(200, { ok: true, launchAgent: getLaunchAgentStatus() });
       }
       const body = req.method === "POST" ? await readJsonBody(req) : {};
+      const was = JSON.stringify(jobs), keep = () => { try { saveJobs(); } catch (e) { jobs = JSON.parse(was); throw e; } }; // a change that is refused is not made
       if (req.method === "POST" && u.pathname === "/shutdown") {
         send(200, { ok: true });
         setTimeout(() => close(true), 10);
@@ -938,7 +939,7 @@ export async function createSchedulerDaemon({
         if (running.has(merged.id) && (otherAgent || merged.sessionId !== existing?.sessionId)) running.get(merged.id).rebound = true;
         if (idx >= 0) jobs[idx] = merged;
         else jobs.unshift(merged);
-        saveJobs();
+        keep();
         return send(200, { ok: true, job: enrichJob(merged) });
       }
       if (req.method === "POST" && u.pathname === "/jobs/toggle") {
@@ -949,7 +950,7 @@ export async function createSchedulerDaemon({
         job.enabled = enabled;
         if (enabled) job.needsOk = false;
         job.updatedAt = Date.now();
-        saveJobs();
+        keep();
         return send(200, { ok: true, job: enrichJob(job) });
       }
       if (req.method === "POST" && u.pathname === "/jobs/delete") {
@@ -958,7 +959,7 @@ export async function createSchedulerDaemon({
         const removed = jobs[idx];
         stopRun(body.id, "已手动停止");
         jobs.splice(idx, 1);
-        saveJobs();
+        keep();
         try {
           const gone = outputTrash(body.id);
           fs.rmSync(gone, { recursive: true, force: true });
@@ -989,7 +990,7 @@ export async function createSchedulerDaemon({
         if (!job) return send(400, { error: "Missing job payload" });
         if (!jobs.some((j) => j.id === job.id)) {
           jobs.unshift(job);
-          saveJobs();
+          keep();
         }
         try {
           if (!fs.existsSync(outputDir(job.id))) fs.renameSync(outputTrash(job.id), outputDir(job.id));
@@ -1012,7 +1013,7 @@ export async function createSchedulerDaemon({
         job.liveTerminal = null;
         job.turnsInSession = 0;
         job.updatedAt = Date.now();
-        saveJobs();
+        keep();
         return send(200, { ok: true, job: enrichJob(job) });
       }
       if (req.method === "POST" && u.pathname === "/jobs/run") {
