@@ -272,6 +272,26 @@ test("a new annotator daemon ends the old one of its own data folder, and no oth
   await until("the odd folder name to match itself", () => other.child.exitCode !== null || other.child.signalCode !== null);
 });
 
+test("whoever starts an annotator daemon, when and how often: in the end each data folder has one, that of its state file", { skip: NO_SH, timeout: 60000 }, async () => {
+  const gone = (d) => d.child.exitCode !== null || d.child.signalCode !== null;
+  // Folders that match each other when the name of one is read as a pattern, or as a part of another.
+  for (const [seed, names] of [["s1 (1)", "s1 1"], ["s2.b", "s2xb"]].entries()) {
+    const rnd = mulberry32(seed + 1), all = new Map(names.map((n) => [n, []]));
+    for (let step = 0; step < 4; step++) {
+      const name = names[Math.floor(rnd() * 2)], mine = all.get(name), others = [...all].filter(([n]) => n !== name).flatMap(([, ds]) => ds.filter((d) => !gone(d)));
+      // It no longer answers, or it was told to go and did not yet.
+      if (mine.length && rnd() < 0.6) fs.rmSync(mine.at(-1).state, { force: true });
+      for (let i = rnd() < 0.5 ? 2 : 1; i > 0; i--) mine.push(bootAnnotator(name));
+      const at = `seed ${seed + 1}, step ${step}, ${name}`;
+      await until(`${at}: one of them is left, and it is the one everybody asks`, () => {
+        const left = mine.filter((d) => !gone(d));
+        try { return left.length === 1 && JSON.parse(fs.readFileSync(left[0].state, "utf8")).pid === left[0].child.pid; } catch { return false; }
+      }, 5000);
+      assert.deepEqual(others.filter(gone), [], `${at}: the daemon of another folder stays`);
+    }
+  }
+});
+
 let hostBin = "";
 async function openHost(home) {
   const root = path.join(home, "data/web-viewer"), state = path.join(root, "daemon.json");

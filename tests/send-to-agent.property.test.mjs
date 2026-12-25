@@ -1,7 +1,12 @@
 // What the mods send to an agent, and to whom. The mods are the real ones; Herdr's own modules are faked here.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
 import { registerHooks } from "node:module";
+import os from "node:os";
+import path from "node:path";
 import { beforeEach, test } from "node:test";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__sendToAgent = {};
 // Every element and handle: any call on it gives itself back. The texts it was given are in `said`, a click handler under its id.
@@ -93,6 +98,73 @@ test("a screenshot that takes long is taken once", async () => {
     await settled();
     assert.deepEqual([asked, W.notes.at(-1).title], [1, "截图失败"]);
   } finally { globalThis.fetch = real; }
+});
+
+test("whatever the annotator's daemon does: what only reads is asked again until it answers, what sends or takes a picture is asked once", async () => {
+  W.files.set("/app/data/browser-annotator/daemon.json", JSON.stringify({ v: 2, port: 1, token: "t" }));
+  const real = globalThis.fetch, sleeps = cx.sleep;
+  try {
+    for (let seed = 1; seed <= 200; seed++) {
+      const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], asked = {}, view = new BrowserAnnotator();
+      const drops = Object.fromEntries(["/tabs", "/agents", "/history", "/capture", "/resend"].map((ep) => [ep, Math.floor(rnd() * 4)]));
+      const how = pick(["fetch timeout (5000ms)", "fetch failed", "error sending request"]);
+      globalThis.fetch = async (at) => {
+        const ep = new URL(at).pathname;
+        if (ep === "/health") return { ok: true, status: 200, json: async () => ({}) };
+        asked[ep] = (asked[ep] ?? 0) + 1;
+        if (asked[ep] <= drops[ep]) throw new Error(how);
+        return { ok: true, status: 200, json: async () => ({ tabs: [{ id: "p" }], agents: [{ terminal: "t" }], history: [{ id: "h" }] }) };
+      };
+      cx.sleep = async (ms) => { if (ms > 1000) await new Promise(() => {}); };
+      Object.assign(view, { tabs: [], agents: [], history: [] });
+      view.refresh(cx);
+      await settled();
+      const at = `seed ${seed}, ${how}: ${JSON.stringify(drops)}`;
+      assert.deepEqual([view.tabs.length, view.agents.length, view.history.length, view.error], [1, 1, 1, null], at);
+      view.captureTab({ id: "p" }, cx);
+      view.resendHistory({ id: "h", terminal: "t" }, cx);
+      await settled();
+      assert.deepEqual([asked["/capture"], asked["/resend"]], [1, 1], at);
+    }
+  } finally { globalThis.fetch = real; cx.sleep = sleeps; }
+});
+
+test("a note sent again goes to the agent that had it, else to one of this space, else to nobody", async () => {
+  const real = globalThis.fetch;
+  W.files.set("/app/data/browser-annotator/daemon.json", JSON.stringify({ v: 2, port: 1, token: "t" }));
+  try {
+    for (let seed = 1; seed <= 200; seed++) {
+      const rnd = mulberry32(seed), to = [], agents = Array.from({ length: Math.floor(rnd() * 5) }, (_, i) => ({ terminal: `t${i}`, spaceActive: rnd() < 0.4 })), had = `t${Math.floor(rnd() * 6)}`;
+      globalThis.fetch = async (at, init) => { if (new URL(at).pathname === "/resend") to.push(JSON.parse(init.body).terminal); return { ok: true, status: 200, json: async () => ({}) }; };
+      const view = Object.assign(new BrowserAnnotator(), { agents });
+      view.resendHistory({ id: "h", terminal: had }, cx);
+      await settled();
+      const here = agents.filter((a) => a.spaceActive).map((a) => a.terminal), fits = agents.some((a) => a.terminal === had) ? [had] : here;
+      assert.ok(fits.length ? to.length === 1 && fits.includes(to[0]) : to.length === 0, `seed ${seed}: it was for ${had}, there are ${JSON.stringify(agents)}, and it went to ${to}`);
+    }
+  } finally { globalThis.fetch = real; }
+});
+
+test("starting the annotator's daemon ends at once, in any folder, and the daemon goes on", { skip: process.platform === "win32" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "annot-boot-")), node = path.join(dir, "node"), rnd = mulberry32(5);
+  fs.writeFileSync(node, "#!/bin/sh\necho $$ > \"$3/pid\"\nexec sleep 3\n", { mode: 0o755 });
+  const real = globalThis.fetch, boots = [];
+  W.exec = async (cmd, args) => { if (args[2] === "ba-boot") boots.push([cmd, args]); return { code: 0, stdout: node, stderr: "" }; };
+  globalThis.fetch = async () => { throw new Error("refused"); };
+  try {
+    const view = new BrowserAnnotator();
+    view.captureTab({ id: "p" }, cx); // no daemon there: it starts one
+    await settled();
+    const [[cmd, args]] = boots;
+    for (let i = 0; i < 6; i++) {
+      const root = path.join(dir, Array.from({ length: 6 }, () => " a'\"$()中&"[Math.floor(rnd() * 10)]).join("") + i, "data");
+      const was = Date.now(), { code } = await new Promise((r) => execFile(cmd, [...args.slice(0, 3), node, args[4], path.join(root, "daemon.json"), root], (e) => r({ code: e?.code ?? 0 })));
+      const at = `folder ${JSON.stringify(root)}`;
+      assert.ok(code === 0 && Date.now() - was < 2000, `${at}: whoever starts it goes on, after ${Date.now() - was} ms`);
+      let pid; for (let n = 0; n < 100 && !pid; n++) { await new Promise((r) => setTimeout(r, 10)); try { pid = Number(fs.readFileSync(path.join(root, "pid"), "utf8")); } catch {} }
+      assert.doesNotThrow(() => process.kill(pid, "SIGKILL"), `${at}: it runs`);
+    }
+  } finally { globalThis.fetch = real; fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
 });
 
 globalThis[Symbol.for("herdr.toolBins.v1")] = new Map([["pdftotext", "pdftotext"], ["hc", "hc"]]);

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,8 +14,8 @@ import {
   normalizeTargetUrl,
   parseAgentTerminals,
 } from "../overlay/mods/browser-annotator/annotator-core.js";
-import { createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
-import { CHILD_FRAME_PICKER_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "../overlay/mods/browser-annotator/annotator-overlay.js";
+import { buildCompatPatchScript, createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
+import { CHILD_FRAME_PICKER_SCRIPT, COMPONENT_NAME_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "../overlay/mods/browser-annotator/annotator-overlay.js";
 import { normalizeWebInput } from "../overlay/mods/web-viewer/core.js";
 import { extractWebMatchHint, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";
 import { mulberry32 } from "./fuzz-rng.mjs";
@@ -763,5 +765,181 @@ test("BA16: nothing of a page can end the paste of a note", () => {
     const prompt = buildFixPrompt({ title, url, localPath: url, globalNote, screenshotPath: `/tmp/${title}`, annotations: [{ comment, tag, selector, component, text: inside, outerHtml, styles: { color } }, { kind: "drawing", shape, comment }] });
     assert.equal(prompt.match(/[\0-\x08\x0b-\x1f\x7f-\x9f]/)?.[0], undefined, `case ${i}: ${JSON.stringify(prompt)}`);
     for (const said of [globalNote, comment]) assert.ok(prompt.includes(said.trim().replace(/[\0-\x08\x0b-\x1f\x7f-\x9f]/g, "")), `case ${i}: the note itself is whole: ${JSON.stringify(said)}`);
+  }
+});
+
+test("BA17: the zoom and the drawn arrows of selects hold under a CSP, and only a new select makes it look again", () => {
+  for (let seed = 1; seed <= 150; seed++) {
+    const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], timers = [];
+    let looked = 0;
+    const page = makePage({ setTimeout: (f) => timers.push(f) }), w = rnd() < 0.3 ? frameIn(page, null, false) : page, { getComputedStyle } = w;
+    Object.assign(w, { setTimeout: (f) => timers.push(f), getComputedStyle: (el) => { looked++; return getComputedStyle(el); } });
+    const make = (kind) => {
+      const el = create(kind === "select" ? "select" : "div");
+      if (kind === "select") el.css = pick([{}, { backgroundImage: "url(x)" }, { paddingRight: "30px" }, { paddingRight: "9px" }]);
+      if (kind === "deep") { const inner = make("select"); el.append(inner); }
+      return el;
+    };
+    const drawn = (el) => Boolean(el.css.backgroundImage) || el.css.paddingRight === "30px";
+    const selects = () => w.document.querySelectorAll("select");
+    for (let i = 0; i < 3; i++) w.document.body.append(make(pick(["div", "select"])));
+    let prefs;
+    for (let step = 0; step < 25; step++) {
+      const at = `seed ${seed}, step ${step}`;
+      if (!prefs || rnd() < 0.15) { prefs = { layoutFix: rnd() < 0.7, viewportPreset: pick(["auto", "zoom-110", "zoom-125"]) }; w.run(buildCompatPatchScript(prefs)); }
+      const before = looked, kinds = Array.from({ length: Math.floor(rnd() * 4) }, () => pick(["div", "div", "select", "deep"]));
+      for (const kind of kinds) w.document.body.append(make(kind));
+      for (const f of timers.splice(0)) f();
+      const isNew = prefs.layoutFix && kinds.some((k) => k !== "div");
+      assert.equal(looked - before, isNew ? selects().length : 0, `${at}: looks at each select once after one came, else at none: ${kinds}`);
+      for (const el of selects()) assert.equal(el.hasAttribute("data-herdr-custom-select"), prefs.layoutFix && drawn(el), `${at}: ${JSON.stringify(el.css)}`);
+      const rules = w.document.adoptedStyleSheets.map((s) => s.text).join("");
+      assert.equal(rules.match(/zoom: ([\d.]+)/)?.[1], w === page ? { "zoom-110": "1.1", "zoom-125": "1.25" }[prefs.viewportPreset] : undefined, `${at}: the zoom of ${w === page ? "the page" : "a frame"}`);
+      assert.equal(rules.includes("::picker-icon"), prefs.layoutFix, at);
+    }
+  }
+});
+
+test("BA18: a page keeps its CSP, can't reach the way to the terminals, and has the panel only where the person asked for it", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ba-cdp-")), real = globalThis.WebSocket, tabs = new Map();
+  /** One tab of terminal-browser, as Chrome's DevTools protocol shows it. */
+  globalThis.WebSocket = class extends EventTarget {
+    readyState = 1;
+    constructor(at) { super(); this.tab = tabs.get(at); this.tab.ws = this; queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
+    tell(msg) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(msg) })); }
+    close() { this.readyState = 3; this.dispatchEvent(new Event("close")); }
+    send(raw) {
+      const { id, method, params } = JSON.parse(raw), { tab } = this, answer = (result) => queueMicrotask(() => this.tell({ id, result }));
+      tab.asked.push([method, params]);
+      if (method === "Page.getFrameTree") return answer({ frameTree: { frame: { id: "main" } } });
+      if (method === "Page.captureScreenshot") return answer({ data: "eA==" });
+      if (method === "Page.createIsolatedWorld") {
+        const known = tab.worlds.get(params.worldName);
+        if (!known) { tab.worlds.set(params.worldName, ++tab.n); this.tell({ method: "Runtime.executionContextCreated", params: { context: { id: tab.n, name: params.worldName, auxData: { frameId: "main", isDefault: false } } } }); }
+        return answer({ executionContextId: tab.worlds.get(params.worldName) });
+      }
+      if (method !== "Runtime.evaluate") return answer({});
+      if (params.expression === OVERLAY_SCRIPT) tab.panel = true;
+      answer({ result: { value: params.expression.includes(">=") ? tab.panel : undefined } });
+    }
+  };
+  const site = http.createServer((_q, r) => r.end(JSON.stringify([...tabs].map(([at, t]) => ({ id: t.id, type: "page", title: t.title, url: t.url, webSocketDebuggerUrl: at }))))).listen(0, "127.0.0.1");
+  let daemon;
+  try {
+    await new Promise((r) => site.once("listening", r));
+    const { DatabaseSync } = await import("node:sqlite"), dir = path.join(home, ".config/terminal-browser");
+    fs.mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(path.join(dir, "terminal-browser.db"));
+    db.exec(`CREATE TABLE instances (pid INTEGER, cdp_port INTEGER); INSERT INTO instances VALUES (${process.pid}, ${site.address().port})`);
+    db.close();
+    daemon = await createAnnotatorDaemon({ dataRoot: home, homeDir: home, disableAutoAttach: true });
+    const ask = async (ep, body) => { const r = await fetch(`http://${daemon.host}${ep}`, { method: "POST", headers: { "x-annotator-token": daemon.token }, body: JSON.stringify(body) }); return { ok: r.ok, ...await r.json() }; };
+    for (let seed = 1; seed <= 6; seed++) {
+      const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)];
+      for (const t of tabs.values()) t.ws?.close();
+      tabs.clear();
+      for (const [i, title] of ["百度一下，你就知道", "Shop", "手册 1.2"].entries()) tabs.set(`ws://fake/${seed}/${i}`, { id: `${seed}-${i}`, title, url: pick([`https://${i}.example.com/`, `http://localhost:300${i}/%E9%A1%B5?x=1`, `file:///tmp/${i}%20a.html`]), asked: [], worlds: new Map(), n: 0, panel: false, wanted: false });
+      const all = [...tabs.values()];
+      await daemon.autoAttachPass();
+      for (let step = 0; step < 12; step++) {
+        const t = pick(all), page = 1000 + step, before = t.asked.length;
+        const act = pick(["press", "press", "press", "key", "go", "page"]), at = `seed ${seed}, step ${step}, ${act} in ${t.url}`;
+        if (act === "press") {
+          const mode = pick(["expand", "toggle", "hide", "collapse"]), gone = rnd() < 0.3;
+          // What Herdr knows of its tab: the address, or its name, which can be longer or shorter than the title of the page.
+          const hint = gone ? pick([{ urlMatch: "http://nowhere.test/" }, { titleMatch: "No such page" }, { targetId: "gone" }]) : pick([{ targetId: t.id }, { urlMatch: t.url }, { urlMatch: decodeURIComponent(t.url) }, { titleMatch: t.title.slice(0, 3) }, { titleMatch: `🌐 ${t.title}` }]);
+          const said = await ask("/visibility", { mode, ...hint });
+          assert.deepEqual([said.ok, said.targetId], gone ? [false, undefined] : [true, t.id], `${at}: ${mode} with ${JSON.stringify(hint)}`);
+          if (!gone) t.wanted = mode !== "hide";
+          if (!gone && mode === "hide") t.panel = false; // hidden is as good as not there
+        } else if (act === "key") {
+          t.ws.tell({ method: "Runtime.bindingCalled", params: { name: "__herdrAnnotatorBridge", executionContextId: t.worlds.get("herdr-annotator"), payload: '{"reqId":"lazy","action":"lazy_expand"}' } });
+          t.wanted = true;
+          for (let i = 0; i < 50 && !t.panel; i++) await new Promise((r) => setTimeout(r, 5));
+        } else if (act === "go") { // the page loads another: what was in it is gone
+          t.panel = false; t.worlds.clear();
+          t.ws.tell({ method: "Page.frameNavigated", params: { frame: { id: "main" } } });
+          await new Promise((r) => setTimeout(r, 135));
+        } else {
+          for (const action of ["capture_viewport", "lazy_expand", "list_history"]) t.ws.tell({ method: "Runtime.bindingCalled", params: { name: "__herdrAnnotatorBridge", executionContextId: page, payload: JSON.stringify({ reqId: "x", action }) } });
+          await turn();
+          assert.deepEqual(t.asked.slice(before), [], `${at}: a call from the page's own world does nothing`);
+        }
+        await daemon.autoAttachPass();
+        for (const o of all) {
+          assert.equal(o.panel, o.wanted, `${at}: the panel in ${o.url}`);
+          const own = o.asked.filter(([m, p]) => (m === "Runtime.evaluate" ? !p.contextId : m === "Page.addScriptToEvaluateOnNewDocument" && !p.worldName)).map(([, p]) => p.expression ?? p.source);
+          assert.ok(own.every((script) => script === COMPONENT_NAME_SCRIPT), `${at}: nothing of ours but the names of components is in the page's own world: ${own.at(-1)?.slice(0, 200)}`);
+          assert.ok(o.asked.filter(([m]) => m === "Runtime.addBinding").every(([, p]) => p.executionContextName === "herdr-annotator"), `${at}: the bridge is not in the page's world`);
+          assert.ok(!o.asked.some(([m]) => m === "Page.setBypassCSP"), `${at}: the page keeps its CSP`);
+        }
+      }
+    }
+  } finally {
+    daemon?.close(false); globalThis.WebSocket = real; site.close(); site.closeAllConnections();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("BA19: the databases of terminal-browser are read when they changed, and never else, and every browser in them is found", async () => {
+  const { DatabaseSync } = await import("node:sqlite"), { prepare } = DatabaseSync.prototype;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ba-db-")), hit = new Set(), sites = [];
+  let read = 0, daemon;
+  try {
+    for (let i = 0; i < 4; i++) { const s = http.createServer((_q, r) => { hit.add(i); r.end("[]"); }).listen(0, "127.0.0.1"); await new Promise((r) => s.once("listening", r)); sites.push(s); }
+    const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+    const dbs = ["terminal-browser", "terminal-browser-dev"].map((name, i) => {
+      const dir = path.join(home, [".config", ".local/share"][i], name);
+      fs.mkdirSync(dir, { recursive: true });
+      return { file: path.join(dir, "terminal-browser.db"), rows: null };
+    });
+    daemon = await createAnnotatorDaemon({ dataRoot: home, homeDir: home, disableAutoAttach: true });
+    const rnd = mulberry32(19);
+    let clock = 1e9;
+    for (let step = 0; step < 60; step++) {
+      let changed = 0;
+      for (const db of dbs) if (!db.rows || rnd() < 0.25) {
+        changed++;
+        db.rows = sites.flatMap((s, i) => (rnd() < 0.5 ? [{ i, pid: rnd() < 0.7 ? process.pid : gone, port: s.address().port }] : []));
+        fs.rmSync(db.file, { force: true });
+        const at = new DatabaseSync(db.file);
+        at.exec(`CREATE TABLE instances (pid INTEGER, cdp_port INTEGER); ${db.rows.map((r) => `INSERT INTO instances VALUES (${r.pid}, ${r.port});`).join("")} INSERT INTO instances VALUES (1, NULL)`);
+        at.close();
+        fs.utimesSync(db.file, clock, clock += 1);
+      }
+      hit.clear(); read = 0;
+      DatabaseSync.prototype.prepare = function (...a) { read++; return prepare.apply(this, a); };
+      try { await daemon.autoAttachPass(); } finally { DatabaseSync.prototype.prepare = prepare; }
+      const up = new Set(dbs.flatMap((db) => db.rows.filter((r) => r.pid === process.pid).map((r) => r.i)));
+      assert.deepEqual([[...hit].sort(), read], [[...up].sort(), changed], `step ${step}: the browsers it asks, and how many databases it reads after ${changed} changed`);
+    }
+  } finally { daemon?.close(false); for (const s of sites) { s.close(); s.closeAllConnections(); } fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 }); }
+});
+
+test("BA20: in the notes and in the history alike, the panel says what became of a note", async () => {
+  const history = Array.from({ length: 3 }, (_, i) => ({ id: `h${i}`, title: `old ${i}`, count: 1 }));
+  for (let seed = 1; seed <= 60; seed++) {
+    const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], asked = [];
+    const w = makePage({ __herdrAnnotatorBridge: (m) => asked.push(JSON.parse(m)) });
+    w.run(OVERLAY_SCRIPT);
+    w.__herdrAnnotatorSetVisibility("expand");
+    let fails;
+    const answer = async () => { for (let i = 0; i < 6; i++) { await turn(); for (const { reqId, action } of asked.splice(0)) {
+      const error = fails && /submit|resend/.test(action) ? fails : null;
+      w.__herdrAnnotatorReply({ reqId, error, data: action === "list_history" ? history : action === "capture_viewport" ? { dataUrl: "data:image/png;base64,eA==" } : action === "list_agents" ? [{ terminal: "t2", label: "Claude" }] : { terminal: "t2" } });
+    } } };
+    await answer();
+    for (let step = 0; step < 6; step++) {
+      const view = pick(["annotate", "history"]);
+      press(w, `[data-view=${view}]`);
+      await answer();
+      fails = rnd() < 0.5 ? `why ${step}` : null;
+      if (view === "history") does(pick(panelOf(w).querySelector(".hlist").querySelectorAll("button")), "click"); else press(w, "[data-act=submit]");
+      await answer();
+      const line = panelOf(w).querySelectorAll("*").find((el) => !el.children.length && (fails ? el.textContent.includes(fails) : el.textContent.startsWith("✓")));
+      let seen = Boolean(line);
+      for (let el = line; el; el = el.parentElement) if (el.style.display === "none") seen = false;
+      assert.ok(seen, `seed ${seed}, step ${step}: ${view}, ${fails ?? "sent"}: ${line?.outerHTML}`);
+    }
   }
 });
