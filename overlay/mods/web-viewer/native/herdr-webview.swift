@@ -3478,7 +3478,7 @@ const { doc, field, of, up, seen, inner, byIds } = own;
 const one = (s, n) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
 // Parts of an address that open something for whoever has them.
 const GLUED = /(token|secret|passw(or)?d|passcode|pwd|psw?d?|pw|jwt|otp|sess(ion)?(id)?|^sid|(api|auth|access|secret|private|client|session|user|login|reset)key|(auth|sms|otp|login|reset|access|verif[a-z]*|v)code)\d*$/;
-const KEY = /\b(code|token|jwt|ticket|reset|key|sig|signature|session|sess|sid|invit\w*|magic|otp|pin|verifier|auth\w*|state|nonce|secret|password|passwd|pass|pwd|credentials?|assertion|saml\w*)\b/;
+const KEY = /\b(code|token|jwt|ticket|reset|key|sig|signature|session|sess|sid|invit\w*|magic\w*|mima|yzm|captcha|sign|otp|pin|verifier|auth\w*|state|nonce|secret|password|passwd|pass|pwd|credentials?|assertion|saml\w*)\b/;
 const decoded = (s) => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } };
 const address = (s) => s.replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]*/g, "…").replace(/\/\/[^/@\s]*:[^/@\s]*@/, "//…@")
   .replace(/([?&#;]([^=&#;?]*)=)([^&#;]+)/g, (all, start, name, value) => (KEY.test(own.plain(decoded(name)).replace(/\d+$/, "")) || GLUED.test(own.bare(decoded(name)).toLowerCase()) || (/[=/]/.test(decoded(value)) && address(decoded(value)) !== decoded(value)) || (/^[\w~.-]{32,}$/.test(value) && /\d/.test(value)) ? `${start}…` : all))

@@ -1408,12 +1408,12 @@ test("agent 6c: a code is one in other languages, in boxes that lie deep, and by
   await given("x", "s");
   const at = await val("location.pathname");
   for (const q of ["?token=tok-SECRET", "?code=4/0A-SECRET&page=2", "?reset=SECRET", "?key=SECRET", "?session_id=SECRET", "#id_token=SECRET", "?user%5Bpassword%5D=SECRET", "/reset/SECRET12", "?ticket=SECRET", "?jwt=SECRET", "?access_token=SECRET", "?next=%2Fa%3Ftoken%3DSECRET", "?x=eyJhbGci.eyJSECRET.abc",
-    "?apikey=SECRET", "?api_key=SECRET", "?API-Key=SECRET", "?sessionid=SECRET", "?PHPSESSID=SECRET", ";jsessionid=SECRET", "?jsessionid=SECRET", "?accesstoken=SECRET", "?accessToken=SECRET", "?passcode=SECRET", "?pw=SECRET", "?userpw=SECRET", "?smscode=SECRET", "?csrftoken1=SECRET", "?next=%2Fcb%3Fapikey%3DSECRET"]) {
+    "?apikey=SECRET", "?api_key=SECRET", "?API-Key=SECRET", "?sessionid=SECRET", "?PHPSESSID=SECRET", ";jsessionid=SECRET", "?jsessionid=SECRET", "?accesstoken=SECRET", "?accessToken=SECRET", "?passcode=SECRET", "?pw=SECRET", "?userpw=SECRET", "?smscode=SECRET", "?csrftoken1=SECRET", "?next=%2Fcb%3Fapikey%3DSECRET", "?mima=SECRET", "?yzm=SECRET", "?captcha=SECRET", "?magiclink=SECRET", "?sign=SECRET"]) {
     await js(`history.replaceState(0, "", ${JSON.stringify(at + q)}); return 1`);
     const text = await works("read");
     assert.ok(!text.includes("SECRET") && text.includes("…"), `${q}: ${text}`);
   }
-  for (const q of ["?page=2&sort=name&q=red+shoes", "?keyword=red&monkey=1&side=left&zipcode=94107&inside=1&processid=7"]) {
+  for (const q of ["?page=2&sort=name&q=red+shoes", "?keyword=red&monkey=1&side=left&zipcode=94107&inside=1&processid=7&design=2&uid=8"]) {
     await js(`history.replaceState(0, "", ${JSON.stringify(at + q)}); return 1`);
     assert.ok((await works("read")).includes(`${q}\n`), q);
   }
