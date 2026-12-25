@@ -58,6 +58,7 @@ import { collectSessions } from "../overlay/mods/session-manager/session-index.m
 import { applySessionOp } from "../overlay/mods/session-manager/session-ops.mjs";
 import { runRemotePython } from "../overlay/mods/session-manager/remote-exec.js";
 import { readSessionDetailsBatch } from "../overlay/mods/session-manager/session-detail.mjs";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const pick = (rng, arr) => arr[Math.floor(rng() * arr.length)];
 
@@ -1043,7 +1044,6 @@ test("SM20: safe in-place idle CLI reconnect enforces busy/shell-wrapped/no-ctrl
 
   const mockScript = `#!/usr/bin/env node
 import fs from "node:fs";
-import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 const stateFile = process.env.MOCK_HC_STATE;
 const logFile = process.env.MOCK_HC_LOG;
 const envLogFile = process.env.MOCK_HC_ENV_LOG;
