@@ -67,7 +67,7 @@ export default class Turns {
 
   async load(cx) {
     try { this.list = await this.ask("list", { cwd: this.target.root }); }
-    catch (e) { this.said = { text: `没有读到每轮改动：${e.message}` }; }
+    catch (e) { this.list = null; this.said = { text: `没有读到每轮改动：${e.message}` }; } // the last one may no longer be true
     cx.notify();
   }
 
@@ -104,13 +104,14 @@ export default class Turns {
       } else {
         setShared("git-panel.index-changed", { root: this.list.root, on: on ?? null, at: Date.now() });
         this.page = null;
-        this.said = backSaid(plan.turn, done);
+        const said = this.said = backSaid(plan.turn, done);
         await this.load(cx);
+        if (!this.list) this.said = { text: `${said.text}。${this.said.text}` };
       }
     } catch (e) {
       const verb = verbOf(plan.turn);
       if (e.lost) { this.page = null; await this.load(cx); } // it can have stopped in the middle: the list knows, and puts a file back that hung between
-      this.said = { text: e.lost ? `${verb}中途断了（${e.message}）。做到哪里，看下面的列表` : `没有${verb}：${e.message}` };
+      this.said = { text: e.lost ? `${verb}中途断了（${e.message}）。${this.list ? "做到哪里，看下面的列表" : "做到哪里还不知道，列表也没有读到：过一会儿再打开这一页"}` : `没有${verb}：${e.message}` };
     }
     this.busy = false;
     cx.notify();
