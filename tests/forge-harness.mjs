@@ -15,7 +15,7 @@ after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 export const posix = { skip: process.platform === "win32" && "the stand-in for gh is a shell script" };
 
 export const W = globalThis.__prReview = { shared: {}, props: {}, overlays: [], notes: [], panes: [], terminals: [], spaces: [], sent: [], home: tmp, platform: "macos", jobs: 0, loops: 0, broke: null, programs: [] };
-W.reset = () => Object.assign(W, { shared: {}, props: {}, overlays: [], notes: [], panes: [], terminals: [], spaces: [], sent: [], ran: [], answer: null, loud: false });
+W.reset = () => Object.assign(W, { shared: {}, props: {}, overlays: [], notes: [], panes: [], terminals: [], spaces: [], sent: [], ran: [], answer: null, loud: false, focused: null, settings: null, theme: null, rows: null });
 W.reset();
 
 globalThis.fetch = async (url) => { throw new Error(`a test asked the network for ${url}`); };
@@ -50,6 +50,7 @@ W.el = () => {
       else if (k === "on_item_secondary_click") t.pickRight = (key) => a[0](key, {}, cx);
       else if (k === "on_key_down") t.key = a[0];
       else if (k === "on_size_change") t.size = a[0];
+      else (t.set ??= {})[k] = a;
       return self;
     };
   } });
@@ -80,17 +81,18 @@ export const settle = async () => {
 
 const kit = `const W = globalThis.__prReview; export class View {}
   export const div = W.el, svg = W.el, image = W.el, v_flex = W.el, h_flex = W.el;
-  export const v_virtual_list = (id, n, _h, key, rows) => { const el = W.el().id(id).children(rows({ start: 0, end: n })); el.node.keys = Array.from({ length: n }, (_, i) => key(i)); return el; };
-  const wrap = { new: W.el, markdown: W.el }, handle = { new: () => ({ at: [], scroll_to_item(...a) { this.at.push(a); }, offset: () => ({ y: 0 }), release() {} }) };
-  export const Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, PathBuilder = wrap, Scrollbar = { vertical: W.el, horizontal: W.el };
+  export const v_virtual_list = (id, n, _h, key, rows) => { const el = W.el().id(id).children(rows({ start: 0, end: Math.min(n, W.rows ?? n) })); el.node.keys = Array.from({ length: n }, (_, i) => key(i)); return el; };
+  const wrap = { new: W.el, markdown: W.el }, handle = { new: () => ({ at: [], scroll_to_item(...a) { this.at.push(a); }, offset: () => ({ y: 0 }), content_size: () => ({ height: 0 }), viewport_size: () => ({ height: 0 }), release() {} }) };
+  export const Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, PathBuilder = { stroke: W.el }, Scrollbar = { vertical: W.el, horizontal: W.el };
   export const VirtualListScrollHandle = handle, ScrollHandle = handle, InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
 const herdr = `const W = globalThis.__prReview, no = () => null, none = () => [];
-  export const exec = (...a) => W.exec(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" }), run = () => {}, notify = (n) => { W.notes.push(n); };
-  export const spaces = () => W.spaces, panes = () => W.panes, terminals = () => W.terminals, machines = none, keys = none, agents = none, focused = () => ({ tab: "t1", pane: "p1" });
-  export const layout = () => ({}), settings = () => ({}), props = () => W.props, checking = () => false, theme = () => new Proxy({}, { get: () => "#808080" });
+  export const exec = (...a) => W.exec(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" }), run = (...a) => { W.run?.(...a); }, notify = (n) => { W.notes.push(n); };
+  export const spaces = () => W.spaces, panes = () => W.panes, terminals = () => W.terminals, machines = none, keys = none, agents = none, focused = () => W.focused ?? { tab: "t1", pane: "p1" };
+  export const layout = () => ({}), settings = () => W.settings ?? {}, props = () => W.props, checking = () => false, theme = () => W.theme ?? new Proxy({}, { get: () => "#808080" });
   export const shared = (k) => structuredClone(W.shared[k] ?? null), setShared = (k, v) => { W.shared[k] = JSON.parse(JSON.stringify(v)); }, // each reader gets a copy, as in Herdr
    openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = () => { W.closed = true; };
-  export const nextCommand = () => { W.loops++; return new Promise(() => {}); }, watchFolder = nextCommand, home = () => W.home, appHome = home, window = () => ({ active: true, visible: true, platform: W.platform });
+  export const nextCommand = () => { W.loops++; return new Promise((ok) => { W.command = (c) => { W.loops--; ok(c); }; }); }, // W.command: gives it to the view that began to wait last
+   watchFolder = (dir) => { if (W.watch) return W.watch(dir); W.loops++; return new Promise(() => {}); }, home = () => W.home, appHome = home, window = () => ({ active: true, visible: true, platform: W.platform });
   export const readTextFile = async () => null, writeTextFile = async () => {};`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
