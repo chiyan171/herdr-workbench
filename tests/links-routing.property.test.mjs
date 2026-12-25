@@ -375,7 +375,7 @@ test("LK10: only a bare address is made a link; code, titles, labels and what is
     const g = rnd(seed), u = () => `https://${g.pick(["e.org", "例子.cn", "a.b.dev"])}/${g.pick(["x", "wiki/A_(b)", "p?q=1"])}`;
     const code = () => { const t = "`".repeat(1 + g.int(3)); return `${t} ${g.pick(["see ", "", "a ] b "])}${u()}${t.length > 1 ? " ` " : ""} ${t}`; };
     const dest = () => g.pick([u(), `<${u()}>`, "docs/a_(b_(c)).md", "/w/spec.pdf"]);
-    const title = () => { const t = `${g.pick(["see ", ""])}${u()}${g.pick(["", " \\) x", " it"])}`; return g.pick([`"${t} (more)"`, `'${t}'`, `(${t})`]); };
+    const title = () => { const t = `${g.pick(["see ", ""])}${u()}${g.pick(["", " \\) x", " it"])}`; return g.pick([`"1) ${t} (more)"`, `"${t}"`, `'${t} b)'`, `(${t})`]); };
     const kept = () => g.pick([code, () => `[${g.pick(["label", `l ${code()} l`])}](${dest()})`, () => `[t](${dest()} ${title()})`, () => `![img](${dest()} ${title()} )`, () => `[a][${u()}]`, () => `<${u()}>`])();
     const words = g.some(2 + g.int(5), () => (g.int(3) ? { keep: kept() } : { bare: u() }));
     const line = (as) => `${g2.pick(["", "- ", "Text: "])}${words.map((w) => w.keep ?? as(w.bare)).join(" , ")}\n`;

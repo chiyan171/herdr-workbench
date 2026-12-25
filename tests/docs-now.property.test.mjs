@@ -11,7 +11,9 @@ import path from "node:path";
 import { after, afterEach, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
+const rnd = (seed) => { const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)]; return { r, int, pick, some: (n, f) => Array.from({ length: n }, (_, i) => f(i)) }; };
 const posix = { skip: process.platform === "win32" && "POSIX fake hc" };
 const mods = new URL("../overlay/mods/", import.meta.url);
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "docs-now-")));
@@ -292,6 +294,45 @@ test("DN9: an RTF shows its accents, its Chinese and its paragraphs", async () =
   // Headers and pictures are not text, whatever their bytes are.
   assert.deepEqual(await rtf(String.raw`{\rtf1 Top\par{\pict\bin5 }{}\\}{\headerr Right}{\footer\par Foot}{\field{\*\fldinst HYPERLINK "x"}{\fldrslt link}} end}`), ["Top", "link end"]);
   for (const odd of [String.raw`{\rtf1 a\u-70000 b}`, String.raw`{\rtf1 a\bin-5 b}`, String.raw`{\rtf1\uc-1 a\u20013 b}`, "}}{\\rtf1 a", "{\\rtf1 a\\", "{\\rtf1 a\\'z"]) assert.match((await rtf(odd))[0], /^a/, odd);
+});
+
+test("DN10: an RTF of any mix of code pages, stand-ins, line ends and hidden groups shows its text and nothing else", async () => {
+  // The letters of each code page and the bytes they are written with.
+  const PAGES = [[0, "windows-1252"], [204, "windows-1251"], [238, "windows-1250"], [161, "windows-1253"], [134, "gbk"], [128, "shift_jis"], [136, "big5"], [129, "euc-kr"]].map(([charset, name]) => {
+    const list = [], known = new TextDecoder(name, { fatal: true });
+    for (let a = 0x80; a < 0x100; a++) for (const bytes of ["windows"].some((w) => name.startsWith(w)) ? [[a]] : Array.from({ length: 0xbf }, (_, i) => [a, 0x40 + i])) try { const c = known.decode(Uint8Array.from(bytes)); if (/^\p{L}$/u.test(c)) list.push([c, bytes]); } catch {}
+    return { charset, list };
+  });
+  const hex = (b) => `\\'${b.toString(16).padStart(2, "0")}`;
+  for (let seed = 1; seed <= 60; seed++) {
+    const g = rnd(seed), eol = () => g.pick(["", "", "", "\n", "\r\n"]), want = [];
+    let code = `{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl${PAGES.map((p, i) => `{\\f${i}\\fnil\\fcharset${p.charset} Font${i};}`).join(eol())}}${eol()}`;
+    for (let n = 2 + g.int(6); n; n--) {
+      let line = "";
+      const run = g.some(1 + g.int(7), () => g.pick([
+        () => { const i = g.int(PAGES.length), cs = g.some(1 + g.int(6), () => g.pick(PAGES[i].list)); line += cs.map((c) => c[0]).join(""); return `\\f${i} ${cs.map(([, bytes]) => (bytes.some((b) => b < 0x80) || g.int(3) ? bytes.map(hex).join("") : String.fromCharCode(...bytes))).join("")}${eol()}`; },
+        () => { const w = g.pick(["plain", "Words", "x9"]); line += w; return `\\b0 ${w}${eol()}`; },
+        () => { const uc = g.int(4), c = g.pick(["中", "é", "😀", "ż", "한"]); line += c; return `{\\uc${uc}${[...Array(c.length).keys()].map((i) => { const u = c.charCodeAt(i); return `\\u${g.int(2) || u < 32768 ? u : u - 65536}${uc ? g.some(uc, () => g.pick([hex(0xd6), "?"])).join("").replace(/^(?=\?)/, "") : " "}`; }).join("")}}`; },
+        () => { line += "{x}"; return "\\{x\\}"; },
+        () => g.pick(["{\\pict\\pngblip 89504e47}", "{\\*\\generator Riched20 10.0;}", "{\\header Top\\par}", "{\\footer {\\b 7}}", "{\\info{\\author Me}}", `{\\pict\\bin5 }{\\'}}`]),
+      ])()).join("");
+      if (!line) continue;
+      want.push(line); code += run + g.pick(["\\par ", "\\par\n", "\\line ", "\\\n", "\\\r\n", "\\par\\par\\pard "]);
+    }
+    const file = `${tmp}/r${seed}.rtf`;
+    fs.writeFileSync(file, `${code}}`, "latin1");
+    assert.deepEqual((await ask("/fast", { path: file })).text.split("\n\n"), want.length ? want : ["(Empty RTF document)"], `seed ${seed}`);
+  }
+});
+
+test("DN11: a long RTF takes time that grows with its length only", async () => {
+  for (let seed = 1; seed <= 3; seed++) {
+    const g = rnd(seed), piece = g.some(40, () => g.pick(["\\b ", "\\b0 word ", "\\par\n", "\\'e9", "\\u233?", "{\\i x}"])).join(""), file = `${tmp}/long${seed}.rtf`;
+    fs.writeFileSync(file, `{\\rtf1 ${piece.repeat(Math.ceil(4e6 / piece.length))}}`, "latin1");
+    const from = performance.now(), r = await ask("/fast", { path: file });
+    assert.ok(r.text.length > 1000, `seed ${seed}`);
+    assert.ok(performance.now() - from < 4000, `seed ${seed}: ${Math.round(performance.now() - from)} ms`);
+  }
 });
 
 test("find in a web page the editor shows opens the page's own find bar", posix, async () => {

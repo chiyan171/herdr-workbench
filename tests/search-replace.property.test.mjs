@@ -551,7 +551,7 @@ test("SD3: whatever was opened, hidden and shown before, Search asked for is Sea
       if (wide === "file-editor") app.shared["file-editor.wideTree"] = { s1: true };
       const shown = () => (app.tab() === "wide" && wide === "file-editor" ? app.wide() === "wide-search" : app.dock() === "search" && app.tab() === "term");
       for (let i = 0; i < 4; i++) {
-        const step = i === 1 ? "project-search.open" : i === 3 ? "project-search.toggle" : g.pick(STEPS), before = shown();
+        const step = i === 1 ? "project-search.open" : i === 2 ? "project-search.toggle" : g.pick(STEPS), before = shown();
         did.push(step); await app.act(step);
         const at = `seed ${seed}, a ${wide ?? "terminal"} tab, ${did.join(", ")}: dock ${app.dock()}, tab ${app.tab()}, wide ${app.wide()}`;
         if (step === "project-search.open") assert.ok(shown(), `${at}: Search is not shown`);
