@@ -26,6 +26,7 @@ import {
   terminateAgentTerminal,
   writeJsonAtomic,
 } from "./session-suspend.mjs";
+import { withFileLock } from "./state-file.mjs";
 import {
   buildPreservedRestartArgv,
   buildShellResetCommand,
@@ -73,22 +74,24 @@ export function readLockFile(lockPath, now = Date.now()) {
 export function acquireRestartLock(lockPath, { address, token, mode = "resume", machine = "", agent = "", ttlMs = 120000, now = Date.now() }) {
   if (!lockPath || !address || !token) return { ok: false, code: "invalid-lock-args", reason: "锁参数无效" };
   try {
-    const store = readLockFile(lockPath, now);
-    const existing = store.locks[address];
-    if (existing && existing.token !== token) {
-      return { ok: false, code: "already-locked", reason: "该终端已在重启流程中，请稍候" };
-    }
-    store.locks[address] = {
-      address,
-      token,
-      mode,
-      machine,
-      agent,
-      startedAt: now,
-      expiresAt: now + Math.max(5000, Number(ttlMs) || 120000),
-    };
-    writeJsonAtomic(lockPath, store);
-    return { ok: true, code: "acquired", lock: store.locks[address] };
+    return withFileLock(lockPath, () => {
+      const store = readLockFile(lockPath, now);
+      const existing = store.locks[address];
+      if (existing && existing.token !== token) {
+        return { ok: false, code: "already-locked", reason: "该终端已在重启流程中，请稍候" };
+      }
+      store.locks[address] = {
+        address,
+        token,
+        mode,
+        machine,
+        agent,
+        startedAt: now,
+        expiresAt: now + Math.max(5000, Number(ttlMs) || 120000),
+      };
+      writeJsonAtomic(lockPath, store);
+      return { ok: true, code: "acquired", lock: store.locks[address] };
+    });
   } catch (e) {
     return { ok: false, code: "lock-write-failed", reason: `重启锁持久化失败: ${String(e?.message ?? e)}` };
   }
@@ -97,13 +100,15 @@ export function acquireRestartLock(lockPath, { address, token, mode = "resume", 
 export function releaseRestartLock(lockPath, { address, token, now = Date.now() }) {
   if (!lockPath || !address) return { ok: true };
   try {
-    const store = readLockFile(lockPath, now);
-    const existing = store.locks[address];
-    if (existing && (!token || existing.token === token)) {
-      delete store.locks[address];
-      writeJsonAtomic(lockPath, store);
-    }
-    return { ok: true };
+    return withFileLock(lockPath, () => {
+      const store = readLockFile(lockPath, now);
+      const existing = store.locks[address];
+      if (existing && (!token || existing.token === token)) {
+        delete store.locks[address];
+        writeJsonAtomic(lockPath, store);
+      }
+      return { ok: true };
+    });
   } catch (e) {
     return { ok: false, error: String(e?.message ?? e) };
   }
