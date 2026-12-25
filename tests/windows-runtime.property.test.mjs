@@ -345,7 +345,7 @@ test("WR8: link-router Windows paths/labels and zero Finder toolbar leaks on Win
   assert.equal(isLocalOrLanUrl("http://127.0.0.1:8080/"), true);
 
   const extWin = resolveExternalOpenCommand("https://example.com", null, "windows");
-  assert.equal(extWin.command, "explorer.exe");
+  assert.deepEqual([extWin.command, extWin.args.at(-1)], ["powershell.exe", "Start-Process -FilePath 'https://example.com'"], "explorer.exe ends with 1 also when all went well");
   const customWin = resolveExternalOpenCommand("https://example.com", { command: "C:\\Program Files\\Edge\\msedge.exe" }, "windows");
   assert.equal(customWin.command, "C:\\Program Files\\Edge\\msedge.exe");
   assert.equal(revealInFinderLabel("windows"), "Show in File Explorer");

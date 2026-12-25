@@ -1,6 +1,7 @@
-// Pure, zero-dependency, strict O(N) URL/document link scanner, Markdown autolinker, and target router.
+// Pure, strict O(N) URL/document link scanner, Markdown autolinker, and target router.
 // Shared byte-identically across editor-links, file-editor, docview, and git-panel (RC2).
 // Zero nested-quantifier regexes: guaranteed linear-time even on adversarial inputs (QuickJS 50ms safe).
+import { psQuote } from "./platform-runtime.js";
 
 export const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i;
 export const HTML_EXT = /\.html?$/i;
@@ -579,6 +580,9 @@ export function formatExternalBrowserLabel(browserCfg) {
   return name || "系统默认浏览器";
 }
 
+// Not explorer.exe itself: it ends with 1 also when all went well.
+const startProcess = (what) => ({ command: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-Command", `Start-Process -FilePath ${what}`] });
+
 export function resolveExternalOpenCommand(target, browserCfg = null, platform = "macos") {
   const t = String(target ?? "").trim();
   const sysCmd = platform === "linux" ? "xdg-open" : platform === "windows" ? "cmd" : "open";
@@ -609,7 +613,7 @@ export function resolveExternalOpenCommand(target, browserCfg = null, platform =
     };
   }
   if (platform === "windows") {
-    return { command: "explorer.exe", args: [t], configured: false, label: "系统默认浏览器" };
+    return { ...startProcess(psQuote(t)), configured: false, label: "系统默认浏览器" };
   }
   return { command: sysCmd, args: [t], configured: false, label: "系统默认浏览器" };
 }
@@ -754,9 +758,9 @@ export function resolveRevealInFinderCommand(filePath, platform = "macos") {
   if (platform === "windows") {
     const winPath = raw.replace(/\//g, "\\");
     if (/^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+\\?)$/i.test(winPath)) {
-      return { command: "explorer.exe", args: [winPath] };
+      return startProcess(psQuote(winPath));
     }
-    return { command: "explorer.exe", args: [`/select,${winPath}`] };
+    return startProcess(`'explorer.exe' -ArgumentList ${psQuote(`/select,"${winPath}"`)}`);
   }
   if (platform === "linux") {
     const clean = raw.replace(/\/+$/, "");
