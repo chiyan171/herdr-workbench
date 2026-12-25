@@ -43,8 +43,9 @@ const kit = `const W = globalThis.__filesPanel; export class View {}
   export const div = () => W.el("div"), svg = () => W.el("svg"), image = svg, v_flex = div, h_flex = div, v_virtual_list = W.list, PathBuilder = {};
   export const Input = { new: svg }, Textarea = Input, Editor = Input, TextView = { markdown: svg }, Checkbox = Input, Scrollbar = { vertical: svg, horizontal: svg };
   export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) }, ScrollHandle = VirtualListScrollHandle, InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
+// The panel warms up a daemon for documents: a real one would outlive these tests.
 const herdr = `const W = globalThis.__filesPanel, none = () => [];
-  export const exec = (...a) => W.exec(...a), hc = exec, run = (...a) => W.run(...a), notify = (n) => { W.notes.push(n); }, openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = () => {};
+  export const exec = (...a) => (String(a[1]).includes("-daemon.mjs") ? Promise.resolve({ code: 0, stdout: "", stderr: "" }) : W.exec(...a)), hc = exec, run = (...a) => W.run(...a), notify = (n) => { W.notes.push(n); }, openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = () => {};
   export const spaces = () => W.spaces, panes = () => W.panes, focused = () => W.focused, machines = () => W.machines, terminals = none, keys = none, agents = none, layout = () => W.layout, settings = () => ({}), props = () => W.props ?? {}, checking = () => false, theme = () => new Proxy({}, { get: (_t, k) => k });
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { if (W.drawing) W.wrote.push(k); W.shared[k] = v; }, nextCommand = () => W.next(), watchFolder = () => new Promise(() => {}), home = () => W.home, appHome = () => W.app, window = () => W.window;
   export const readTextFile = async () => null, writeTextFile = async () => {}, pickFiles = async () => W.picked;`;
@@ -377,4 +378,29 @@ test("FPN13: however often the panel warms the documents up, it does so once at 
       assert.equal(sent, calls, `seed ${seed}: sent for each time that began`);
     }
   } finally { globalThis.fetch = real; f.close(); }
+});
+
+test("FPN14: whatever ripgrep does, or if it never ends, Docs lists every document of the folder", posix, async () => {
+  // ripgrep is played, and so is the time: one that never ends uses up what it was given, and the panel ends an indexer that is over its own time.
+  const play = `${tmp}/play-rg.mjs`; fs.writeFileSync(play, `import cp from "node:child_process"; import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+    const real = cp.spawnSync, { RG, GIVEN, LIST } = process.env, some = (n) => Buffer.from(LIST.split("|").slice(0, n).join("\\0"));
+    cp.spawnSync = (cmd, args, o = {}) => {
+      if (!/rg(\\.exe)?$/.test(cmd)) return real(cmd, args, o);
+      if (RG === "is fine") return { status: 0, stdout: some() };
+      if (RG === "is not there") return { status: null, stdout: null, error: new Error("ENOENT") };
+      if (RG === "fails half-way") return { status: 2, stdout: some(3) };
+      if (!((o.timeout || Infinity) + 2000 <= GIVEN)) process.exit(143); // the walk needs a while too
+      return { status: null, signal: "SIGTERM", stdout: some(3), error: new Error("ETIMEDOUT") };
+    };
+    syncBuiltinESMExports();`);
+  for (let seed = 1; seed <= 8; seed++) {
+    const g = rnd(seed), root = `${tmp}/rg ${seed}`, rg = ["is fine", "is not there", "fails half-way", "never ends"][seed % 4]; let indexed = 0;
+    const names = g.some(4 + g.int(20), (i) => `${g.pick(["", "sub/", "b c/中文/"])}${g.pick(NAME)}${i}.${g.pick(["md", "PDF", "csv", "docx"])}`);
+    for (const n of names) { fs.mkdirSync(path.dirname(`${root}/${n}`), { recursive: true }); fs.writeFileSync(`${root}/${n}`, "x"); } fs.writeFileSync(`${root}/no.xyz`, "x");
+    world(root); const real = W.exec;
+    W.exec = (cmd, args, o = {}) => { if (!String(args?.[0]).endsWith("doc-index.mjs")) return real(cmd, args, o); indexed++; return real("env", [`RG=${rg}`, `GIVEN=${o.timeout}`, `LIST=${names.map((n) => `./${n}`).join("|")}`, cmd, "--import", play, ...args], o); };
+    const f = start(); draw(f); await settle(); click(f, "files-mode-docs"); await settle();
+    assert.ok(indexed > 0, `seed ${seed}`); assert.deepEqual([f.doc.index.items.map((x) => x[0] ?? x.path).sort(), f.doc.error], [[...names].sort(), null], `seed ${seed}: ripgrep ${rg}`);
+    f.close();
+  }
 });
