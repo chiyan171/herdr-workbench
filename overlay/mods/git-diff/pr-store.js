@@ -1,7 +1,8 @@
 // What the diff pane and the Git panel share about the review of a pull request ({ provider, repo, number }).
 // The same file is in git-diff and git-panel (scripts/sync-shared.mjs).
 import { mkdir, readFile, writeFile } from "fs/promises";
-import { findNodeBin, findToolBin } from "./platform-runtime.js";
+import { findNodeBin } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 
 export const prId = (pr) => encodeURIComponent(`${pr.provider}/${pr.repo}/${pr.number}`.toLowerCase());
 // Shared state, which Herdr keeps on disk: { checkpoint, viewed, notes (for an agent), drafts (for the pull request),

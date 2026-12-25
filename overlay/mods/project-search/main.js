@@ -28,7 +28,7 @@ import Menu from "./menu.js";
 import Confirm from "./confirm.js";
 import * as search from "./search.js";
 import * as ops from "./ops.js";
-import { openExternalTarget } from "./platform-runtime.js";
+import { openExternalTarget } from "./open-external.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const PENDING_WORKSPACE_MS = 1500;

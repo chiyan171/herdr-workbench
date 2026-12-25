@@ -20,7 +20,10 @@ import { mkdir, unlink, writeFile } from "fs/promises";
 import { draftState } from "./agent-draft.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
-import { daemonFetch, findNodeBin, isWinPlatform, normSlash, openExternalTarget, psQuote } from "./platform-runtime.js";
+import { daemonFetch } from "./daemon-fetch.js";
+import { findNodeBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { normSlash } from "./paths.js";
+import { openExternalTarget } from "./open-external.js";
 import {
   buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
 } from "./restart-ui.js";
@@ -66,21 +69,6 @@ const COMPACT_PRESETS = [
   { id: "queue", label: "完成后自动压缩（入队）", focus: "", forceQueue: true, hint: "队首入队" },
 ];
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
-function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
-  const clean = {};
-  if (init?.method) clean.method = String(init.method);
-  if (init?.headers && typeof init.headers === "object") {
-    const h = {};
-    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
-    clean.headers = h;
-  }
-  if (init?.body !== undefined) clean.body = init.body;
-  const req = fetch(url, clean);
-  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
-  if (!sleeper || !(ms > 0)) return req;
-  req.catch(() => {});
-  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
-}
 
 // names: where the layout puts the header, for the side-button target below. Match the first
 // visible tab frame, including the active child of a stack.

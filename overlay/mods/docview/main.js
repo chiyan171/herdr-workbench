@@ -8,7 +8,8 @@ import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
-import { fileExists, isWinPlatform, pathParent } from "./platform-runtime.js";
+import { fileExists, isWinPlatform } from "./platform-runtime.js";
+import { pathParent } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 
 function webTabName(url) {

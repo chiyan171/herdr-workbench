@@ -8,7 +8,11 @@ import {
   DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN,
   address, columnName, extractErrorLine, parseDelimited, shouldRetryDaemonError,
 } from "./docview-core.js";
-import { daemonFetch, findNodeBin, findToolBin, isAbsPath, isWinPlatform, normSlash, openExternalTarget, pathBase, pathUnder, saveFileToDownloadsWin } from "./platform-runtime.js";
+import { daemonFetch } from "./daemon-fetch.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
+import { isAbsPath, normSlash, pathBase, pathUnder } from "./paths.js";
+import { openExternalTarget, saveFileToDownloadsWin } from "./open-external.js";
 export { address, columnName };
 
 const TEXT_LIMIT = 1024 * 1024, PREVIEW_LIMIT = 300 * 1000 * 1000, STAT_TTL = 4000, waitFor = (on) => (on ? 600000 : 120000); // hc-stream.mjs may take 10 minutes

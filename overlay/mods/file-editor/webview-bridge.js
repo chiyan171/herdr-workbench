@@ -3,6 +3,7 @@
 
 import { mkdir, readFile } from "fs/promises";
 import { appHome, exec, setShared, shared } from "herdr";
+import { daemonFetch } from "./daemon-fetch.js";
 import { askHost } from "./host-files.js";
 import { countHostStart } from "./link-router.js";
 import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
@@ -17,33 +18,11 @@ const swiftSourcePath = () => `${appHome()}/mods/web-viewer/native/herdr-webview
 let cachedDaemon = null;
 let daemonBoot = null;
 
-function cleanFetchInit(init = {}) {
-  const out = {};
-  if (init?.method) out.method = String(init.method);
-  if (init?.headers && typeof init.headers === "object") {
-    const h = {};
-    for (const [k, v] of Object.entries(init.headers)) {
-      if (v !== undefined && v !== null) h[String(k)] = String(v);
-    }
-    out.headers = h;
-  }
-  if (init?.body !== undefined) out.body = init.body;
-  return out;
-}
-
-function fetchWithTimeout(url, init = {}, ms = 4000, sleepFn = null) {
-  const req = fetch(url, cleanFetchInit(init));
-  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
-  if (!sleeper || !(ms > 0)) return req;
-  req.catch(() => {});
-  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
-}
-
 async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
     if (st?.v !== HOST_VERSION || !st.port || !st.token) return null;
-    const ask = (ms) => fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } }, ms, sleepFn);
+    const ask = (ms) => daemonFetch(st, "/health", { headers: { "x-webview-token": st.token } }, { timeoutMs: ms, sleepFn });
     // On a busy Mac the answer comes late. A host taken for dead is replaced, and its pages go, with what was typed in them.
     const r = await ask(1500).catch((e) => { if (!/timeout/.test(e?.message)) throw e; return ask(8000); });
     if (!r.ok) return null;
@@ -137,7 +116,7 @@ export async function wvRequest(method, ep, body = null, { retry = true, sleepFn
       init.body = JSON.stringify(body);
     }
     const effTimeout = retry ? Math.min(timeoutMs, 1500) : timeoutMs;
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, effTimeout, sleepFn);
+    const r = await daemonFetch(st, ep, init, { timeoutMs: effTimeout, sleepFn });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
       const err = new Error(d?.error || `WebView HTTP ${r.status}`);

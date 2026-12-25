@@ -211,6 +211,58 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "daemon-fetch.js",
+    source: "overlay/mods/file-editor/daemon-fetch.js",
+    mirrors: [
+      "overlay/mods/browser-annotator/daemon-fetch.js",
+      "overlay/mods/docview/daemon-fetch.js",
+      "overlay/mods/file-explorer/daemon-fetch.js",
+      "overlay/mods/pane-names/daemon-fetch.js",
+      "overlay/mods/scheduler/daemon-fetch.js",
+      "overlay/mods/spaces-sidebar/daemon-fetch.js",
+    ],
+  },
+  {
+    name: "tool-bin.js",
+    source: "overlay/mods/file-editor/tool-bin.js",
+    mirrors: [
+      "overlay/mods/agent-orchestrator/tool-bin.js",
+      "overlay/mods/docview/tool-bin.js",
+      "overlay/mods/git-diff/tool-bin.js",
+      "overlay/mods/git-panel/tool-bin.js",
+      "overlay/mods/prompt-manager/tool-bin.js",
+    ],
+  },
+  {
+    name: "paths.js",
+    source: "overlay/mods/file-editor/paths.js",
+    mirrors: [
+      "overlay/mods/agent-orchestrator/paths.js",
+      "overlay/mods/docview/paths.js",
+      "overlay/mods/file-explorer/paths.js",
+      "overlay/mods/git-diff/paths.js",
+      "overlay/mods/git-panel/paths.js",
+      "overlay/mods/go-to-file/paths.js",
+      "overlay/mods/pane-names/paths.js",
+      "overlay/mods/project-search/paths.js",
+      "overlay/mods/scheduler/paths.js",
+      "overlay/mods/spaces-sidebar/paths.js",
+    ],
+  },
+  {
+    name: "open-external.js",
+    source: "overlay/mods/file-editor/open-external.js",
+    mirrors: [
+      "overlay/mods/docview/open-external.js",
+      "overlay/mods/editor-links/open-external.js",
+      "overlay/mods/file-explorer/open-external.js",
+      "overlay/mods/git-panel/open-external.js",
+      "overlay/mods/go-to-file/open-external.js",
+      "overlay/mods/pane-names/open-external.js",
+      "overlay/mods/project-search/open-external.js",
+    ],
+  },
+  {
     name: "machine-isolation-core.js",
     source: "overlay/mods/spaces-sidebar/machine-isolation-core.js",
     mirrors: [

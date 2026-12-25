@@ -79,11 +79,8 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   const rng = makeRng(0xfe7c01);
 
   const targets = [
-    { rel: "overlay/mods/scheduler/main.js", hasClean: false, headersOnly: false },
-    { rel: "overlay/mods/browser-annotator/main.js", hasClean: false, headersOnly: false },
-    { rel: "overlay/mods/pane-names/main.js", hasClean: false, headersOnly: false },
-    { rel: "overlay/mods/file-editor/webview-bridge.js", hasClean: true, headersOnly: false },
-    { rel: "overlay/mods/git-panel/forge-cli.js", hasClean: false, headersOnly: true },
+    { rel: "overlay/mods/web-viewer/main.js", headersOnly: false },
+    { rel: "overlay/mods/git-panel/forge-cli.js", headersOnly: true },
   ];
 
   let unhandledCount = 0;
@@ -93,7 +90,6 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   try {
     for (const t of targets) {
       const src = readMod(t.rel);
-      const cleanFnSrc = t.hasClean ? extractFunction(src, "function cleanFetchInit(") : "";
       const fnSrc = extractFunction(src, "function fetchWithTimeout(");
 
       // Strict Herdr Rust-equivalent fetch mock: throws on ANY key outside { method, headers, body } or non-string header value
@@ -119,10 +115,10 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
         return new Promise((res) => setTimeout(() => res({ ok: true, status: 200 }), 40));
       };
 
-      const fetchWithTimeout = new Function("fetch", `${cleanFnSrc}\n${fnSrc}\nreturn fetchWithTimeout;`)(strictFetch);
+      const fetchWithTimeout = new Function("fetch", `${fnSrc}\nreturn fetchWithTimeout;`)(strictFetch);
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-      // 80 adversarial rounds per mod (~480 total)
+      // 80 adversarial rounds per mod 
       for (let i = 0; i < 80; i++) {
         mode = "fast";
         const hostileInit = t.headersOnly
@@ -152,17 +148,17 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
-  // Also fuzz shared platform-runtime.js daemonFetch (strict ShellFetchOptions + Promise.race + zero unhandled rejections)
+  // Also fuzz shared daemonFetch (strict ShellFetchOptions + Promise.race + zero unhandled rejections)
   {
-    const prSrc = readMod("overlay/mods/file-editor/platform-runtime.js");
+    const prSrc = readMod("overlay/mods/file-editor/daemon-fetch.js");
     const dfSrc = extractFunction(prSrc, "export async function daemonFetch(").replace(/^export\s+/, "");
     const baseSrc = "const daemonBaseUrl = (st) => `http://${st?.host || '127.0.0.1'}:${st?.port}`; const isWinPlatform = () => false;";
     let mode = "fast";
     const strictFetch = (url, opts) => {
       if (opts !== undefined) {
-        for (const k of Object.keys(opts)) assert.ok(ALLOWED_KEYS.has(k), `platform-runtime.js daemonFetch: ILLEGAL fetch option '${k}'`);
+        for (const k of Object.keys(opts)) assert.ok(ALLOWED_KEYS.has(k), `daemonFetch: ILLEGAL fetch option '${k}'`);
         if (opts.headers !== undefined) {
-          for (const [hk, hv] of Object.entries(opts.headers)) assert.equal(typeof hv, "string", `platform-runtime.js daemonFetch: header '${hk}' must be string`);
+          for (const [hk, hv] of Object.entries(opts.headers)) assert.equal(typeof hv, "string", `daemonFetch: header '${hk}' must be string`);
         }
       }
       if (mode === "fast") return Promise.resolve({ ok: true, status: 200, url });

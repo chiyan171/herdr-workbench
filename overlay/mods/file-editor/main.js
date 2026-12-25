@@ -78,7 +78,9 @@ import { Viewer as DvViewer, markDecodedPath as dvMarkDecodedPath, renderStrip a
 import { SheetView as DvSheetView } from "./docview-sheet.js";
 import { wvAction, wvAnnotate, wvBackdrop, wvClose, wvOpen, wvState, wvSync } from "./webview-bridge.js";
 import { autolinkMarkdown } from "./link-router.js";
-import { fileExists, isWinPlatform, openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
+import { fileExists, isWinPlatform } from "./platform-runtime.js";
+import { openExternalTarget } from "./open-external.js";
+import { pathBase, pathParent } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 import { OPEN_OVERLAYS_KEY, enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import {

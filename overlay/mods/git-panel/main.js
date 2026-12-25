@@ -40,7 +40,8 @@ import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek, extractSampledTips, readShallowSig, runPinnedGitLog } from "./remote-batch.js";
 import { resolveRevealInFinderCommand } from "./link-router.js";
-import { normSlash, openExternalTarget, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
+import { normSlash, pathBase, pathParent, pathUnder } from "./paths.js";
+import { openExternalTarget } from "./open-external.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };

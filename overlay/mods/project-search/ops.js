@@ -13,7 +13,8 @@
 import { appHome, exec, home, shared, setShared, readTextFile, writeTextFile, window as app } from "herdr";
 import * as search from "./search.js";
 import * as remote from "./remote.js";
-import { findNodeBin, isWinPlatform, normSlash, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { normSlash, pathBase, pathParent, pathUnder } from "./paths.js";
 
 const KEY = "project-search.request";
 // A request older than this was left by a window that closed before taking it.

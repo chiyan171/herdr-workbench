@@ -6,7 +6,8 @@
 import { appHome, notify, panes, setShared, shared, spaces, run, exec, home, window as app } from "herdr";
 import { classifyTarget, openBuiltinWebOrHtml, parseLinkPlace } from "./link-router.js";
 import { openPort } from "./port-tunnel.js";
-import { fileExists, isWinPlatform, openExternalTarget } from "./platform-runtime.js";
+import { fileExists, isWinPlatform } from "./platform-runtime.js";
+import { openExternalTarget } from "./open-external.js";
 
 const pendingOpens = new Map();
 function isDuplicateOpen(key) {

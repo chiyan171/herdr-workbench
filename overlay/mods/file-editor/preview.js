@@ -2,7 +2,9 @@
 import { createHash } from "crypto"; import * as fsp from "fs/promises"; import { mkdir, readdir, readFile, rmdir, unlink, writeFile } from "fs/promises";
 import { appHome, exec, home, window as app } from "herdr";
 import { HTML_WIDTH, MAX_BYTES, format, htmlCacheKey, imageSizeFromBytes, isSafeDiscardDir, pngSizeFromBytes, svgDimensions } from "./preview-core.js";
-import { daemonFetch, findNodeBin, isWinPlatform, normSlash } from "./platform-runtime.js";
+import { daemonFetch } from "./daemon-fetch.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { normSlash } from "./paths.js";
 export * from "./preview-core.js";
 const MAX_INLINE_BYTES = 8 * 1024 * 1024 - 1, MAX_INLINE_PIXELS = 40_000_000, INLINE_FORMAT = { png: "png", jpg: "jpeg", jpeg: "jpeg", gif: "gif", webp: "webp", bmp: "bmp", ico: "ico", icns: "icns", tif: "tiff", tiff: "tiff", heic: "heic", heif: "heic", avif: "avif" };
 const NATIVE_FAST_IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp"]);

@@ -23,7 +23,8 @@ import { spaces, panes, focused, exec, theme, props, closeOverlay, run, shared, 
 import * as match from "./match.js";
 import * as ops from "./ops.js";
 import * as fieldKeys from "./fieldkeys.js";
-import { openExternalTarget, pathBase } from "./platform-runtime.js";
+import { openExternalTarget } from "./open-external.js";
+import { pathBase } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).

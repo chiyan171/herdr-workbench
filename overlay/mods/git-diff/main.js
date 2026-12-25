@@ -41,7 +41,8 @@ import { guard } from "./git-guard.js";
 import FilePicker, { FILE_PICK } from "./file-picker.js";
 import ReviewNotes from "./notes.js";
 import Turns, { turnSaid, verbOf } from "./turns.js";
-import { findNodeBin, isWinPlatform, pathUnder } from "./platform-runtime.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { pathUnder } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "git-diff";

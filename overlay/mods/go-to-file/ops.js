@@ -2,7 +2,8 @@
 
 import { appHome, exec, home, shared, setShared, window as app } from "herdr";
 import * as match from "./match.js";
-import { findNodeBin, isWinPlatform, pathUnder } from "./platform-runtime.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { pathUnder } from "./paths.js";
 
 // How long a listing may take, and the most it may say, in bytes.
 const TIMEOUT = 10000, BYTES = 4000000;
