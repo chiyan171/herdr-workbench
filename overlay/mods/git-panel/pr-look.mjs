@@ -15,7 +15,7 @@ import { text } from "node:stream/consumers";
 import { envFor, readForgeConfig, surroundings } from "./account-env.mjs";
 import { failedChecks, logEnd } from "./ci-logs.js";
 import { buildWatchPrompt, classifyForgeError, normalizeGithubPr, normalizeGitlabMr } from "./forge-core.js";
-import { findToolBin } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 
 const json = (s) => { try { return JSON.parse(s); } catch { return null; } };
 const HOME = os.homedir(), APP_HOME = process.argv[2];

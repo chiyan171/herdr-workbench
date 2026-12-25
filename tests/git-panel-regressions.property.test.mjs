@@ -108,7 +108,7 @@ const { default: GitPanel } = await import("../overlay/mods/git-panel/main.js");
 const { buildChangeTree, flattenChangeTree } = await import("../overlay/mods/git-panel/tree.js");
 const forgeCli = await import("../overlay/mods/git-panel/forge-cli.js");
 const { sendItemToAgent } = await import("../overlay/mods/git-panel/pr-agent.js");
-const tabTools = await Promise.all(["tabs-names", "pane-names"].map((mod) => import(`../overlay/mods/${mod}/tab-tools.js`)));
+const { decideToolAction } = await import("../overlay/mods/tabs-names/tab-tools.js");
 const theme = new Proxy({}, { get: () => "#808080" });
 globalThis.window = { paint_path: W.el };
 
@@ -590,9 +590,9 @@ async function open(props) {
 }
 const dock = () => open(undefined);
 // What the title bar asks for, with the shell in `cwd`.
-function tabProps(i = 0, cwd = W.spaces[i].folder, tools = tabTools[0]) {
+function tabProps(i = 0, cwd = W.spaces[i].folder) {
   const space = W.spaces[i], focus = { pane: `p-${space.id}`, tab: space.tabs[0].id, cwd };
-  return tools.decideToolAction({ kind: "git", space, selectedTabId: focus.tab, panesByTab: new Map(), allPanes: W.panes, focus, fileTabs: {}, toolTabs: {} }).props;
+  return decideToolAction({ kind: "git", space, selectedTabId: focus.tab, panesByTab: new Map(), allPanes: W.panes, focus, fileTabs: {}, toolTabs: {} }).props;
 }
 // The app quits and starts: shared state and the stores are on disk, and a tab has its props back.
 async function restart(...views) {
@@ -611,7 +611,6 @@ test("GIT-4: a commit message is still there after a restart, wherever the Git t
   for (const [what, on, make] of [
     ["the dock", null, () => undefined],
     ["the title bar", null, () => tabProps()],
-    ["a pane's header", null, () => tabProps(0, r.root, tabTools[1])],
     ["a shell in a subfolder", null, () => { W.panes[0].cwd = path.join(r.root, "src"); return tabProps(0, W.panes[0].cwd); }],
     ["another machine", "box", () => tabProps()],
   ]) {

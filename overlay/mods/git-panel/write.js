@@ -10,9 +10,8 @@ import { readFile } from "fs/promises";
 import { exec, home, window as app } from "herdr";
 import { READ } from "./git.js";
 import { batchGatherForAiCommit } from "./remote-batch.js";
-import {
-  buildModelCatalog, buildWriterArgv, probeLocalModelEnv, RUN_WRITER_CMD,
-} from "./models.js";
+import { buildModelCatalog, probeLocalModelEnv } from "./models.js";
+import { buildWriterArgv, RUN_WRITER_CMD } from "./writer.js";
 
 export const WRITERS = [
   { id: "claude:haiku", tool: "claude", model: "haiku", label: "Claude · Haiku" },

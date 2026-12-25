@@ -1,6 +1,7 @@
 // Shared with git-diff. Check the checkout and any refs a write was based on.
 import { exec, window as app } from "herdr";
-import { fileExists, isWinPlatform, normSlash } from "./platform-runtime.js";
+import { fileExists, isWinPlatform } from "./platform-runtime.js";
+import { normSlash } from "./paths.js";
 
 // Start the shell on the target machine even when the checkout has disappeared.
 // Git's C-locale discovery error distinguishes a missing folder from a denied chdir.

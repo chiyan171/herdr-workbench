@@ -40,7 +40,8 @@ import { exec, shared, setShared, home, window as app } from "herdr";
 import { readdir } from "fs/promises";
 import { isOwnPlace, READ, parseStatus, parseWorktrees } from "./git.js";
 import { guard, probe } from "./git-guard.js";
-import { fileExists, isWinPlatform, normSlash, pathParent } from "./platform-runtime.js";
+import { fileExists, isWinPlatform } from "./platform-runtime.js";
+import { normSlash, pathParent } from "./paths.js";
 import { goneLoss, losesMore, lossCount, worktreeLoss } from "./worktree-loss.js";
 export { probe };
 

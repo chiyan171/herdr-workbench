@@ -1,7 +1,8 @@
 // Find spaces whose live terminals are in a checkout of the chosen local branch.
 // A space's original folder and a terminal's reported branch can both be stale.
 import { exec, panes, spaces, window as app } from "herdr";
-import { isWinPlatform, normSlash } from "./platform-runtime.js";
+import { isWinPlatform } from "./platform-runtime.js";
+import { normSlash } from "./paths.js";
 
 // One call on the repository's machine. Compare Git's common directories by identity:
 // linked worktrees and symlinked paths match, independent clones and nested repos do not.

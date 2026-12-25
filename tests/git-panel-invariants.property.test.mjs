@@ -22,16 +22,7 @@ import {
 import { buildChangeTree, flattenChangeTree } from "../overlay/mods/git-panel/tree.js";
 import { extractForgeAttachments, normalizeForgeMarkdown } from "../overlay/mods/git-panel/forge-core.js";
 import { layout as layoutLanes } from "../overlay/mods/git-panel/lanes.js";
-
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 // GI1: Repo snapshot round-trip + dirty flips NEVER wipe baseCommits/commits or lose staged/unstaged Sets
 test("GI1: serializeRepoSnap/hydrateRepoSnap preserves baseCommits & staged/unstaged across 100 random switches", () => {

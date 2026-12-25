@@ -12,7 +12,7 @@ import path from "node:path";
 import { envFor, readForgeConfig } from "./account-env.mjs";
 import { accountHosts, accountOf } from "./forge-account.js";
 import { classifyForgeError, detectRemotes, parseRemoteUrl } from "./forge-core.js";
-import { findToolBin } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 
 const HOME = os.homedir(), MIN = 60000;
 const MOST = 40;            // branches in one request
