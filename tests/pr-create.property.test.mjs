@@ -8,6 +8,7 @@ import { mulberry32 } from "./fuzz-rng.mjs";
 import { cx, find, ForgeController, posix, settle, tmp, W, world } from "./forge-harness.mjs";
 
 const { saveForgeConfig } = await import("../overlay/mods/git-panel/forge-cli.js");
+const { CreateForm } = await import("../overlay/mods/git-panel/pr-create.js");
 
 for (const provider of ["github", "gitlab"]) {
   test(`${provider}: a branch that was never pushed becomes a pull request, after one last step that says what goes where`, posix, async () => {
@@ -364,50 +365,76 @@ test("on an SSH machine Git runs there and the account stays here; on Windows no
   assert.ok(mine.length > 2 && mine.every(([cmd]) => cmd === "git"));
 });
 
-test("whatever the branch follows and whoever it is of, only its own place on the server changes, and the pull request goes where forks go", posix, async () => {
-  for (let seed = 1; seed <= 5; seed++) {
-    const rand = mulberry32(seed * 7919), of = (list) => list[Math.floor(rand() * list.length)], provider = seed % 2 ? "github" : "gitlab", fork = seed % 3 !== 2, mine = fork ? "me/r" : "o/r", name = of(["feat", "ann/fix"]);
-    const w = await world(provider, { repos: fork ? ["o/r", "me/r"] : ["o/r"], remotes: { origin: mine }, more: { "me/r": { parent: "o/r" } } }), bare = w.state.repos[mine].bare;
-    // Where it goes: to what it follows only when that has its own name.
-    const [follows, goes] = [[null, name], [of(["develop", "release/2.0", "main", "qa"]), name], ["bob/other", name], [`bob/${name}`, `bob/${name}`]][seed % 4], pushed = seed === 5;
-    if (name !== "feat") { w.git("branch", "-qm", name); w.ctx.branch = name; }
-    if (follows) {
-      if (follows !== "main") w.git("push", "-q", "origin", `origin/main:refs/heads/${follows}`);
-      w.git("fetch", "-q", "origin"); w.git("branch", "-q", "--set-upstream-to", `origin/${follows}`);
-    }
-    if (pushed) w.git("push", "-q", "origin", `HEAD:refs/heads/${goes}`);
-    w.ctx.on = seed % 4 < 2 ? null : "box";
-    const heads = () => Object.fromEntries(w.at(bare, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").split("\n").map((l) => l.split(" "))), was = heads();
-    const said = `seed ${seed}: ${provider}, ${name} follows ${follows}${fork ? ", in a fork" : ""}${pushed ? ", pushed" : ""}, on ${w.ctx.on}`;
-    await w.open(); w.view.form.title.type(`T${seed}`); await w.submit(); await w.yes();
-    assert.deepEqual(heads(), { ...was, [goes]: w.git("rev-parse", "HEAD") }, said);
-    // Git runs where the repository is, and what asks the server here, where the account is.
-    assert.deepEqual([...new Set(W.ran.filter(([cmd, args]) => args.includes("push") || String(args[0]).endsWith("pr-cli.mjs")).map(([, args, o]) => `${args.includes("push")} ${o.on ?? null}`))].sort(), ["false null", ...(pushed ? [] : [`true ${w.ctx.on}`])], said);
-    assert.deepEqual(w.read().pulls.map((p) => [p.repo, p.from, p.branch, p.base, p.title]), [["o/r", mine, goes, "main", `T${seed}`]], said);
+for (const provider of ["github", "gitlab"]) test(`${provider}: whatever the branch follows and whoever it is of, only its own place on the server changes, and the pull request goes where forks go`, posix, async () => {
+  // One checkout with a fork and the repository it came from. Its branches are all there before the first is sent.
+  const w = await world(provider, { repos: ["o/r", "me/r"], remotes: { origin: "me/r", up: "o/r" }, more: { "me/r": { parent: "o/r" } } }), head = w.git("rev-parse", "HEAD"), rand = mulberry32(provider === "github" ? 1 : 2), of = (list) => list[Math.floor(rand() * list.length)];
+  const cases = [provider === "github" ? [null, false] : [of(["develop", "release/2.0", "main", "qa"]), false], ["bob/other", false], ["", true]].map(([follows, own], i) => {
+    const name = of([`feat-${i}`, `ann/fix-${i}`]), to = follows === "" ? `bob/${name}` : follows;
+    return { name, follows: to, goes: own ? to : name, remote: of(["origin", "origin", "up"]), on: i % 2 ? "box" : null };
+  });
+  const main = w.git("rev-parse", "origin/main"), at = { origin: w.state.repos["me/r"].bare, up: w.state.repos["o/r"].bare };
+  // On the server, and known here: as after a fetch.
+  for (const c of cases.filter((c) => c.follows && c.follows !== "main")) for (const file of [path.join(at[c.remote], "refs/heads", c.follows), path.join(w.root, ".git/refs/remotes", c.remote, c.follows)]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `${main}\n`);
   }
+  fs.writeFileSync(path.join(w.root, ".git/packed-refs"), `${cases.map((c) => `${head} refs/heads/${c.name}`).sort().join("\n")}\n`, { flag: "a" });
+  fs.appendFileSync(path.join(w.root, ".git/config"), cases.filter((c) => c.follows).map((c) => `[branch "${c.name}"]\n\tremote = ${c.remote}\n\tmerge = refs/heads/${c.follows}\n`).join(""));
+  const heads = (remote) => Object.fromEntries(w.at(at[remote], "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads").split("\n").map((l) => l.split(" "))), was = { origin: heads("origin"), up: heads("up") };
+  // The form itself, without the list around it, each in a copy of the checkout: Git locks its config for a push.
+  W.ran = [];
+  await Promise.all(cases.map(async (c, i) => {
+    const root = `${w.root}-${i}`, form = new CreateForm(provider), ctx = { ...w.ctx, root, branch: c.name, on: c.on }, jobs = [], view = { effectiveRepo: () => "", showMade() {}, runAction: (_ctx, _label, fn) => { jobs.push(fn(cx).then(() => "", (e) => e.message)); } };
+    const said = c.said = `${provider}, ${c.name} of ${c.remote} follows ${c.follows}, on ${c.on}`;
+    fs.cpSync(w.root, root, { recursive: true });
+    form.open(ctx, ""); form.pick.remote = c.remote; form.title.type(`T${i}`);
+    form.ask(view, ctx, cx); await jobs[0];
+    assert.ok(form.step, `${said}: ${form.trouble}`);
+    form.go(view, ctx, cx);
+    assert.equal(await jobs[1], "", said);
+    // Git runs where the repository is, and what asks the server here, where the account is.
+    assert.deepEqual(W.ran.filter(([, args, o]) => args.includes("push") && o.cwd === root).map(([, , o]) => o.on ?? null), [c.on], said);
+    was[c.remote][c.goes] = head;
+  }));
+  assert.deepEqual([...new Set(W.ran.filter(([, args]) => String(args[0]).endsWith("pr-cli.mjs")).map(([, , o]) => o.on ?? null))], [null]);
+  const { pulls } = w.read();
+  for (const [i, c] of cases.entries()) assert.deepEqual(pulls.filter((p) => p.title === `T${i}`).map((p) => [p.repo, p.from, p.branch, p.base]), [["o/r", c.remote === "up" ? "o/r" : "me/r", c.goes, "main"]], c.said);
+  assert.deepEqual({ origin: heads("origin"), up: heads("up") }, was, JSON.stringify(cases));
 });
 
 test("what is written in the form belongs to its branch, over any order of branches, words and sends", posix, async () => {
-  const w = await world("github"), names = ["feat", "side", "other"], wrote = new Map(), sent = [];
-  for (const n of names.slice(1)) { w.git("checkout", "-qb", n, "main"); w.commit(n, { [`${n}.txt`]: "x\n" }); }
-  const rand = mulberry32(5), of = (list) => list[Math.floor(rand() * list.length)], go = (n) => { w.git("checkout", "-q", n); w.ctx = { ...w.ctx, branch: n }; };
-  go("feat"); await w.open();
-  for (let step = 1; step <= 30; step++) {
-    const said = `step ${step}`, now = w.ctx.branch, what = step % 6 === 0 ? "send" : of(["go", "go", "title", "title", "body", "read"]);
-    if (what === "go") go(of(names));
-    else if (what === "title" || what === "body") { w.draw().render(); w.view.form[what].type(`${what} ${step}`); wrote.set(now, { ...wrote.get(now), [what]: `${what} ${step}` }); }
-    else if (what === "send" && wrote.get(now)?.title && !sent.some(([b]) => b === now)) {
-      await w.submit();
-      const job = w.yes(), next = of(names);
-      go(next); w.draw().render(); // another branch shows while it is sent
-      await job;
-      sent.push([now, wrote.get(now).title, wrote.get(now).body ?? ""]); wrote.delete(now);
-      assert.deepEqual(w.read().pulls.map((p) => [p.branch, p.title, p.body]), sent, said);
-    } else if (what === "read") { w.draw().render(); await settle(); }
-    w.view.creating = true; w.draw().render();
-    const mine = wrote.get(w.ctx.branch);
-    assert.deepEqual(w.form(), [mine?.title ?? w.ctx.branch, mine?.body ?? ""], `${said}, ${what}: ${w.ctx.branch}`);
-  }
-  await settle();
-  assert.ok(sent.length >= 2, `only ${sent.length} were sent`);
+  const w = await world("github"), names = ["feat", "side", "other"], wrote = new Map(), sent = [], run = W.exec, seen = new Map();
+  for (const n of names.slice(1)) w.git("branch", n);
+  // Nothing in the repository changes what is read here, so each command runs once; and pr-cli.mjs is not started for each look.
+  W.exec = (cmd, args, opts) => {
+    if (String(args[0]).endsWith("pr-cli.mjs")) {
+      const job = JSON.parse(fs.readFileSync(args[1], "utf8")), there = { number: sent.length + 20, url: "u", title: job.title, repo: "o/r" };
+      if (job.op === "create") sent.push([job.head.branch, job.title, job.body]);
+      return Promise.resolve({ code: 0, stderr: "", stdout: JSON.stringify(job.op === "look" ? { ok: true, head: "o/r", parent: null, to: "o/r", base: "main", defaultBranch: "main", branch: job.head.branch, people: [], existing: null } : { ok: true, ...there, existed: false }) });
+    }
+    const key = JSON.stringify([cmd, args]);
+    if (!seen.has(key)) seen.set(key, run(cmd, args, opts));
+    return seen.get(key);
+  };
+  try {
+    const rand = mulberry32(5), of = (list) => list[Math.floor(rand() * list.length)], go = (n) => { w.ctx = { ...w.ctx, branch: n }; }, right = [];
+    await w.open();
+    for (let step = 1; step <= 40; step++) {
+      const said = `step ${step}`, now = w.ctx.branch, what = step % 6 === 0 ? "send" : of(["go", "go", "title", "title", "body", "read"]);
+      if (what === "go") go(of(names));
+      else if (what === "title" || what === "body") { w.draw().render(); w.view.form[what].type(`${what} ${step}`); wrote.set(now, { ...wrote.get(now), [what]: `${what} ${step}` }); }
+      else if (what === "send" && wrote.get(now)?.title) {
+        await w.submit();
+        const job = w.yes(), next = of(names);
+        go(next); w.draw().render(); // another branch shows while it is sent
+        await job;
+        right.push([now, wrote.get(now).title, wrote.get(now).body ?? ""]); wrote.delete(now);
+        assert.deepEqual(sent, right, said);
+      } else if (what === "read") { w.draw().render(); await settle(); }
+      w.view.creating = true; w.draw().render();
+      const mine = wrote.get(w.ctx.branch);
+      assert.deepEqual(w.form(), [mine?.title ?? w.ctx.branch, mine?.body ?? ""], `${said}, ${what}: ${w.ctx.branch}`);
+    }
+    await settle();
+    assert.ok(sent.length >= 2, `only ${sent.length} were sent`);
+  } finally { W.exec = run; }
 });

@@ -19,6 +19,8 @@ W.reset = () => Object.assign(W, { shared: {}, props: {}, overlays: [], notes: [
 W.reset();
 
 globalThis.fetch = async (url) => { throw new Error(`a test asked the network for ${url}`); };
+// For a helper that a test starts itself: it looks again after a lost answer in 1/100 of the time.
+export const hurry = ["--import", "data:text/javascript,const later=setTimeout;globalThis.setTimeout=(f,ms,...a)=>later(f,ms/100,...a)"];
 export const gitEnv = { ...process.env, LC_ALL: "C", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" };
 W.exec = (cmd, args, opts = {}) => {
   W.ran.push([cmd, args, opts]);
