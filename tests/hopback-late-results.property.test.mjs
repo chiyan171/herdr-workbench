@@ -137,8 +137,8 @@ test("HB4: a row picked with the arrows is the one Enter opens, before and after
 
 test("HB5: whatever is typed, picked and answered in whatever order, a key acts on the row that is lit, or on the first one of the answer when it was typed since", async () => {
   await noTime(async () => {
-    for (let i = 0; i < 90; i++) {
-      const seed = 20275000 + i, d = dice(seed), WORDS = ["alp", "bet", "gam", ""], all = Array.from({ length: 3 + d.int(9) }, (_, k) => [`id${k}`, `${d.pick(["alpha", "beta", "gamma"])} ${k}`]), p = await open(all), log = [];
+    for (let i = 0; i < 150; i++) {
+      const seed = 20275000 + i, d = dice(seed), WORDS = ["alp", "bet", "gam", "a", "a", ""], all = Array.from({ length: 3 + d.int(9) }, (_, k) => [`id${k}`, `${d.pick(["alpha", "beta", "gamma"])} ${k}`]), p = await open(all), log = [];
       const match = (q) => all.filter(([, t]) => t.includes(q)).map(([id]) => id);
       // What the person sees: the rows, the lit one, and whether they typed since.
       let q = "", rows = match(""), at = 0, typed = false, asked = null;
@@ -152,8 +152,8 @@ test("HB5: whatever is typed, picked and answered in whatever order, a key acts 
         typed = false;
         asked = null;
       };
-      for (let k = d.int(7); k > 0; k--) {
-        const what = d.pick(["type", "type", "answer", "down", "down", "up"]);
+      for (let k = d.int(12); k > 0; k--) {
+        const what = d.pick(["type", "type", "answer", "down", "down", "down", "up"]);
         log.push(what);
         if (what === "type") { const next = d.pick(WORDS); if (next !== q) { q = asked = next; typed = true; } p.type(next); log.push(JSON.stringify(next)); }
         else if (what === "answer") await answer();
