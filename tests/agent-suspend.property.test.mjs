@@ -1,0 +1,147 @@
+// SU1-SU5: a suspend and a resume bring every conversation back once, where it was, and nothing a person typed is run,
+// whatever the agents are, however slow their shells are and wherever it was cut short.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { collectSuspendCandidates, resolveSuspendedEntryAction } from "../overlay/mods/session-manager/core.js";
+import { runSendBatchAction, runSettleAction, runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
+import { AGENTS, NAMES, makeDesk } from "./agent-desk.mjs";
+import { dice } from "./fuzz-rng.mjs";
+
+const TIMINGS = { ctrlC2: 200, sigIntWait: 1, sigTermWait: 1, sigKillWait: 1, settleWait: 1, shellPollWait: 1, shellMaxPolls: 12 };
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-suspend-"));
+process.on("exit", () => fs.rmSync(HOME, { recursive: true, force: true }));
+async function cases(n, first, run) {
+  let i = 0;
+  await Promise.all(Array.from({ length: 12 }, async () => { while (i < n) { const seed = first + i++; await run(seed, dice(seed)); } }));
+}
+const SKIP = "--dangerously-skip-permissions";
+
+/** Two to six terminals with agents, each in a tab of its own in one Space of `machine`. */
+function fill(desk, d, machine, more = () => ({})) {
+  return Array.from({ length: 2 + d.int(5) }, (_, i) => {
+    const agent = d.pick(NAMES), a = AGENTS[agent], id = d.chance(0.85) ? d.uuid() : "", old = d.chance(0.4) ? d.uuid() : "", skip = agent === "claude" && d.chance(0.5);
+    const above = d.chance(0.4) ? ["% " + a.bin, ...a.exit(d.uuid())] : [];
+    const t = desk.add({ address: `${machine ? `${machine}/` : ""}t${i}`, agent, argv: [a.bin, ...(skip ? [SKIP] : []), ...(old ? a.resume(old) : [])], id, above, busy: d.chance(0.3), rc: d.int(4), lag: d.int(2), prompt: d.pick(["% ", "$ ", "me@box app % ", "~/app main*\n❯ "]), ...more(i) });
+    return Object.assign(t, { agent, old, was: id || old, skip });
+  });
+}
+async function layout(desk, machine) {
+  const tabs = [...desk.tabs.values()].filter((t) => !t.closed);
+  return {
+    spacesList: [{ id: "s1", name: "app", folder: "/w/app", machine, active: true, tabs: tabs.map((t, i) => ({ id: `tab-${t.address}`, name: `tab ${i}`, index: i + 1 })) }],
+    panesList: tabs.map((t) => ({ pane: `p-${t.address}`, tab: `tab-${t.address}`, terminal: t.address })),
+    terminalsList: (await Promise.all(tabs.map((t) => desk.runner.hcGet(t.address)))).filter(Boolean),
+  };
+}
+const file = (seed) => path.join(HOME, String(seed), "suspended.json");
+const queue = (seed, machine) => { try { return JSON.parse(fs.readFileSync(file(seed), "utf8")).byMachine[machine]?.entries ?? []; } catch { return []; } };
+async function suspend(desk, seed, machine, more = {}) {
+  const payload = { ...collectSuspendCandidates({ machine, ...await layout(desk, machine) }), timings: TIMINGS };
+  return runSuspendAction({ suspendedPath: file(seed), payload, homeDir: HOME, runner: desk.runner, killFn: desk.kill, ...more });
+}
+
+test("SU1: a suspend leaves the shells, ends the agents, and queues for each the conversation that was on its screen", async () => {
+  await cases(60, 20273000, async (seed, d) => {
+    const machine = d.pick(["", "box"]), desk = makeDesk(), all = fill(desk, d, machine, () => ({ direct: d.chance(0.15), blink: machine ? d.pick([0, 0, 4]) : 0 }));
+    const res = await suspend(desk, seed, machine), told = `seed ${seed}: ${JSON.stringify(res.failedExit)}`;
+    assert.equal(res.failedCount, 0, told);
+    const got = new Map(queue(seed, machine).map((e) => [e.address, e]));
+    for (const t of all) {
+      const one = `seed ${seed}, ${t.address}: ${t.agent}, now ${t.was || "nobody talked"}`, e = got.get(t.address);
+      assert.equal(t.fg, null, one);
+      assert.equal(Boolean(t.closed), Boolean(t.direct), `${one}: its shell`);
+      assert.equal(e?.sessionId ?? "", t.was, one);
+      assert.equal(res.emptyToClose.some((x) => x.address === t.address), !t.was, one);
+      if (!t.direct) assert.equal(t.keep, !machine, `${one}: kept over a restart of the core`);
+      if (!e) continue;
+      assert.equal(e.pid, undefined, one);
+      assert.deepEqual(e.resumeArgv.filter((w) => w !== "--no-daemon"), [AGENTS[t.agent].bin, ...(t.skip ? [SKIP] : []), ...AGENTS[t.agent].resume(t.was)], one);
+    }
+  });
+});
+
+test("SU2: wherever a suspend is cut short, each agent it had stopped is in the queue, and one that still runs is not waiting there", async () => {
+  await cases(60, 20273100, async (seed, d) => {
+    const machine = d.pick(["", "box"]), desk = makeDesk(), all = fill(desk, d, machine), stop = d.int(60);
+    let steps = 0;
+    const cut = new Promise(() => {}), runner = Object.fromEntries(Object.entries(desk.runner).map(([k, f]) => [k, async (...a) => {
+      if (++steps > stop) return cut; // the worker died here
+      const r = await f(...a);
+      return r;
+    }]));
+    let ended = false;
+    suspend(desk, seed, machine, { runner }).then(() => { ended = true; });
+    for (let last = -1, same = 0; same < 4 && !ended; same = steps === last ? same + 1 : 0, last = steps) await new Promise((r) => setTimeout(r, 30));
+    const told = `seed ${seed}, cut at step ${stop}`, before = queue(seed, machine);
+    // One whose session is known from its launch is there at any moment.
+    for (const t of all) if (!t.fg && t.old && t.agent !== "pi") assert.ok(before.some((e) => e.address === t.address), `${told}: ${t.address} (${t.agent}) is lost`);
+    const lay = await layout(desk, machine), running = all.filter((t) => t.fg).map((t) => t.address);
+    for (const e of before) {
+      const t = desk.tabs.get(e.address);
+      if (t.fg) assert.equal(resolveSuspendedEntryAction(e, lay).action, "already-live", `${told}: a second ${t.agent} beside the one that runs`);
+    }
+    if (!fs.existsSync(file(seed))) return;
+    runSettleAction({ suspendedPath: file(seed), payload: { machine, running } });
+    assert.deepEqual(queue(seed, machine).map((e) => [e.address, e.pid]), before.filter((e) => !running.includes(e.address)).map((e) => [e.address, undefined]), told);
+  });
+});
+
+test("SU3: an agent that can't be ended goes on and leaves the queue; the others are there", async () => {
+  await cases(40, 20273200, async (seed, d) => {
+    const desk = makeDesk(), all = fill(desk, d, "", () => ({ deaf: d.chance(0.4) })), res = await suspend(desk, seed, "", { allowSignals: false });
+    const deaf = all.filter((t) => t.deaf).map((t) => t.address).sort();
+    assert.deepEqual(res.failedExit.map((f) => f.address).sort(), deaf, `seed ${seed}`);
+    assert.deepEqual(queue(seed, "").map((e) => e.address).sort(), all.filter((t) => t.was && !t.deaf).map((t) => t.address).sort(), `seed ${seed}`);
+    for (const t of all) assert.equal(Boolean(t.fg), Boolean(t.deaf), `seed ${seed}: ${t.address}`);
+  });
+});
+
+test("SU4: a resume starts each conversation once in its own terminal, only where nobody has typed, and says of the others why not", async () => {
+  await cases(70, 20273300, async (seed, d) => {
+    const machine = d.pick(["", "box"]), desk = makeDesk({ sendMs: 3000 }), all = fill(desk, d, machine);
+    await suspend(desk, seed, machine);
+    const entries = queue(seed, machine);
+    for (const t of all) {
+      t.sent.length = t.ran.length = 0;
+      t.boot = d.int(3);
+      t.fate = d.pick(["", "", "", "typed", "typed", "other", "agent", "live", "closed", "slow"]);
+      if (t.fate === "typed") t.typed = d.pick(["rm -rf notes ", "git push", "echo 'half\n> ", "x"]);
+      if (t.fate === "other") t.other = { pid: 5, name: "vim", argv: ["vim"] };
+      if (t.fate === "agent") desk.runner.hcExec(["send", t.address, `codex resume ${d.uuid()}`]);
+      if (t.fate === "live" && t.was) desk.runner.hcExec(["send", t.address, [AGENTS[t.agent].bin, ...AGENTS[t.agent].resume(t.was)].join(" ")]);
+      if (t.fate === "closed") t.closed = true;
+      if (t.fate === "slow") t.rc = 4;
+      t.boot = t.fg ? 0 : t.boot;
+      if (t.fg) t.fg.boot = 0;
+      t.ranBefore = t.ran.length;
+    }
+    const items = entries.map((e) => ({ address: e.address, command: `cd /w/app && ${e.resumeCommand}`, sessionId: e.sessionId, agent: e.agent, title: e.title, prompt: e.prompt }));
+    const { results } = await runSendBatchAction({ payload: { items, timings: TIMINGS }, runner: desk.runner });
+    for (const [i, r] of results.entries()) {
+      const t = desk.tabs.get(items[i].address), told = `seed ${seed}, ${t.address}: ${t.agent}, ${t.fate || "as it was"}: ${r.reason}`, ran = t.ran.slice(t.ranBefore);
+      if (!t.fate || t.fate === "slow") {
+        assert.equal(r.ok, true, told);
+        assert.deepEqual([ran.length, t.fg?.id], [1, t.was], told);
+        assert.equal(r.reason, "started", told);
+      } else {
+        assert.deepEqual(ran, [], told);
+        assert.equal(r.ok, t.fate === "live" && t.agent !== "pi", told);
+        assert.equal(t.got.length, 0, told);
+      }
+    }
+  });
+});
+
+test("SU5: a conversation that can't be opened any more is not reported as started", async () => {
+  await cases(40, 20273400, async (seed, d) => {
+    const gone = new Set(), desk = makeDesk({ gone, sendMs: 400 }), all = fill(desk, d, "");
+    await suspend(desk, seed, "");
+    for (const t of all) { t.boot = 3; if (d.chance(0.5)) gone.add(t.was); }
+    const items = queue(seed, "").map((e) => ({ address: e.address, command: e.resumeCommand, sessionId: e.sessionId, agent: e.agent, title: e.title, prompt: e.prompt }));
+    const { results } = await runSendBatchAction({ payload: { items, timings: TIMINGS }, runner: desk.runner });
+    for (const [i, r] of results.entries()) assert.equal(r.ok, !gone.has(items[i].sessionId), `seed ${seed}, ${items[i].command}: ${r.reason}`);
+  });
+});
