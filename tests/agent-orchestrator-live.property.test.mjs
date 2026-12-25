@@ -8,6 +8,7 @@ import path from "node:path";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__aoLive = {};
 const POSIX = { skip: process.platform === "win32" && "a stand-in hc in sh" };
@@ -110,8 +111,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 })();
 `, { mode: 0o755 });
 
+const bound = []; // the keys that Herdr gives the mod
 const cx = {
-  notify() {}, stop_propagation() {}, bind_keys() {}, write_to_clipboard() {}, focus_handle: () => ({ focus() {} }),
+  notify() {}, stop_propagation() {}, bind_keys: (b) => { bound.push(...b); }, write_to_clipboard() {}, focus_handle: () => ({ focus() {} }),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms / 4)),
   spawn: (fn) => { W.jobs.push(fn(cx)); },
   timer: { after() {}, every: (_ms, fn) => { W.timers.push(setInterval(() => fn(cx), 60)); } },
@@ -182,7 +184,7 @@ function drawn(view) {
     if (n.props.id) byId.set(n.props.id, n);
     n.kids.forEach(walk);
   })(view.render(cx));
-  return { text: texts.join("\n"), click: (id) => { assert.ok(byId.get(id)?.handlers.on_click, `${id} can be clicked`); byId.get(id).handlers.on_click({}, cx); } };
+  return { text: texts.join("\n"), ids: [...byId.keys()], can: (id) => Boolean(byId.get(id)?.handlers.on_click), click: (id) => { assert.ok(byId.get(id)?.handlers.on_click, `${id} can be clicked`); byId.get(id).handlers.on_click({}, cx); } };
 }
 
 async function until(ok, what, ms = 12000) {
@@ -1509,4 +1511,177 @@ test("Usage limit: a queue stops before it loses the next prompt to the limit, a
   drawn(dialog).click(`ao-qw-${at.items[0].id}`);
   await until(() => queued().items[0].wait, "marked");
   assert.equal(queued().paused, true);
+});
+
+/** Esc, as Herdr gives it to a dialog: to the mod where it has bound it, or else it closes the dialog. */
+function escape(view) {
+  if (!["LeaveForm", "LeaveForm > Input"].every((at) => bound.some((b) => b.keystroke === "escape" && b.context.endsWith(`> ${at}`)))) return W.closed.push(view.overlayId);
+  view.render(cx).handlers.on_action({}, cx);
+}
+const settled = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate); };
+
+test("Dialogs: what is typed into one is asked for or kept until it is used, in whatever order dialogs open, cover each other and close", async (t) => {
+  const { sleep } = cx;
+  cx.sleep = () => new Promise(setImmediate);
+  t.after(() => { cx.sleep = sleep; });
+  const rng = mulberry32(3101), pick = (list) => list[Math.floor(rng() * list.length)], FIELDS = ["inName", "inCmd", "inArgs", "inEnv", "inQueueText", "inEdit", "inHandoffNote"];
+  W.exec = async () => ({ code: 1, stdout: "", stderr: "" });
+  W.terminals = () => [{ address: "t1", title: "Claude", state: "live", status: "working", program: { agent: true } }];
+  for (let run = 0; run < 70; run++) {
+    Object.assign(W, { closed: [], runs: [], shared: { "agent-orchestrator.queues-state": { byTerminal: { t1: { items: [item("q-1", "old")], paused: true } } } } });
+    const mine = new Map(), done = [], views = [];
+    let n = 0;
+    const open_ = () => views.filter((v) => !W.closed.includes(v.overlayId) && !v.over), top = () => open_().at(-1);
+    const type = (view, field, kind) => { const id = `#${run}.${++n}#`; view.field = view[field]; view[field].set_value(`${view[field].value()} ${id}`); mine.set(id, kind); };
+    const inForm = (view) => FIELDS.slice(0, 6).filter((f) => f !== "inQueueText").flatMap((f) => view[f].value().match(/#[\d.]+#/g) ?? []);
+    const steps = {
+      open: () => { views.push(open({ mode: pick(["queue", "handoff", "profiles"]), overlay: `o${++n}`, terminal: "t1", on: null, folder: "/r" })); },
+      type: () => {
+        const view = top();
+        if (!view || view.leaving) return;
+        if (view.mode === "handoff") return type(view, "inHandoffNote", "note");
+        if (view.mode === "queue") {
+          if (rng() < 0.6) return type(view, "inQueueText", "queue");
+          if (!view.edit) drawn(view).click("ao-qe-q-1");
+          return type(view, "inEdit", "form");
+        }
+        if (view.editingProfileId === null) drawn(view).click("ao-prof-new");
+        type(view, pick(["inName", "inArgs"]), "form");
+        if (rng() < 0.3) view.inCmd.set_value("claude"); // without one the form can't be saved
+      },
+      escape: () => {
+        const view = top();
+        if (!view) return;
+        const asks = !view.leaving && inForm(view).some((id) => mine.has(id)) && (view.edit || view.editingProfileId !== null);
+        escape(view);
+        if (asks) assert.ok(view.leaving && !W.closed.includes(view.overlayId), `run ${run}: a form with ${inForm(view)} went without a question; ${done}`);
+      },
+      answer: () => {
+        const view = top(), what = pick(["stay", "save", "drop"]);
+        if (!view?.leaving) return;
+        if (what === "drop") for (const id of inForm(view)) mine.delete(id);
+        drawn(view).click(`leave-${what}`);
+      },
+      add: () => { const view = top(); if (view?.mode === "queue" && !view.leaving) view.enqueueFromInput(cx); },
+      undo: () => { // the profile that is being changed is deleted, and brought back
+        const view = top(), id = view?.editingProfileId;
+        if (!id || view.leaving || id === "__NEW__") return;
+        drawn(view).click(`ao-pf-del-${id}`);
+        drawn(view).click("ao-undo-ok");
+      },
+      change: () => { const view = top(); if (view?.mode === "profiles" && view.editingProfileId === null) { drawn(view).click("ao-pf-ed-claude-opus"); type(view, "inName", "form"); } },
+      late: () => { for (const view of views) if (!view.over && W.closed.includes(view.overlayId)) { view.over = true; view.close(); } }, // Herdr says it seconds later
+      away: () => { const view = pick(open_()); if (view) { view.over = true; view.close(); } }, // its window has gone
+    };
+    const held = () => JSON.stringify(W.shared) + open_().flatMap((v) => FIELDS.map((f) => v[f].value())).join("\n");
+    for (let i = 0; i < 25; i++) {
+      const step = i ? pick([...Object.keys(steps), "type", "type", "open", "escape", "answer"]) : "open";
+      done.push(step);
+      steps[step]();
+      await settled();
+      for (const view of open_()) view.render(cx);
+      await settled();
+      const all = held();
+      for (const [id, kind] of mine) assert.ok(all.includes(id), `run ${run}: ${id}, typed into the ${kind}, is gone after ${done.join(", ")}`);
+    }
+    // The windows go. The next dialog has all of it, for the person to see.
+    const used = JSON.stringify(W.shared["agent-orchestrator.queue-op"] ?? "");
+    for (const view of open_()) { view.over = true; view.close(); }
+    const next = open({ mode: "queue", overlay: "last", terminal: "t1", on: null, folder: "/r" });
+    for (const [id, kind] of mine) if (kind !== "form" && !used.includes(id)) assert.ok(next[kind === "queue" ? "inQueueText" : "inHandoffNote"].value().includes(id), `run ${run}: the next dialog does not show ${id}, typed into the ${kind}; ${done.join(", ")}`);
+  }
+});
+
+test("Launch Profiles: a profile whose name alone is changed in the form keeps its arguments and variables, whatever they are", async () => {
+  const rng = mulberry32(3102), odd = [..."a-= '\"\\$\n\t中"], text = (most) => Array.from({ length: Math.floor(rng() * (most + 1)) }, () => odd[Math.floor(rng() * odd.length)]).join("");
+  for (let i = 0; i < 250; i++) {
+    const args = Array.from({ length: Math.floor(rng() * 4) }, () => text(6)), env = Object.fromEntries(Array.from({ length: Math.floor(rng() * 3) }, (_, k) => [`K_${k}`, text(6).replace(/\s+/g, "")]));
+    W.platform = rng() < 0.5 ? "macos" : "windows";
+    W.shared = { "agent-orchestrator.profiles": { v: 1, defaultId: "p", profiles: [{ id: "p", name: "Odd", command: "claude", args, env }] } };
+    const view = open({ mode: "profiles", overlay: "o1" });
+    drawn(view).click("ao-pf-ed-p");
+    view.inName.set_value("Other");
+    drawn(view).click("ao-prof-save");
+    const [saved] = W.shared["agent-orchestrator.queue-op"].at(-1).store.profiles;
+    assert.deepEqual([saved.name, saved.args, saved.env], ["Other", args, env], `case ${i} on ${W.platform}`);
+  }
+});
+
+test("Dialogs: every agent can be picked, however many there are, and no terminal without one", () => {
+  const rng = mulberry32(3103);
+  for (let i = 0; i < 60; i++) {
+    const list = Array.from({ length: 2 + Math.floor(rng() * 14) }, (_, k) => ({ address: `t${k}`, title: `T${k}`, state: "live", ...(rng() < 0.6 ? { status: "idle", program: { agent: true } } : { status: "", program: { shell: true } }) }));
+    const from = list[Math.floor(rng() * list.length)], agents = list.filter((x) => x.program.agent).map((x) => x.address);
+    W.terminals = () => list; W.exec = async () => ({ code: 1, stdout: "", stderr: "" });
+    for (const [mode, id, wanted] of [["queue", "ao-qt-", new Set([...agents, from.address])], ["handoff", "ao-hd-", new Set(agents.filter((a) => a !== from.address))]]) {
+      const view = open({ mode, overlay: "o1", terminal: from.address, on: null }), buttons = drawn(view).ids.filter((x) => x.startsWith(id)).map((x) => x.slice(id.length));
+      assert.deepEqual(new Set(buttons), wanted, `case ${i}: ${mode} from ${from.address}, of ${agents}`);
+    }
+  }
+});
+
+/** git in a repository with one more worktree, as the dialog asks for it. The tests above ask the real one; this one answers at once. */
+function standIn(r) {
+  const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" }), no = (stderr) => ({ code: 128, stdout: "", stderr });
+  return async (cmd, args, { cwd } = {}) => {
+    if (args[2] === "wt-inspect") return ok(["EXISTS\n1", `TOP\n${r.at}`, `GDIR\n${r.common}/worktrees/x`, `CDIR\n${r.common}`, `BRANCH\n${r.detached ? "" : "feat/x"}`, "HEAD\nc0ffee", `LOCKED\n${r.lock ? 1 : 0}`, `MERGED\n${r.own.length || r.detached ? 0 : 1}`, "END\n"].map((x) => `\n${args[3]}:${x}`).join(""));
+    if (!r.there && cwd === r.at) throw new Error(`spawn git ENOENT ${cwd}`); // a program can't start in a folder that is gone
+    if (r.broken && args.includes(r.broken)) return no("fatal: index file corrupt");
+    if (args.includes("status")) return ok([`## ${r.detached ? "HEAD (no branch)" : "feat/x"}`, ...r.files.map((x) => `${r.ignores.test(x) ? "!!" : "??"} ${x}`)].join("\0") + "\0");
+    if (args.includes("log")) return ok((args.includes(r.detached ? "HEAD" : "refs/heads/feat/x") && !r.kept ? r.own : []).map((x) => `abc ${x}\n`).join(""));
+    if (args.at(-1) === "rest") return ok((r.lock ? [`#${r.lock}`] : []).concat(r.sub ? ["/", "/lib", ...r.sub.map((x) => `=abc ${x}`)] : []).map((x) => `${x}\0`).join(""));
+    const force = args.filter((x) => x === "--force").length;
+    if (args.includes("remove")) {
+      if (force < (r.lock ? 2 : r.sub || r.files.some((x) => !r.ignores.test(x)) ? 1 : 0)) return no("fatal: use --force");
+      r.there = false;
+      return ok();
+    }
+    if (args.includes("branch")) {
+      if (r.twice) return no("error: cannot delete branch 'feat/x' used by worktree");
+      if (args.includes("-d") && (r.own.length || r.elsewhere)) return no("error: the branch 'feat/x' is not fully merged");
+      r.branch = false;
+      return ok();
+    }
+    return no(`what is git ${args.join(" ")}?`);
+  };
+}
+
+test("Worktree: what goes with one is named before, no more goes than was named and asked for, and it goes whole", async () => {
+  const rng = mulberry32(3104), yes = (p) => rng() < p, NAMES = ["draft.md", "build/", "secret.env", "z.log", "node_modules/", "a b.txt"];
+  for (let i = 0; i < 250; i++) {
+    const list = (p, words) => words.filter(() => yes(p)), detached = yes(0.2);
+    const r = { at: "/r/wt", common: "/r/main/.git", there: true, branch: true, detached, own: list(0.3, ["first of mine", "second of mine"]), kept: yes(0.2), lock: yes(0.25) && `held by ${i}`, sub: yes(0.2) && list(0.5, ["work in lib"]), twice: yes(0.2), elsewhere: yes(0.3), files: list(0.3, NAMES), ignores: /\/$|env$|log$/, broken: yes(0.1) && (detached ? ["status", "log"] : ["status"])[Math.floor(rng() * (detached ? 2 : 1))] };
+    const branch = !detached && yes(0.6), later = yes(0.3), said = `case ${i}: ${JSON.stringify({ ...r, branch, later })}`;
+    Object.assign(W, { runs: [], notes: [], closed: [], exec: standIn(r) });
+    const view = open({ mode: "worktree-close", overlay: "o1", space: "sp-1", folder: r.at, on: null });
+    const quiet = async () => { do await new Promise(setImmediate); while (view.busy); }, says = () => drawn(view).text;
+    await quiet();
+    if (r.broken) { assert.ok(!says().includes("✓ 工作区干净") && says().includes("index file corrupt"), `git could not say, and it looks clean. ${said}\n${says()}`); continue; }
+    const names = () => [...r.files, ...((branch || detached) && !r.kept ? r.own : []), ...(r.sub || [])];
+    const shown = () => {
+      for (const x of names()) assert.ok(says().includes(x), `${x} goes and is not named. ${said}\n${says()}`);
+      assert.equal(says().includes("✓ 工作区干净"), !names().length, `${said}\n${says()}`);
+    };
+    if (branch) drawn(view).click("ao-wt-delbr");
+    shown();
+    if (r.lock) assert.ok(says().includes(r.lock), `nobody is told why it is locked. ${said}`);
+    if (r.sub) assert.ok(says().includes("子模块"), `nobody is told of the submodules. ${said}`);
+    const lines = says().split("\n"), at = (x) => lines.indexOf(x), hidden = r.files.filter((x) => r.ignores.test(x));
+    for (const x of hidden) for (const y of hidden) if (!x.endsWith("/") && y.endsWith("/")) assert.ok(at(x) < at(y), `the folder ${y} stands before the file ${x}. ${said}`);
+    const press = async () => {
+      if (!drawn(view).can("ao-wt-rm")) drawn(view).click("ao-wt-force");
+      drawn(view).click("ao-wt-rm");
+      await quiet();
+    };
+    if (later) { // while the person reads
+      if ((branch || detached) && !r.kept && yes(0.5)) r.own.push("made meanwhile"); else r.files.push("made-later.env");
+      await press();
+      assert.deepEqual([r.there, r.branch, W.runs.length], [true, true, 0], `it went with something nobody had seen. ${said}`);
+      shown();
+    }
+    await press();
+    assert.deepEqual([r.there, r.branch, view.error], [false, !branch || r.twice, null], said);
+    assert.deepEqual(W.runs, [["space.close", { id: "sp-1" }, 1]], `the space stays, or the dialog is still there when Herdr asks its own question. ${said}`);
+    assert.equal(W.notes.at(-1).level, branch && r.twice ? "warning" : "success", said);
+  }
 });
