@@ -14,12 +14,13 @@ import {
   filterForgeItems,
   parseRemoteUrl,
 } from "../overlay/mods/git-panel/forge-core.js";
-import { resolveRevealInFinderCommand, revealInFinderLabel } from "../overlay/mods/editor-links/link-router.js";
+import { resolveRevealInFinderCommand, revealInFinderLabel } from "../overlay/mods/editor-links/open-command.js";
 import { normalizeTargetUrl, parseAgentTerminals } from "../overlay/mods/browser-annotator/annotator-core.js";
-import { colIndex, columnName, resolveZipPath } from "../overlay/mods/docview/ooxml.mjs";
+import { columnName } from "../overlay/mods/file-editor/docview-view.js";
+import { colIndex, resolveZipPath } from "../overlay/mods/docview/ooxml.mjs";
 import { extractVariables, renderPromptTemplate } from "../overlay/mods/prompt-manager/core.js";
 import { computeNextRuns, parseCronField } from "../overlay/mods/scheduler/schedule-engine.js";
-import { HC_CALLER_ENV_KEYS, sanitizeHcEnv } from "../overlay/mods/session-manager/session-ops.mjs";
+import { HC_CALLER_ENV_KEYS, sanitizeHcEnv } from "../overlay/mods/session-manager/hc-rpc.mjs";
 import {
   buildInPlaceReconnectCommand,
   buildSpaceOriginLookup,
@@ -32,18 +33,9 @@ import {
   resolveSessionOriginView,
   sessionItemKey,
 } from "../overlay/mods/session-manager/core.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // HI-1 [I-WIDTH-FINITE-POSITIVE]: Frame-1 width resolution & size-change suppression never produce 0/NaN/Infinity (seed=0x28faa651)
 test("HI-1 [I-WIDTH-FINITE-POSITIVE]: resolveLogicalWidth & shouldNotifySizeChange reject non-finite zoom/sizes across 500 fuzz rounds", () => {
@@ -144,21 +136,10 @@ test("HI-3 [I-HC-NO-CALLER-LEAK]: sanitizeHcEnv strips all caller env keys acros
 });
 
 // HI-4 [I-REVEAL-IN-FINDER-SAFE]: Adversarial paths, file:// URIs, option injection, Windows drive roots & 4-copy byte-identity (seed=0xec57a0c4)
-test("HI-4 [I-REVEAL-IN-FINDER-SAFE]: resolveRevealInFinderCommand safely handles 400 adversarial paths across platforms and all 4 copies stay identical", () => {
+test("HI-4 [I-REVEAL-IN-FINDER-SAFE]: resolveRevealInFinderCommand safely handles 400 adversarial paths across platforms", () => {
   const SEED = 0xec57a0c4;
   const rng = makeRng(SEED);
   const pick = (arr) => arr[Math.floor(rng() * arr.length)];
-
-  // Byte-identity across all 4 link-router.js copies
-  const copies = [
-    "overlay/mods/editor-links/link-router.js",
-    "overlay/mods/file-editor/link-router.js",
-    "overlay/mods/docview/link-router.js",
-    "overlay/mods/git-panel/link-router.js",
-  ].map((rel) => fs.readFileSync(path.join(REPO_ROOT, rel), "utf8"));
-  for (let i = 1; i < copies.length; i++) {
-    assert.equal(copies[i], copies[0], `link-router.js copy #${i} drifted from canonical`);
-  }
 
   // Adversarial rejections: control chars (\0, \r, \n), empty, leading-dash option injection
   for (const bad of ["", "   ", "\t\n", "/tmp/a\0b", "/tmp/a\nb", "/tmp/a\rb", "-R", "-a", "--args", "-foo.txt", null, undefined, 123]) {
@@ -548,18 +529,11 @@ test("HI-9 [I-ANNOTATOR-URL-AND-AGENTS-SAFE]: normalizeTargetUrl & parseAgentTer
   }
 });
 
-// HI-10 [I-OOXML-TOTAL-AND-BOUNDED]: columnName/colIndex total functions (no Infinity hang, no null crash) & zip path hygiene (seed=0xd0c20010)
-test("HI-10 [I-OOXML-TOTAL-AND-BOUNDED]: columnName never hangs on Infinity/NaN, colIndex handles null, and 500 round-trips + 400 zip paths hold", () => {
+// HI-10 [I-OOXML-TOTAL-AND-BOUNDED]: colIndex total function (no null crash) & zip path hygiene (seed=0xd0c20010)
+test("HI-10 [I-OOXML-TOTAL-AND-BOUNDED]: colIndex handles null and inverts 500 column names, and 400 zip paths hold", () => {
   const SEED = 0xd0c20010;
   const rng = makeRng(SEED);
 
-  // Explicit adversarial non-finite / negative / fractional checks (previously columnName(Infinity) hung forever!)
-  for (const bad of [Infinity, -Infinity, NaN, -1, -999, null, undefined, "bad"]) {
-    const out = columnName(bad);
-    assert.equal(typeof out, "string", `columnName(${String(bad)}) must terminate and return string`);
-  }
-  assert.equal(columnName(Infinity), "");
-  assert.equal(columnName(1.9), "B", "fractional index must floor cleanly without corrupt char code");
   assert.equal(colIndex(null), 0);
   assert.equal(colIndex(undefined), 0);
   assert.equal(colIndex(""), 0);

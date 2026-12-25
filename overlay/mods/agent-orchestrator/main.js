@@ -14,7 +14,9 @@ import {
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { boxText, draftState } from "./agent-draft.js";
-import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
+import { fileExists, findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
+import { normSlash, pathBase } from "./paths.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, isWholeProfilesStore, joinArgs, loadProfilesStore,
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
@@ -950,7 +952,6 @@ export default class AgentOrchestrator extends View {
         if (probe.code !== 0) throw new Error((probe.stderr || "terminal unavailable").trim());
         let info = null;
         try { info = JSON.parse(probe.stdout); } catch { info = null; }
-        const st = extractTerminalStatus(info);
         const isLive = info?.state === "live" || info?.state == null;
         // Status transitioned right before send (e.g. working/blocked/restarting): requeue WITHOUT pausing.
         if (!isLive || (!now && !isReadyFor(item, info)) || hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) return putBack("终端已退出或正在重启");

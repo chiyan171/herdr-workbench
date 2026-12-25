@@ -40,3 +40,10 @@ export function withFileLock(file, change) {
     db.close();
   }
 }
+
+let sqliteMod = null;
+export async function getSqlite() {
+  if (sqliteMod !== null) return sqliteMod;
+  try { sqliteMod = await import("node:sqlite"); } catch { sqliteMod = false; }
+  return sqliteMod;
+}

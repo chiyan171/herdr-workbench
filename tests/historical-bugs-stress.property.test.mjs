@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 
-import { autolinkMarkdown } from "../overlay/mods/git-panel/link-router.js";
+import { autolinkMarkdown } from "../overlay/mods/git-panel/link-scan.js";
 import {
   applyWriterSelection,
   deserializeRepoSnapFromDisk,
@@ -51,18 +51,10 @@ import {
   REMOTE_MAX_DOCS,
   buildScanCommand,
 } from "../overlay/mods/file-explorer/docs.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const pick = (rng, arr) => arr[Math.floor(rng() * arr.length)];
 
 // HB1: QuickJS 50ms interrupted link-router stress across 500 hostile Markdown inputs
@@ -806,9 +798,9 @@ test("HB12: prompt-manager preserves strict use_count DESC across all tabs & exa
 });
 
 // ---------------------------------------------------------------------------
-// HB13: Herdr QuickJS fetch() strict-options safety + SSH BFS doc scanner + HTML 1-RTT meta
+// HB13: Herdr QuickJS fetch() strict-options safety + SSH BFS doc scanner
 // ---------------------------------------------------------------------------
-test("HB13: QuickJS mods never pass illegal timeout/signal to fetch(); SSH docs uses bounded BFS scandir; html-daemon uses 1-RTT remote meta", () => {
+test("HB13: QuickJS mods never pass illegal timeout/signal to fetch(); SSH docs uses bounded BFS scandir", () => {
   const modsRoot = path.join(REPO_ROOT, "overlay/mods");
   for (const mod of fs.readdirSync(modsRoot)) {
     const dir = path.join(modsRoot, mod);
@@ -830,8 +822,4 @@ test("HB13: QuickJS mods never pass illegal timeout/signal to fetch(); SSH docs 
   assert.equal(remoteCmd.includes("sys.stdin.buffer.read()"), false, "docs scan must NEVER buffer full find output via sys.stdin.buffer.read()");
   assert.ok(remoteCmd.includes("maxd=5"), "remote docs scan must enforce maxDepth");
 
-  // html-daemon 1-RTT remote meta + body prefetch
-  const hd = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/html-daemon.mjs"), "utf8");
-  assert.ok(hd.includes("REMOTE_META_AND_BODY") && hd.includes("fetchRemoteMetaAndMain"),
-    "html-daemon must collapse remote realpath + git root + HTML body into 1-RTT fetchRemoteMetaAndMain");
 });

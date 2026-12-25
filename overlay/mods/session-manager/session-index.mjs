@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { pruneTrashDir, runningClaude, trashedClaudeOrigin } from "./session-ops.mjs";
-import { readRecords } from "./state-file.mjs";
+import { getSqlite, readRecords } from "./state-file.mjs";
 import {
   applySessionOverrides,
   cleanSessionTitle,
@@ -32,13 +32,6 @@ const HOME = os.homedir();
 const CLAUDE_PARSER_VER = 6;
 const PI_PARSER_VER = 1;
 const INDEX_PARSER_VER = 8;
-let sqliteMod = null;
-async function getSqlite() {
-  if (sqliteMod !== null) return sqliteMod;
-  try { sqliteMod = await import("node:sqlite"); } catch { sqliteMod = false; }
-  return sqliteMod;
-}
-
 function statKey(p) {
   try {
     const st = fs.statSync(p);
@@ -816,28 +809,6 @@ function readPiIncremental(homeDir, prevPiCache = {}, scheduledIds = null) {
     }
   }
   return { sessions, subIds, nextCache };
-}
-
-// O(1) SQLite + incremental Claude/Pi subagent detector (replaces 297ms brute-force tree walk -> <10ms!).
-export async function detectSubagentIds(homeDir = HOME, metaPath = "") {
-  let prevClaude = {};
-  let prevPi = {};
-  if (metaPath) {
-    try {
-      const m = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      prevClaude = m?.claudeFiles || {};
-      prevPi = m?.piFiles || {};
-    } catch {}
-  }
-  const [agy, codex, oc] = await Promise.all([
-    readAgySqlite(homeDir, 5000),
-    readCodexSqlite(homeDir, 5000, true),
-    readOpenCodeSqlite(homeDir, 5000, true),
-  ]);
-  const claude = readClaudeIncremental(homeDir, prevClaude);
-  const pi = readPiIncremental(homeDir, prevPi);
-  const subIds = new Set([...agy.subIds, ...codex.subIds, ...oc.subIds, ...claude.subIds, ...pi.subIds]);
-  return subIds;
 }
 
 /** The deleted sessions that can still be restored, as they will be once they are back. */

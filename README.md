@@ -222,7 +222,7 @@ flowchart LR
 
 ## 校验与日常维护
 
-所有架构约束、Mod 命名防冲突（`LINT-MOD-2`）、资产完整性（`LINT-ASSET-1`）、跨 Mod 共享助手字节一致性（`LINT-RC2`）、性能门禁与隐私红线均由 CI 机械强校验（`.github/workflows/ci.yml`）：
+所有架构约束、Mod 命名防冲突（`LINT-MOD-2`）、资产完整性（`LINT-ASSET-1`）、跨 Mod 共享助手字节一致性（`LINT-SSOT-1`）、性能门禁与隐私红线均由 CI 机械强校验（`.github/workflows/ci.yml`）：
 
 ```bash
 node scripts/check-privacy.mjs                    # 隐私 / 密钥扫描门禁

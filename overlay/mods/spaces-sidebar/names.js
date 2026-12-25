@@ -2,6 +2,7 @@
 // Only what is drawn changes: ids, the model, the order and every comparison use the real names.
 
 import { shared } from "herdr";
+import { folder as aliasFolder } from "./alias-folder.js";
 import * as alias from "./alias.js";
 import { title } from "./stacks.js";
 
@@ -12,7 +13,7 @@ export const hidden = () => shared("names.hidden") === true;
 export function folderNames(folders) {
   const out = new Map(), taken = new Set();
   for (const f of [...folders].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
-    const n = alias.folder(f.name, taken);
+    const n = aliasFolder(f.name, taken);
     taken.add(n);
     out.set(f.id, n);
   }

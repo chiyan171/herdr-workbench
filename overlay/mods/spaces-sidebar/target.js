@@ -85,7 +85,6 @@ export default class TargetPicker {
   }
 
   submit() {
-    const p = props();
     const folders = model.folders(model.load());
     const selection = normalizeTargetSelection(
       { machine: this.machine, folderId: this.folderId },

@@ -35,7 +35,7 @@ import {
   hydrateRepoSnap,
   serializeRepoSnapForDisk,
 } from "../overlay/mods/git-panel/git-state.js";
-import { autolinkMarkdown } from "../overlay/mods/file-editor/link-router.js";
+import { autolinkMarkdown } from "../overlay/mods/file-editor/link-scan.js";
 import {
   acquireTargetLock,
   commitInstallTx,
@@ -61,7 +61,6 @@ import {
   importFile,
   importJsonFile,
   loadOrSeedStore,
-  restoreStoreFromBackup,
   saveStoreAtomic,
 } from "../overlay/mods/prompt-manager/store.mjs";
 
@@ -467,10 +466,10 @@ exec "$@"
 
     const feSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
     const dvDaemonSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/docview-daemon.mjs"), "utf8");
-    const dvEngSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/engine.js"), "utf8");
+    const dvEngSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/docview-engine.js"), "utf8");
     assert.ok(feSrc.includes("doc.wvOpenSeq"), "file-editor must bind WebView SWR callback to wvOpenSeq");
     assert.ok(feSrc.includes("dvDocPreviewEpoch("), "file-editor must verify DocView _epoch before applying SWR update");
-    assert.ok(dvEngSrc.includes("docPreviewEpoch"), "docview/engine.js must export per-doc epoch");
+    assert.ok(dvEngSrc.includes("docPreviewEpoch"), "docview-engine.js must export per-doc epoch");
     assert.ok(dvDaemonSrc.includes("remoteFetchEpoch"), "docview-daemon must gate remoteCacheIndex writes with remoteFetchEpoch");
     assert.ok(dvDaemonSrc.includes("this.spawnPromise"), "LokConverter must coalesce concurrent spawnWorker()");
   } finally {
@@ -1257,10 +1256,10 @@ test("CA12 [R2-HTML-DOCVIEW-EPOCH-DEPS-EPIPE-AND-CI]: html-daemon rootBumpSeq/kn
       daemon.close();
     }
 
-    // 2. P1-14: docview/engine.js concurrent revalidateRemote A (slow) vs B (fast) drops out-of-order A!
+    // 2. P1-14: docview-engine.js concurrent revalidateRemote A (slow) vs B (fast) drops out-of-order A!
     fs.mkdirSync(path.join(tmp, "data/docview"), { recursive: true });
     fs.writeFileSync(path.join(tmp, "data/docview/daemon.json"), JSON.stringify({ v: 1, port: 19999, token: "tok" }));
-    const engineHref = new URL("../overlay/mods/docview/engine.js", import.meta.url).href;
+    const engineHref = new URL("../overlay/mods/file-editor/docview-engine.js", import.meta.url).href;
     const engDriver = `
       import assert from "node:assert/strict";
       import { register } from "node:module";
@@ -1319,9 +1318,7 @@ test("CA12 [R2-HTML-DOCVIEW-EPOCH-DEPS-EPIPE-AND-CI]: html-daemon rootBumpSeq/kn
     assert.ok(dvDaemonSrc.includes("publishCompiledBinary("), "docview-daemon must coordinate binary publish with recovery .op.lock");
     assert.ok(dvDaemonSrc.includes('child.stdin?.on?.("error", onDead)'), "both NativeRenderer & LokConverter must handle child.stdin EPIPE");
     assert.ok((dvDaemonSrc.match(/child\.stdin\?\.on\?\.\("error", onDead\)/g) || []).length >= 2);
-    const dvMainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/main.js"), "utf8");
     const feMainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
-    assert.ok(dvMainSrc.includes("this.preview.key !== origKey"), "docview selectSheet must guard against workbook swap");
     assert.ok(feMainSrc.includes("cur.key !== origKey"), "file-editor selectDocViewSheet must guard against workbook swap");
     const installSh = fs.readFileSync(path.join(REPO_ROOT, "install.sh"), "utf8");
     assert.ok(installSh.includes("cleanup_on_exit()"), "install.sh must use unified EXIT trap releasing lock and temp dir");
@@ -1906,12 +1903,10 @@ test("CA16 [R3-HTML-CONCURRENT-REVAL-SIBLING-CSS-DOCVIEW-KEY-AND-LINK-ON]: concu
 
     // 3. DocView PDF page-turn key guard & WKWebView .op.lock + SRC_SIG coordination
     const feMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
-    const dvMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/main.js"), "utf8");
     const wvBridge = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/webview-bridge.js"), "utf8");
     const wvMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/main.js"), "utf8");
     assert.ok(feMain.includes("dv.preview?.key !== origKey"), "file-editor PDF page turn must guard against SWR doc key swap");
     assert.ok(feMain.includes("(meta?.cached || meta?.needsRevalidate)"), "file-editor WebView SWR must also revalidate when shared sibling assets are cached");
-    assert.ok(dvMain.includes("this.preview?.key !== origKey"), "docview PDF page turn must guard against SWR doc key swap");
     assert.ok(wvBridge.includes(".op.lock") && wvBridge.includes("SRC_SIG"), "file-editor webview-bridge must coordinate compile publish with .op.lock and SRC_SIG");
     assert.ok(wvMain.includes(".op.lock") && wvMain.includes("SRC_SIG"), "web-viewer main must coordinate compile publish with .op.lock and SRC_SIG");
   } finally {
@@ -2542,10 +2537,6 @@ test("CA20 [R5-INSTALL-STORE-EIO-GC-ROLLBACK-RECEIPT-AND-DEPS]: EIO never hijack
     const primaryAfter = JSON.parse(fs.readFileSync(pmCas, "utf8"));
     assert.equal(primaryAfter.revision, 9);
     assert.equal(primaryAfter.prompts[0].title, "rev9-latest", "primary store must never be overwritten by stale .bak fallback on EIO");
-    // Explicit backup restore works when deliberately invoked
-    const restoredBak = restoreStoreFromBackup(pmCas);
-    assert.equal(restoredBak.ok, true);
-    assert.equal(restoredBak.store.prompts[0].title, "rev8");
     // loadOrSeedStore on existing primary with EIO MUST throw and NEVER reset to rev 1
     let seedHit = false;
     fs.readFileSync = (p, ...rest) => {
@@ -2560,7 +2551,7 @@ test("CA20 [R5-INSTALL-STORE-EIO-GC-ROLLBACK-RECEIPT-AND-DEPS]: EIO never hijack
     } finally {
       fs.readFileSync = origReadFileSync;
     }
-    assert.equal(JSON.parse(fs.readFileSync(pmCas, "utf8")).prompts[0].title, "rev8");
+    assert.equal(JSON.parse(fs.readFileSync(pmCas, "utf8")).prompts[0].title, "rev9-latest");
 
     // 5. P1-1 (R4): Normal rollback B where final unlink(tx.json) fails once -> retry consumes receipt and NEVER undoes gen-A!
     const tRb = path.join(tmp, "t-rb-retry");
@@ -3044,101 +3035,6 @@ test("CA22 [R5-HTML-CONCURRENT-BROWSE-LATE-CSS-REVAL-AND-DOCVIEW-SWR-HANDOFF]: c
       daemon.close();
     }
 
-    // 2. P1-8 (R4): Real DocView SWR handoff across key swap: user clicks 3, 4, 5 while key2 renders 2, 3, 4 -> hands off page 5 to key2!
-    const dvHref = new URL("../overlay/mods/docview/main.js", import.meta.url).href;
-    const dvDriver = `
-      import assert from "node:assert/strict";
-      import { register } from "node:module";
-      let releaseOldNav = null;
-      const requested = [];
-      let clickSteps = [3, 4, 5];
-      let dvInst = null;
-      const hookSrc = \`
-        export async function resolve(s, c, next) {
-          if (s === "herdr") return { url: "herdr-dv22:///herdr.mjs", shortCircuit: true };
-          if (s === "gpui-kit") return { url: "herdr-dv22:///kit.mjs", shortCircuit: true };
-          if (s === "gpui-base") return { url: "herdr-dv22:///base.mjs", shortCircuit: true };
-          if (s.endsWith("/engine.js") || s === "./engine.js") return { url: "herdr-dv22:///engine.mjs", shortCircuit: true };
-          return next(s, c);
-        }
-        export async function load(u, c, next) {
-          if (u === "herdr-dv22:///kit.mjs") return { format: "module", shortCircuit: true, source: "export class View {} export const div = () => ({}); export const svg = () => ({}); export const image = () => ({});" };
-          if (u === "herdr-dv22:///base.mjs") return { format: "module", shortCircuit: true, source: "export const v_flex = () => ({}); export const h_flex = () => ({}); export const Editor = () => ({}); export const EditorState = { new: () => ({ release() {} }) }; export const Scrollbar = {}; export const ScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) }; export const TextView = {}; export const h_virtual_list = () => ({}); export const v_virtual_list = () => ({}); export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) };" };
-          if (u === "herdr-dv22:///herdr.mjs") return { format: "module", shortCircuit: true, source: "export const appHome = () => '/tmp'; export const home = () => '/tmp'; export const checking = () => true; export const run = () => {}; export const cmd = () => {}; export const exec = async () => ({ code: 0, stdout: '', stderr: '' }); export const focused = () => null; export const hc = async () => ({}); export const layout = () => ({}); export const nextCommand = () => {}; export const notify = () => {}; export const panes = () => []; export const props = () => ({}); export const setShared = () => {}; export const settings = () => ({}); export const shared = () => null; export const openOverlay = () => {}; export const terminals = () => []; export const spaces = () => []; export const theme = () => ({}); export const watchFolder = () => ({ cancel() {} }); export const window = () => ({ active: true }); export const writeClipboard = () => {};" };
-          if (u === "herdr-dv22:///engine.mjs") return { format: "module", shortCircuit: true, source: \\\`
-            export const address = () => "";
-            export const baseName = (p) => String(p || "");
-            export const cachedPageSync = () => null;
-            export const cachedPreviewSync = () => null;
-            export const columnName = () => "A";
-            export const copyLocal = async () => "";
-            export const docPreviewEpoch = () => 1;
-            export const extension = () => "pdf";
-            export const invalidateStat = () => {};
-            export const isAbsolute = () => true;
-            export const join = (...a) => a.join("/");
-            export const loadPreview = async () => {};
-            export const loadXlsxSheet = async () => ({});
-            export const localCopy = async () => "";
-            export const openLocal = async () => {};
-            export const pageOf = (pdf, key, page) => globalThis.__DV22__.pageOf(pdf, key, page);
-            export const pageText = async () => "";
-            export const pagesOf = async () => [];
-            export const previewKind = () => "pages";
-            export const relAppPath = () => "";
-            export const revalidateRemote = async () => ({ changed: false });
-            export const saveToDownloads = async () => "";
-            export const shouldApplyExactUpgrade = () => true;
-            export const statFile = async () => null;
-            export const thumbsOf = async () => [];
-          \\\` };
-          return next(u, c);
-        }
-      \`;
-      globalThis.__DV22__ = {
-        pageOf: async (pdf, key, page) => {
-          requested.push({ key, page });
-          if (key === "k1") {
-            await new Promise((r) => { releaseOldNav = r; });
-            return { page, path: "/tmp/old.png", ext: "png", width: 100, height: 100 };
-          }
-          if (clickSteps.length) {
-            const nextClick = clickSteps.shift();
-            dvInst.go(nextClick, cx);
-          }
-          return { page, path: \`/tmp/\${key}-\${page}.png\`, ext: "png", width: 100, height: 100 };
-        },
-      };
-      register("data:text/javascript;base64," + Buffer.from(hookSrc).toString("base64"));
-      const mod = await import(${JSON.stringify(dvHref)});
-      const tasks = [];
-      const cx = { notify() {}, sleep: () => Promise.resolve(), spawn(fn) { tasks.push(fn(cx)); } };
-      const dv = new mod.default();
-      dvInst = dv;
-      dv.token = 1;
-      dv.file = { path: "/a.pdf", on: "ssh-box" };
-      dv.viewer = { show: async () => true, showSyncIfReady: () => false };
-      dv.strip = { key: null, thumbs: null, scroll: { scroll_to_item() {} } };
-      dv.preview = { state: "ready", kind: "pages", pdf: "/p1.pdf", key: "k1", page: 1, pages: 10, path: "/tmp/k1-1.png", ext: "png", width: 100, height: 100 };
-      // Start old key1 navigation to page 2 (hangs in pageOf)
-      dv.go(2, cx);
-      while (!releaseOldNav) await new Promise((r) => setTimeout(r, 2));
-      // Now SWR apply() arrives with new key2 (page 1); during its 3-try loop user clicks 3, 4, 5!
-      await dv.apply(
-        { state: "ready", kind: "pages", pdf: "/p2.pdf", key: "k2", page: 1, pages: 10, path: "/tmp/k2-1.png", ext: "png", width: 100, height: 100, _epoch: 1 },
-        dv.file,
-        () => true,
-        cx,
-      );
-      releaseOldNav();
-      while (tasks.length) { const batch = tasks.splice(0); await Promise.all(batch); }
-      assert.equal(dv.preview.key, "k2");
-      assert.equal(dv.preview.page, 5, "SWR key swap must hand off page 5 to key2 navigation instead of stopping at page 4");
-      assert.ok(requested.some((r) => r.key === "k2" && r.page === 5), "key2 must actually request page 5");
-      console.log("CA22_DV_OK");
-    `;
-    const { stdout: dvOut } = await execFileAsync(process.execPath, ["--input-type=module", "-e", dvDriver], { timeout: 15000 });
-    assert.ok(dvOut.includes("CA22_DV_OK"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -3197,33 +3093,6 @@ test("CA23 [R6-UNINSTALL-EIO-EMPTY-SCHEMA-AND-BACKUP-CAS]: uninstall EIO keeps b
     const prE = pruneGenerations(path.join(tEmpty, "data/herdr-recovery/generations"), 10);
     assert.equal(prE.kept, 1);
     assert.deepEqual(fs.readdirSync(objRootE).sort(), objsBeforeE.sort(), "GC must NOT delete backup objects when manifest is {}");
-
-    // 3. P0-3 (R5): restoreStoreFromBackup allocates fresh CAS revision (> primary & > bak) AND preserves healthy .bak!
-    const pmPath = path.join(tmp, "pm-bak-cas.json");
-    for (let r = 1; r <= 8; r++) {
-      saveStoreAtomic(pmPath, normalizeStore({ prompts: [{ id: "P-01", title: `rev${r}`, prompt: `body${r}` }] }));
-    }
-    const s9 = saveStoreAtomic(pmPath, normalizeStore({ prompts: [{ id: "P-01", title: "rev9", prompt: "body9" }] }));
-    assert.equal(s9.revision, 9);
-    const r1 = restoreStoreFromBackup(pmPath);
-    assert.equal(r1.ok, true);
-    assert.equal(r1.revision, 10, "restore from rev 8 bak over rev 9 primary must advance to fresh revision 10");
-    // Stale panel holding rev 8 MUST be rejected by CAS!
-    const staleWrite = saveStoreAtomic(pmPath, normalizeStore({ prompts: [{ id: "P-01", title: "stale-8-overwrite", prompt: "bad" }] }), { expectedRevision: 8 });
-    assert.equal(staleWrite.ok, false);
-    assert.equal(staleWrite.conflict, true);
-    assert.equal(staleWrite.actualRevision, 10);
-
-    // Corrupt primary + healthy .bak -> restore succeeds with rev > HWM (10 -> 11) AND keeps healthy .bak intact!
-    const healthyBakBytes = fs.readFileSync(`${pmPath}.bak`, "utf8");
-    fs.writeFileSync(pmPath, "{{corrupt-primary-bytes", "utf8");
-    const r2 = restoreStoreFromBackup(pmPath);
-    assert.equal(r2.ok, true);
-    assert.equal(r2.revision, 11, "restore over corrupt primary must advance strictly past persisted HWM (10 -> 11)");
-    assert.equal(fs.readFileSync(`${pmPath}.bak`, "utf8"), healthyBakBytes, "restore must NEVER overwrite healthy .bak with corrupt primary bytes");
-    const stale10 = saveStoreAtomic(pmPath, normalizeStore({ prompts: [{ id: "P-01", title: "stale-10", prompt: "bad" }] }), { expectedRevision: 10 });
-    assert.equal(stale10.ok, false);
-    assert.equal(stale10.conflict, true);
   } finally {
     fs.readFileSync = origReadFileSync;
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -3603,32 +3472,6 @@ test("CA25 [R7-LEGACY-EIO-NESTED-SCHEMA-GC-ERR-HWM-DRAFTSEQ-AND-RELOAD-TIMEOUT]:
     assert.equal(rbGc.genId, "gen-B");
     assert.equal(fs.readFileSync(path.join(tGcFail, "mods/git-panel/main.js"), "utf8"), "// state-A\n");
     assert.equal(fs.existsSync(path.join(tGcFail, "data/herdr-recovery/generations/gen-A/manifest.json")), true);
-
-    // 4. P0-3 (R6): restoreStoreFromBackup propagates primary EIO AND beats stale rev-9 panel when primary is corrupt!
-    const pmHwm = path.join(tmp, "pm-hwm.json");
-    for (let r = 1; r <= 9; r++) {
-      saveStoreAtomic(pmHwm, normalizeStore({ prompts: [{ id: "P-01", title: `r${r}`, prompt: `b${r}` }] }));
-    }
-    let pmEioOnce = false;
-    fs.readFileSync = (p, ...rest) => {
-      if (!pmEioOnce && String(p) === pmHwm) {
-        pmEioOnce = true;
-        throw Object.assign(new Error("EIO primary"), { code: "EIO" });
-      }
-      return origReadFileSync.call(fs, p, ...rest);
-    };
-    try {
-      assert.throws(() => restoreStoreFromBackup(pmHwm), /EIO/);
-    } finally {
-      fs.readFileSync = origReadFileSync;
-    }
-    fs.writeFileSync(pmHwm, "{{corrupt-rev9", "utf8");
-    const restoredHwm = restoreStoreFromBackup(pmHwm);
-    assert.equal(restoredHwm.ok, true);
-    assert.equal(restoredHwm.revision, 10, "corrupt rev-9 primary restored from rev-8 bak must advance past rev-9 HWM -> rev 10");
-    const stale9 = saveStoreAtomic(pmHwm, normalizeStore({ prompts: [{ id: "P-01", title: "stale-9", prompt: "bad" }] }), { expectedRevision: 9 });
-    assert.equal(stale9.ok, false);
-    assert.equal(stale9.conflict, true);
 
     // 5. P1-2 (R6): Late conflict receipt from P-01 save #1 (older edit) MUST NOT overwrite queued P-01 save #2 (newer edit)!
     const pmHref = new URL("../overlay/mods/prompt-manager/main.js", import.meta.url).href;
@@ -5101,7 +4944,7 @@ test("CA31 [R6-T112-COMMIT-PENDING-EIO-REACTIVATE-HIDE-DEDUPE-AND-GHES-TOKEN]: c
       await Promise.all(tasks.splice(0));
       assert.deepEqual([more, nativeVisible], [0, true]);
       // 5) A host that is not started any more is not asked for again, until the person does
-      const { HOST_GAVE_UP } = await import(${JSON.stringify(new URL("../overlay/mods/file-editor/link-router.js", import.meta.url).href)});
+      const { HOST_GAVE_UP } = await import(${JSON.stringify(new URL("../overlay/mods/file-editor/host-files.js", import.meta.url).href)});
       let asked = 0;
       globalThis.__FE31__.wvSync = globalThis.__FE31__.wvOpen = async () => { asked += 1; throw new Error(HOST_GAVE_UP); };
       docA.on = null; docA.wvOpened = false; fe.wvLastSig = "";

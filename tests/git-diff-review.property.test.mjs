@@ -15,17 +15,7 @@ import { rankAgentTargets } from "../overlay/mods/git-diff/agent-targets.js";
 import * as syntax from "../overlay/mods/git-diff/syntax.js";
 import { findRanges, findRows, foundPart, foundPieces } from "../overlay/mods/git-diff/find.js";
 import * as wrap from "../overlay/mods/git-diff/wrap.js";
-import { buildGitDiffWorkScript, parseGitDiffWorkOutput } from "../overlay/mods/git-panel/remote-batch.js";
-
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 test("GD1: HEAD-aware viewedKey prevents stale work-mode matches across branch/commit switches", () => {
   const req = { on: null, root: "/tmp/demo-repo", source: { kind: "work" } };
@@ -80,7 +70,7 @@ test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & determ
   assert.equal(ranked[1].blocked, true);
 });
 
-test("GD3: real-git --no-renames invariant prevents parseNameStatus desync on renamed files", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
+test("GD3: real-git --no-renames invariant prevents parseNameStatus desync on renamed files", () => {
   const dir = mkdtempSync(join(tmpdir(), "herdr-gd3-"));
   try {
     const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
@@ -96,19 +86,17 @@ test("GD3: real-git --no-renames invariant prevents parseNameStatus desync on re
     git("mv", "alpha.txt", "alpha_renamed.txt");
     writeFileSync(join(dir, "beta.txt"), "keep\nchanged\n");
 
-    const boundary = "HERDR_GD3_TEST_BOUNDARY";
-    const stdout = execFileSync("sh", ["-c", buildGitDiffWorkScript(), "gd3", boundary, dir], { encoding: "utf8" });
-    const parsed = parseGitDiffWorkOutput(stdout, boundary);
-    assert.equal(parsed.stagedNames.code, 0);
-    assert.equal(parsed.unstagedNames.code, 0);
+    // The options the mod itself asks with.
+    const main = readFileSync(new URL("../overlay/mods/git-diff/main.js", import.meta.url), "utf8");
+    const options = JSON.parse(/^const DIFF = (\[.*\]);$/m.exec(main)[1]);
 
-    const stagedEntries = diff.parseNameStatus(parsed.stagedNames.stdout);
+    const stagedEntries = diff.parseNameStatus(git(...options, "--name-status", "-z", "--cached"));
     const stagedPaths = stagedEntries.map((e) => e.path).sort();
     assert.deepEqual(stagedPaths, ["alpha.txt", "alpha_renamed.txt"]);
     assert.equal(stagedEntries.find((e) => e.path === "alpha.txt")?.mark, "D");
     assert.equal(stagedEntries.find((e) => e.path === "alpha_renamed.txt")?.mark, "A");
 
-    const unstagedEntries = diff.parseNameStatus(parsed.unstagedNames.stdout);
+    const unstagedEntries = diff.parseNameStatus(git(...options, "--name-status", "-z"));
     assert.deepEqual(unstagedEntries.map((e) => e.path), ["beta.txt"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });

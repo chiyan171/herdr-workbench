@@ -13,7 +13,8 @@
 import { appHome, exec, home, shared, setShared, readTextFile, writeTextFile, window as app } from "herdr";
 import * as search from "./search.js";
 import * as remote from "./remote.js";
-import { findNodeBin, isWinPlatform, normSlash, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { normSlash, pathBase, pathParent, pathUnder } from "./paths.js";
 
 const KEY = "project-search.request";
 // A request older than this was left by a window that closed before taking it.
@@ -149,7 +150,7 @@ else
   rm -f "$f"; exit 127
 fi
 s=$?; rm -f "$f"; exit $s`;
-export { FIND as FIND_SCRIPT, PY_FALLBACK };
+export { PY_FALLBACK };
 const KEEP = 'index($0, "{\\"type\\":\\"match\\"") == 1 { if (++k > n) exit; print; next } index($0, "{\\"data\\":") == 1 { print }';
 // Ends the search whose token is $1: ripgrep and the rest of its pipeline, its shell's
 // children. A search already over has no file, and nothing happens.

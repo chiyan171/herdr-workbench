@@ -21,11 +21,9 @@ import {
 import { scrollLane } from "./scroll-lane.js";
 import { hostTint } from "./host.js";
 import { base, tidyTitle } from "./row-label.js";
-import {
-  MACHINE_META_KEY, MUTED_AGENTS_KEY, canonMutedStore, classifySharedDefaultRisk, clearMutedAll,
-  filterMutedAgents, isAgentMuted, isSharedDefaultSession, normalizeMachineMetaMap,
-  normalizeMutedStore, toggleMutedAgent, toggleMutedMachine,
-} from "./machine-isolation-core.js";
+import { MACHINE_META_KEY, classifySharedDefaultRisk, isSharedDefaultSession, normalizeMachineMetaMap } from "./machine-meta.js";
+import { MUTED_AGENTS_KEY, isAgentMuted, normalizeMutedStore, toggleMutedMachine } from "./muted-agents.js";
+import { canonMutedStore, clearMutedAll, filterMutedAgents, toggleMutedAgent } from "./muted-edit.js";
 
 const MOD = "mark-agents-unread";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
