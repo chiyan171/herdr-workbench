@@ -83,6 +83,8 @@ const ID = (login) => [...login].reduce((sum, c) => sum * 31 + c.charCodeAt(0), 
 function api() {
   const at = args.at(-1), mr = /merge_requests\/(\d+)/.exec(at)?.[1];
   if (at === "user") return { login: world.me, username: world.me };
+  const seen = /repos\/\S+\/pulls\/(\d+)(?: --jq \.head\.sha|(\/reviews) )/.exec(said); // an approval, and the look before it
+  if (seen) return seen[2] ? { id: 1 } : of(seen[1]).sha;
   if (batch.length) {
     const data = many();
     if (Object.values(data).includes(null)) quit("gh: Could not resolve to a Repository", 1); // and the rest is answered
