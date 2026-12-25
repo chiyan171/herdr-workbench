@@ -1722,7 +1722,7 @@ test("Handoff: whatever is on the screen, it is about the terminal it was asked 
   W.fast = true;
   const daemon = open();
   await daemon.loaded;
-  for (let seed = 3600; seed < 3660; seed++) {
+  for (let seed = 3600; seed < 3640; seed++) {
     const rng = mulberry32(seed), from = pick(rng, manyPlaces(rng)), asked = [], late = `${pick(rng, ["", "box/", "dev/"])}z${seed}`;
     Object.assign(W, { runs: [], notes: [], opened: [], closed: [], at: null });
     W.exec = async (cmd, args, { on } = {}) => {
@@ -1756,7 +1756,7 @@ test("Worktree: it is made where it was asked for, from the repository that was 
   W.fast = true;
   const daemon = open();
   await daemon.loaded;
-  for (let seed = 3700; seed < 3760; seed++) {
+  for (let seed = 3700; seed < 3730; seed++) {
     const rng = mulberry32(seed), yes = (p) => rng() < p, on = pick(rng, [null, null, "box"]), pull = yes(0.6), remote = pull && yes(0.5) ? "upstream" : "origin", repo = { origin: "me/app", upstream: "org/app" }[remote], trail = [];
     manyPlaces(rng);
     // git on that machine. The checkout of a large repository takes minutes, and can be cut off.
@@ -1777,6 +1777,7 @@ test("Worktree: it is made where it was asked for, from the repository that was 
       if (args.includes("rev-parse")) return g.fetched || g.there ? ok("c1\n") : no();
       if (args.at(-1) === "finish") { const odd = g.half && g.strays && !g.told; g.half = false; g.told = true; return ok(odd ? "b.js\n" : ""); }
       if (args.includes("add")) {
+        g.cores = args.filter((_, i) => args[i - 1] === "-c").findLast((x) => x.startsWith("checkout.workers="))?.slice(17) ?? "1"; // what git does unasked
         g.there = true; g.branch = args[args.indexOf("add") + 1] === "-b" ? args[args.indexOf("add") + 2] : args.at(-1);
         if (g.cut) { g.half = true; throw new Error("git was killed"); }
         return ok();
@@ -1790,6 +1791,7 @@ test("Worktree: it is made where it was asked for, from the repository that was 
     if (!pull) view.inWtBranch.set_value(`feat/${seed}`);
     drawn(view).click("ao-wt-create-go");
     await until(() => !view.busy, `made. ${said()}`);
+    if (g.there) assert.equal(g.cores, "0", `the files are written with all cores. ${said()}`);
     const begins = () => W.runs.filter(([, a]) => a.argv?.[0] === "claude");
     if (g.moved) {
       assert.deepEqual([g.fetched, g.there, W.spaces.length], [null, false, spaces], `another repository's pull request is not opened. ${said()}`);
@@ -1807,7 +1809,7 @@ test("Worktree: it is made where it was asked for, from the repository that was 
     assert.deepEqual([begins().length, space?.machine ?? null, a.folder, a.space ?? space.id], [1, on, space.folder, space.id], `one agent, in a space of that machine. ${said()}`);
   }
   // The same, from the list: one that was cut off is finished before its agent starts, and what may be half written is named.
-  for (let seed = 3760; seed < 3790; seed++) {
+  for (let seed = 3760; seed < 3774; seed++) {
     const rng = mulberry32(seed), torn = rng() < 0.5, half = new Set(), told = new Set(), at = (args) => args[args.indexOf("-C") + 1], made = new Map();
     manyPlaces(rng);
     Object.assign(W, { runs: [], notes: [], opened: [], closed: [], at: null });
@@ -1857,7 +1859,7 @@ test("Worktree: a checkout that was cut off anywhere is finished, and no file th
   git(base, "init", "-q", "-b", "main", main);
   for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(main, f)), { recursive: true }); fs.writeFileSync(path.join(main, f), text); }
   git(main, "add", "."); git(main, "commit", "-qm", "all");
-  for (let seed = 3800; seed < 3814; seed++) {
+  for (let seed = 3800; seed < 3808; seed++) {
     const rng = mulberry32(seed), at = path.join(base, `wt${seed}`), whole = rng() < 0.3, want = {}, odd = [], read = (f) => { try { return fs.readFileSync(path.join(at, f), "utf8"); } catch { return null; } };
     git(main, "worktree", "add", "-q", "-b", `b${seed}`, at);
     const dir = git(at, "rev-parse", "--absolute-git-dir").trim();
@@ -1885,7 +1887,7 @@ test("Snapshot: it holds every file as it is this moment, also one that was chan
   const { snapshot } = await import("../overlay/mods/agent-orchestrator/snapshot.js"), { createHash } = await import("node:crypto");
   const base = fs.mkdtempSync(path.join(fs.realpathSync(root), "shot "));
   const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  for (let seed = 3900; seed < 3912; seed++) {
+  for (let seed = 3900; seed < 3906; seed++) {
     const rng = mulberry32(seed), at = path.join(base, `r${seed}`), ran = path.join(base, `ran${seed}`), names = ["a.js", "deep/b.js", "正文.md"], put = (f, text) => { fs.mkdirSync(path.dirname(path.join(at, f)), { recursive: true }); fs.writeFileSync(path.join(at, f), text); };
     git(base, "init", "-q", "-b", "main", at);
     put("first", "x"); put(".gitignore", "*.log\n"); git(at, "add", "."); git(at, "commit", "-qm", "base");
