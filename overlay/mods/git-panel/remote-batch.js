@@ -574,7 +574,7 @@ fi
 printf '\\n%s:STAT\\n' "$B"
 git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --stat=100,80 $S1 2>/dev/null || true
 printf '\\n%s:DIFF\\n' "$B"
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color $S1 2>"$TMPDIR/gdiff.err.$$" || true
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color $S1 2>/dev/null || true
 printf '\\n%s:LOG\\n' "$B"
 if [ "$HASHEAD" = "1" ]; then
   git --no-optional-locks -c core.quotepath=false -c log.showSignature=false -c i18n.logOutputEncoding=UTF-8 log --no-merges -n "$EARLIER" --format="%s%n%b%x1e" 2>/dev/null || true

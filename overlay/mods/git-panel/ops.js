@@ -181,6 +181,11 @@ async function refused(r, git) {
     const left = await conflicts(git);
     if (left.size) return { error: `Resolve and stage first: ${some([...left.keys()])}` };
   }
+  if (r.op === "state-continue" && r.state === "Rebase") {
+    // Git goes on with a rebase only when nothing is unstaged, and says so as if there were a conflict.
+    const files = (await git(["diff", "--name-only", "-z", "--ignore-submodules"])).stdout.split("\0").filter(Boolean);
+    if (files.length) return { error: `Stage first, a rebase doesn't go on with unstaged changes: ${some(files)}` };
+  }
   if ((r.op === "commit" && r.all) || (r.op === "stage" && !r.anyway)) {
     const left = await unresolved(git, r.paths);
     if (left.length && named) return { error: `Not resolved yet: ${some(left)}`, confirm: {
