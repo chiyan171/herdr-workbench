@@ -135,16 +135,20 @@ class World {
     });
   }
   async send([states, addr, text], ms) {
+    const no = (kind) => ({ code: 1, stdout: "", stderr: JSON.stringify({ error: { kind, message: kind, said: kind } }) });
+    const refused = () => { const t = this.terms.get(addr); return !t || t.shell || !states.split(",").includes(t.status) ? no("status_mismatch") : null; };
+    if (text === undefined) return this.later(ms, () => refused() ?? { code: 0, stdout: "", stderr: "" }); // it only looks
     this.say("send to", addr, text);
     const item = this.items.get(token(text)), held = this.store()[addr], claimed = held?.inFlightItem?.dispatchedAt ?? this.now;
     if (item) {
       const since = Math.max(item.asked, item.uncertain ?? 0);
       must(!item.uncertain || item.asked > item.uncertain, `${item.id} is sent again although nobody knows whether it had arrived, and nobody asked for it`);
-      must(!item.got || since === item.asked, `${item.id} is sent a second time`);
+      must(!item.got || item.asked > item.gotAt, `${item.id} is sent a second time`);
       const byHand = item.asked >= claimed - 30000 && item.now;
       must(byHand || !(this.paused.get(addr) < claimed), `${item.id} is sent by itself from a queue the person has paused`);
       must(byHand || !item.created || item.asked > item.moved || this.terms.get(addr)?.created === item.created, `${item.id} is sent to another terminal than it was queued for`);
     }
+    must(!item || item.state !== "removed" || claimed <= item.removedAt + 1000, `${item?.id} was deleted and is sent`);
     const to = this.terms.get(addr), flight = held?.inFlightItem;
     if (item && this.limits && !item.now) {
       const waits = item.wait && item.waitAt < claimed - 1000; // a click that comes too late is said, see main.js
@@ -156,12 +160,12 @@ class World {
     if (item) item.out = true;
     return this.later(ms + (roll < 0.1 ? 50000 : 300), () => {
       if (item) item.out = false;
-      const t = this.terms.get(addr), status = t?.shell ? "none" : t?.status;
-      if (!t || t.shell || !states.split(",").includes(status)) return { code: 1, stdout: "", stderr: "status_mismatch" };
-      if (roll < 0.1) return { code: 1, stdout: "", stderr: '"timeout"' };
+      const t = this.terms.get(addr), not = refused();
+      if (not) return not;
+      if (roll < 0.05) return no("held_up"); // the person typed all the time, and nothing arrived
       const arrives = roll > 0.16 || this.rng() < 0.5;
-      if (arrives) { t.got.push(text); if (item) item.got = (item.got ?? 0) + 1; this.turn(t); }
-      if (roll < 0.16) { if (item) item.uncertain = this.now; return { code: 1, stdout: "", stderr: "agent_left" }; }
+      if (arrives) { t.got.push(text); if (item) { item.got = (item.got ?? 0) + 1; item.gotAt = this.now; } this.turn(t); }
+      if (roll < 0.16) { if (item) item.uncertain = this.now; return no(roll < 0.1 ? "timeout" : "agent_left"); } // nobody can tell
       return { code: 0, stdout: '{"started":true}', stderr: "" };
     });
   }
@@ -217,7 +221,8 @@ class World {
   act({ kind, a, b, c, at }) {
     const addr = at ?? ADDRS[Math.floor(a * ADDRS.length)], t = this.terms.get(addr), q = this.store()[addr], shown = q?.items ?? [], item = shown[Math.floor(b * shown.length)];
     const known = (x) => this.items.get(token(x?.text ?? "")), fresh = this.fresh(addr);
-    const asked = (xs, now = false) => [...xs.map(known), ...(now ? [] : fresh)].filter(Boolean).forEach((x) => Object.assign(x, { now: now || Boolean(x.now) && (this.now - x.asked < 1000 || Object.values(this.store()).some((e) => known(e.inFlightItem) === x)), asked: this.now, moved: Math.min(x.moved, this.now - 1) }));
+    const clicked = (x) => this.shared[QOP]?.some((o) => o.kind === "send-now" && this.store()[o.terminal]?.items.some((i) => i.id === o.itemId && known(i) === x)); // not taken yet: the app is still starting
+    const asked = (xs, now = false) => [...xs.map(known), ...(now ? [] : fresh)].filter(Boolean).forEach((x) => Object.assign(x, { now: now || Boolean(x.now) && (this.now - x.asked < 1000 || clicked(x) || Object.values(this.store()).some((e) => known(e.inFlightItem) === x)), asked: this.now, moved: Math.min(x.moved, this.now - 1) }));
     const send = (op) => { this.op(op); if (c < 0.15) this.op({ ...op }); }; // a double click, or the same request a second time
     switch (kind) {
       case "add": {
@@ -227,10 +232,10 @@ class World {
         if (wait) Object.assign(this.items.get(id), { wait: true, waitAt: 0 });
         return this.op({ kind: "enqueue", terminal: addr, text: `${c < 0.2 ? "- " : ""}do ${id}`, created: t?.created, wait });
       }
-      case "remove": if (item) { this.undo = { terminal: addr, items: [item], at: shown.indexOf(item), was: beforeRemoval(q) }; const k = known(item); if (k) k.state = "removed"; send({ kind: "remove", terminal: addr, itemId: item.id }); } return;
+      case "remove": if (item) { this.undo = { terminal: addr, items: [item], at: shown.indexOf(item), was: beforeRemoval(q) }; const k = known(item); if (k) Object.assign(k, { state: "removed", removedAt: this.now }); send({ kind: "remove", terminal: addr, itemId: item.id }); } return;
       case "clear": if (shown.length) {
         this.undo = { terminal: addr, items: [...shown], at: 0, was: beforeRemoval(q) };
-        for (const x of shown.map(known)) if (x) x.state = "removed";
+        for (const x of shown.map(known)) if (x) Object.assign(x, { state: "removed", removedAt: this.now });
         send({ kind: "clear", terminal: addr, ids: shown.map((x) => x.id) });
       } return;
       case "undo": if (this.undo) { const u = this.undo; this.undo = null; for (const x of u.items.map(known)) if (x) x.state = "back"; for (const x of u.items) if (known(x)) known(x).wait &&= Boolean(x.wait); if (u.was.paused && !u.was.lastError && !this.store()[u.terminal] && !this.fresh(u.terminal).length) this.pause(u.terminal); send({ kind: "put-back", ...u }); } return;
@@ -284,6 +289,7 @@ class World {
         this.gen++;
         for (const x of this.items.values()) if (x.state !== "removed" && !x.got && !this.holdsText(this.onDisk(), x.id) && !(kind === "reload" && this.shared[QOP]?.some((o) => o.kind === "enqueue" && o.text.includes(x.id)))) x.state = "never";
         for (const x of this.items.values()) if (x.out) Object.assign(x, { out: false, uncertain: this.now });
+        for (const x of this.items.values()) if (x.state === "removed" && (this.holdsText(this.onDisk(), x.id) || this.shared[QOP]?.length)) x.state = "gone";
         const kept = Object.values(this.onDisk()).flatMap((e) => [...e.items, e.inFlightItem].filter(Boolean));
         for (const x of kept) if (known(x)) known(x).wait = Boolean(x.wait);
         if (kind === "reload") for (const o of this.shared[QOP] ?? []) if (o.kind === "wait") { const x = kept.find((y) => y.id === o.itemId); if (x && known(x)) known(x).wait = o.on; }
@@ -322,7 +328,7 @@ class World {
       case "again": case "skip": case "forget": {
         const list = this.app.worktrees.store.runs, wt = list[Math.floor(b * list.length)], r = wt && this.runs.get(wt.path);
         if (!r) return;
-        if (kind === "again") r.again = (r.again ?? 0) + 1;
+        if (kind === "again") r.again = (r.again ?? 0) + 1; if (kind === "again" && r.task) { const k = this.items.get(r.task); if (k) k.asked = this.now; }
         if (kind === "skip") { r.skip = true; if (wt.error) r.again = (r.again ?? 0) + 1; }
         if (kind === "forget") { if (!wt.error && wt.step !== "done") return; r.state = "forgotten"; }
         return send({ kind: "worktree", act: kind, id: wt.id });
@@ -383,7 +389,7 @@ class World {
     if (this.limits) await this.to(this.now + 500000); // the next look, the reset, and the look after it
     await this.to(this.now + 20000 + this.items.size * 14000);
     for (const [addr, e] of Object.entries(this.store())) must(!e.inFlight && !e.items.length, `the queue of ${addr} never empties: ${JSON.stringify({ inFlight: e.inFlight, items: e.items.length, paused: e.paused, why: e.lastError ?? e.waiting, status: e.lastStatus })}`);
-    for (const x of this.items.values()) if (["queued", "back"].includes(x.state)) must(x.got, `the prompt ${x.id} (${x.state}) never went out`);
+    for (const x of this.items.values()) if (["queued", "back"].includes(x.state)) { must(x.got, `the prompt ${x.id} (${x.state}) never went out`); must(x.got === 1 || x.asked || x.uncertain, `the prompt ${x.id} went out ${x.got} times`); }
     must(!this.app.looking.size && !this.app.compactSending.size, "the controller still waits for a send that is over");
     must(!this.app.unsaved.size && !this.shared["agent-orchestrator.files"]?.["queues-unsaved"], "the disk works again, and the app still says that it does not");
     assert.deepEqual(Object.keys(this.onDisk()).filter((a) => this.onDisk()[a].items.length), [], "the file still has prompts that went out");

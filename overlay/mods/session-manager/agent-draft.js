@@ -9,44 +9,46 @@ export function stripAnsiCodes(text) {
 }
 
 /**
- * Conservative heuristic for detecting unsent user draft text in known CLI TUI input boxes.
- * NOTE: Herdr Core does not expose a native `draft` field in `hc get`, so this reads the drawn input box.
- * shortcut: an agent that draws no `›`, `❯` or `>` before its input reads as empty, ask Herdr once it reports drafts.
+ * What agents write into an empty box themselves. The whole of it: a person's text can begin like that.
+ * Who can look at the colours (typed-screen.mjs) needs no list.
  */
-export const PLACEHOLDER_INPUT_RE = /^(?:ask\s+codex|ask\s+anything|ask\s+claude|type\s+a\s+message|send\s+a\s+message|try\s+"|enter\s+a\s+prompt|write\s+a\s+message|message\s+|what\s+would\s+you\s+like|\?\s+for\s+shortcuts|for\s+agents|\/\s+for\s+commands|press\s+|(?:auto|plan|normal|accept[- ]edits?)\s+mode:)|\(shift\+tab\s+to\s+cycle\)$/i;
+export const PLACEHOLDER_INPUT_RE = /^(?:ask codex to do anything|ask (?:codex|claude|anything)|(?:type|send|write|enter) (?:a|your) (?:message|prompt)(?: or @path\/to\/file)?|what would you like to (?:do|build|work on)(?: today| next)?|try "[^"]*"|\? for shortcuts|for agents|\/ for commands|(?:auto|plan|normal|accept[- ]edits?) mode:.*\(shift\+tab to cycle\))(?:\.{3}|…|\?)?(?: (?:"[^"]*"|\([^)]*\)))?$/i;
 
-export function detectUnsentDraftHeuristic(agent, screenText = "") {
-  const clean = stripAnsiCodes(screenText || "");
-  if (!clean) return { hasDraft: false, sample: "" };
-  const lines = clean.split("\n").slice(-60);
+const EDGE = /^\s*[╭╰┌└]?[─━═▀▄]{3}/;
+
+/**
+ * The text in the input box at the bottom of a screen, null when it shows no box. Never what was sent before (`> /compact`).
+ * NOTE: Herdr Core does not expose a native `draft` field in `hc get`, so this reads the drawn input box.
+ * shortcut: an agent that draws no `›`, `❯` or `>` before its input has no box here, ask Herdr once it reports drafts.
+ */
+export function boxText(screen) {
+  const lines = stripAnsiCodes(screen).split("\n").slice(-60).map((line) => line.trim());
   for (let i = lines.length - 1; i >= 0; i--) {
-    const raw = lines[i].trim();
-    if (!raw) continue;
-    // Match the bottom-most active CLI prompt line (`›`, `❯`, `>`).
-    // If that active input box is empty (or placeholder), STOP immediately so we never
-    // walk upward into historical sent messages (e.g. `> /compact`) in scrollback!
-    const m = /^(?:›|❯|>)(?:\s*(.*))?$/.exec(raw);
-    if (!m) continue;
-    let body = (m[1] || "").trim();
-    // Strip trailing right-aligned UI hints if any
-    body = body.replace(/\s{4,}(?:tab|esc|enter|ctrl|shift|\?).*$/i, "").trim();
-    // Ignore shell prompts (`user@host ... >`)
-    if (/^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+/.test(body)) continue;
-    if (body.length < 2 && !/[\p{L}\p{N}]/u.test(body)) return { hasDraft: false, sample: "" };
-    if (PLACEHOLDER_INPUT_RE.test(body)) return { hasDraft: false, sample: "" };
-    return { hasDraft: true, sample: body.slice(0, 60) };
+    if (!/^[›❯>]/.test(lines[i])) continue;
+    // Without right-aligned hints, and without the cursor an agent draws.
+    const first = lines[i].slice(1).replace(/\s{4,}(?:tab|esc|enter|ctrl|shift|\?).*$/i, "").replace(/[█▉▊▋▌▍▎▏▐▮▯]/g, "").trim();
+    if (/^[\w.-]+@[\w.-]+.*[>$#%]$/.test(first)) continue; // a shell's prompt (`user@host ... >`)
+    if (first) return first;
+    // The person may have begun with an empty line. A box with no edges ends at the next one, and hints can follow.
+    const rest = lines.slice(i + 1), end = rest.findIndex((line) => (EDGE.test(lines[i - 1] ?? "") ? EDGE.test(line) : !line || EDGE.test(line)));
+    return rest.slice(0, end < 0 ? rest.length : end).join("\n").trim();
   }
-  return { hasDraft: false, sample: "" };
+  return null;
+}
+
+export function detectUnsentDraftHeuristic(_agent, screenText = "") {
+  const text = boxText(screenText), hasDraft = Boolean(text) && !PLACEHOLDER_INPUT_RE.test(text);
+  return { hasDraft, sample: hasDraft ? text.slice(0, 60) : "" };
 }
 
 // Why an agent must not be stopped without asking: "draft", "unread" (its screen could not be read, so nobody
 // knows), or "" when its input box is empty. `hc` is Herdr's own, `sleep` the view's.
-export async function draftState(hc, address, sleep) {
+export async function draftState(hc, address, sleep, holds = (screen) => detectUnsentDraftHeuristic("", screen).hasDraft) {
   const r = await Promise.race([
     hc(["read", address]).catch(() => null),
     sleep(String(address).includes("/") ? 10000 : 4000).then(() => null),
   ]);
   const screen = r?.code === 0 ? String(r.stdout ?? "") : "";
   if (!screen.trim()) return "unread";
-  return detectUnsentDraftHeuristic("", screen).hasDraft ? "draft" : "";
+  return holds(screen) ? "draft" : "";
 }

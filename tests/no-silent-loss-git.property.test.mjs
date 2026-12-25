@@ -621,7 +621,7 @@ test("NLG10: a pull request goes to an agent, never into a shell, and the person
         assert.equal(W.notes.length, 1, what);
         if (to) { assert.match(W.typed[0][1], /#7 \(Fix \$\(touch pwned\)\)/); assert.match(W.notes[0].title, /成功/); continue; }
         assert.equal(W.notes[0].level, "error", what);
-        assert.match(W.notes[0].body, /没有发送.*请先.*(Agent|它)/, `${what}: says what to do`);
+        assert.match(W.notes[0].body, /没有发[送出].*请先.*(Agent|它)/, `${what}: says what to do`);
         assert.ok(W.notes[0].body.length <= 30, "the toast cuts it off after one line");
         assert.doesNotMatch(W.notes[0].body, /[{}]/, "in words");
       }

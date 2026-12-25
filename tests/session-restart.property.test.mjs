@@ -146,6 +146,12 @@ test("SR2: 3-tier preflight & full safety matrix (Tier A/B/C, Working/Blocked/Ru
   // Unsent draft heuristic -> elevates Idle to confirm, ignores known placeholders!
   assert.equal(detectUnsentDraftHeuristic("codex", "› Ask Codex to do anything").hasDraft, false);
   assert.equal(detectUnsentDraftHeuristic("codex", "› please refactor auth middleware now").hasDraft, true);
+  // What a person writes can begin like a hint, or with an empty line. What an agent draws in an empty box is the whole of it.
+  const box = (text) => `> sent before\n────────\n❯ ${text}\n────────\n  ? for shortcuts`;
+  for (const text of ["message the team first", "press on with it", "ask claude to wait", "normal mode: explain", "/", "\n  the second line", "me@example.com wrote", 'try "npm test" and see']) assert.equal(detectUnsentDraftHeuristic("", box(text)).hasDraft, true, text);
+  for (const text of ["", "█", 'Try "fix lint errors"', "Type your message or @path/to/file", "Ask anything... \"Fix a TODO\"", "? for shortcuts"]) assert.equal(detectUnsentDraftHeuristic("", box(text)).hasDraft, false, text);
+  assert.equal(detectUnsentDraftHeuristic("", "› \n  the second line\n\n  gpt-5 · ~/x").hasDraft, true, "a box without edges");
+  assert.equal(detectUnsentDraftHeuristic("", "› \n\n  gpt-5 · ~/x").hasDraft, false);
   const withDraft = classifyRestartPreflight({ termInfo: baseShellAgy, screenText: "› please refactor auth middleware now" });
   assert.equal(withDraft.needsConfirm, true);
   assert.match(withDraft.confirmReason, /草稿/);

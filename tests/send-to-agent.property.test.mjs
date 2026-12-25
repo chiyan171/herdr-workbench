@@ -32,7 +32,7 @@ const herdr = `const W = globalThis.__sendToAgent;
   export const readTextFile = async (p) => W.files.get(p) ?? null, writeTextFile = async () => {}, listFolder = async () => [];`;
 const files = `const W = globalThis.__sendToAgent, no = async () => { throw new Error("ENOENT"); };
   export const readFile = async (p) => W.files.get(p) ?? no(), stat = no, readdir = no, access = no, exists = async (p) => W.files.has(p);
-  export const unlink = no, writeFile = no, mkdir = no, rename = no, rm = no, rmdir = no, lstat = no, copyFile = no;
+  export const unlink = async (p) => { W.files.delete(p); }, writeFile = async (p, text) => { W.files.set(p, text); W.wrote.set(p, text); }, mkdir = async () => {}, rename = no, rm = no, rmdir = no, lstat = no, copyFile = no;
   export default { readFile, stat, readdir, access, exists, unlink, writeFile, mkdir, rename, rm };`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 const FAKES = { "gpui-kit": kit, "gpui-base": kit, herdr, "fs/promises": files };
@@ -47,7 +47,7 @@ const cx = {
   write_to_clipboard: (text) => { W.clipboard = text; },
 };
 beforeEach(() => {
-  Object.assign(W, { platform: "macos", props: {}, spaces: [], panes: [], terminals: [], focused: null, shared: new Map(), files: new Map(), did: [], notes: [], clipboard: "the person's own", exec: async () => ({ code: 0, stdout: "", stderr: "" }) });
+  Object.assign(W, { platform: "macos", props: {}, spaces: [], panes: [], terminals: [], focused: null, shared: new Map(), files: new Map(), wrote: new Map(), did: [], notes: [], clipboard: "the person's own", exec: async () => ({ code: 0, stdout: "", stderr: "" }) });
 });
 
 const { default: BrowserAnnotator } = await import("../overlay/mods/browser-annotator/main.js");
@@ -111,7 +111,7 @@ function dialog() {
   view.render(cx);
   return view.notes;
 }
-const sends = () => W.did.filter(([what, , args]) => what === "exec" && args[0]?.endsWith("agent-send.mjs")).map(([, , args]) => ({ to: args[4], text: args[5] }));
+const sends = () => W.did.filter(([what, , args]) => what === "exec" && args[0]?.endsWith("agent-send.mjs")).map(([, , args]) => ({ to: args[4], text: args[5] === "--file" ? W.wrote.get(args[6]) : args[5] }));
 const PAGE = { kind: "pages", page: 2, pages: 3, path: "/cache/p2.png", pdf: "/cache/a.pdf" };
 const ASK = {
   editor: (on) => new FileEditor().docViewAct({ path: "/w/doc/a.pdf", name: "a.pdf", on, dv: { preview: PAGE } }, "agent", cx),
@@ -144,7 +144,7 @@ for (const [from, ask] of Object.entries(ASK)) {
     const [sent, ...more] = sends();
     assert.deepEqual([sent.to, more], ["t2", []]);
     assert.match(sent.text, /a\.pdf — page 2 of 3\nfile: \/w\/doc\/a\.pdf[^]*picture: \/cache\/p2\.png[^]*\n\nWhat is on this page\?$/);
-    assert.ok(sent.text.includes("text:\nthe words[201~ of page 2"), "an escape sequence in the document can't end the paste");
+    assert.ok(sent.text.includes("text:\nthe words\x1b[201~ of page 2"), "agent-send.mjs takes out what could end the paste");
     assert.equal(W.clipboard, "the person's own");
     assert.deepEqual(W.did.filter(([what, name]) => what === "run" && name === "terminal.paste"), []);
     assert.deepEqual(W.did.at(-1), ["close", "ov"]);
@@ -203,6 +203,7 @@ test("the selected lines go to the agent with their place, and say when they are
 
   const long = await sent(0, 40000, { text: "x".repeat(40000) });
   assert.ok(long.text.length < 12400 && /\ncut: /.test(long.text) && /太长/.test(long.detail));
+  assert.ok(W.wrote.size === 1 && !W.files.has([...W.wrote.keys()][0]), "a long text goes through a file, and the file goes");
 });
 
 test("without an agent or a text, the editor says so and opens nothing", () => {

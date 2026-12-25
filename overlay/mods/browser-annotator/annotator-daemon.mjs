@@ -267,13 +267,15 @@ async function dispatchToAgent(terminal, prompt, screenshotPath) {
     ? prompt.replace(screenshotPath, finalScreenshot)
     : prompt;
   // A shell would run the prompt line by line, page text included. agent-send.mjs looks who is there: `herdr-app ls` still
-  // calls a terminal by the name of an agent that has quit.
-  const r = await runTool(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "10000", "idle,done,working", tm, finalPrompt], 20000);
+  // calls a terminal by the name of an agent that has quit. It takes the text from a file: page text has no limit, a command line has.
+  const file = path.join(os.tmpdir(), `herdr-annot-${crypto.randomUUID()}.txt`);
+  fs.writeFileSync(file, finalPrompt, { mode: 0o600, flag: "wx" });
+  const r = await runTool(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "10000", "idle,done,working", tm, "--file", file], 25000);
+  fs.rmSync(file, { force: true });
   if (r.ok) return { terminal: tm, screenshotPath: finalScreenshot };
-  const { said } = r;
-  if (said.includes("status_mismatch")) throw new Error(`没有发送。终端 ${tm} 里没有正在运行的 Agent，或它在等确认`);
-  if (said.includes("agent_left")) throw new Error(`终端 ${tm} 里的 Agent 在发送时退出了，请先看它有没有收到`);
-  throw new Error(said);
+  let error;
+  try { ({ error } = JSON.parse(r.said)); } catch {}
+  throw new Error(`终端 ${tm}：${error?.said ?? `发送出错，不确定 Agent 有没有收到，请先看它（${r.said}）`}`);
 }
 
 function readJsonBody(req) {

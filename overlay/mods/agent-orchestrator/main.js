@@ -13,7 +13,7 @@ import {
   openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
-import { detectUnsentDraftHeuristic, draftState } from "./agent-draft.js";
+import { boxText, draftState } from "./agent-draft.js";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, isWholeProfilesStore, joinArgs, loadProfilesStore,
@@ -36,6 +36,7 @@ import {
   branchEnds, buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
   evaluateWorktreeCleanup, mainCheckout, parseWorktreeInspectOutput, slugifyBranch,
 } from "./worktree-core.js";
+import { sendToAgent } from "./send-to-agent.js";
 import { snapshot } from "./snapshot.js";
 import { limitKind, readLimits } from "./usage-limit.js";
 import { SH_WORKTREES, STEPS, WorktreeRuns, isWholeWorktreeStore, parseWorktrees, setupKey } from "./worktree-runs.js";
@@ -171,32 +172,31 @@ function dialogSize(mode) {
 // waits for text the person starts meanwhile. 60s after their last key it types behind that text and sends both
 // (`draft_wait`). A send that is cut off before then is dropped by the core.
 const HC_SEND_TIMEOUT_MS = 55000;
-const UNSENT = { draft: "输入框里还有没发送的内容", unread: "没能读到它的屏幕", away: "终端里没有空闲的 Agent（已退出、正忙或在等确认）" };
-const unsent = (why) => ({ code: 1, stdout: "", stderr: `${UNSENT[why]}，没有发出`, held: true, away: why === "away" });
+const LATER = { draft: "发出或清空后会自动投递", unread: "读到后会自动投递", away: "Agent 就绪后会自动投递" };
 
-/** draftState(), but the grey text an agent puts into an empty box itself is no draft. */
-async function unsentText(addr, cx) {
-  const why = await draftState(hc, addr, (ms) => cx.sleep(ms));
-  if (why !== "draft") return why;
+/** What keeps a text out of the agent's box now: { why, said }, or null. The grey text an agent puts into an empty box itself is no draft. */
+async function inTheWay(addr, cx) {
+  const why = await draftState(hc, addr, (ms) => cx.sleep(ms), boxText);
+  if (!why) return null;
+  if (why === "unread") return { why, said: "没能读到它的屏幕" };
   const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
   const r = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/typed-screen.mjs`, (await findToolBin("hc", at)) || "hc", addr], { timeout: 12000 }).catch(() => null);
-  const sawBox = r?.code === 0 && /^\s*[›❯>]/m.test(r.stdout);
-  return sawBox && !detectUnsentDraftHeuristic("", r.stdout).hasDraft ? "" : why;
+  if (r?.code === 0 && boxText(r.stdout) === "") return null;
+  // What stands at the prompt of a shell or of python is no draft: nobody will send it.
+  const { kind, said } = await sendToAgent(MOD, addr, null, { states: "idle,done,working,blocked,error,none", ms: 10000 });
+  return kind === "status_mismatch" ? { why: "away", said } : { why, said: "输入框里还有没发送的内容" };
 }
 
 /** Tells apart two terminals that had the same address one after the other. */
 const madeAt = (addr) => (terminals() ?? []).find((t) => t.address === addr)?.created_ms;
 
+/** `held`: it was certainly not sent and can go out later. `away`: because no agent is there that could take it now. */
 async function hcSendClean(addr, text, cx, states = "idle,done,none") {
-  const made = madeAt(addr), why = await unsentText(addr, cx);
-  if (why) return unsent(why);
-  if (madeAt(addr) !== made) return unsent("away");
-  const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
-  const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", String(HC_SEND_TIMEOUT_MS), states, addr, text], { timeout: HC_SEND_TIMEOUT_MS + 10000 });
-  if (res.code === 0) return res;
-  if (res.stderr.includes("status_mismatch")) return unsent("away");
-  if (res.stderr.includes("agent_left")) return { ...res, stderr: "Agent 在发送时退出了，不确定它有没有收到，请先看它" };
-  return res.stderr.includes('"timeout"') ? { ...res, stderr: `${HC_SEND_TIMEOUT_MS / 1000} 秒内没有发完，已停下，请先看它`, cut: true } : res;
+  const made = madeAt(addr), first = await inTheWay(addr, cx);
+  if (first) return { code: 1, stdout: "", stderr: first.why === "away" ? first.said : `没有发出：${first.said}`, held: true, away: first.why === "away" };
+  if (madeAt(addr) !== made) return { code: 1, stdout: "", stderr: "没有发出：这个终端已经换了一个", held: true, away: true };
+  const { ok, stdout = "", kind, said = "" } = await sendToAgent(MOD, addr, text, { states, ms: HC_SEND_TIMEOUT_MS });
+  return { code: ok ? 0 : 1, stdout, stderr: said, held: kind === "status_mismatch" || kind === "held_up", away: kind === "status_mismatch" };
 }
 
 async function hcGetJson(addr) {
@@ -610,6 +610,15 @@ export default class AgentOrchestrator extends View {
     while (this.unsaved.has("queues")) await cx.sleep(1000);
   }
 
+  /** Says once why the queue waits. The dialog goes on saying it until something is sent. */
+  sayWaiting(addr, { why, said }) {
+    const entry = this.queueStore.byTerminal[addr], waiting = `${said}。${LATER[why]}`;
+    if (!entry || entry.waiting === waiting) return;
+    entry.waiting = waiting;
+    this.publishQueues();
+    notify({ title: `Prompt Queue 等待中 · ${addr}`, body: waiting, level: "info", timeout: 4000 });
+  }
+
   /** Sends the first item, or leaves it in the queue and says why while the person has unsent text in the agent's box. */
   sendNextItem(addr, cx) {
     this.looking.add(addr);
@@ -617,16 +626,13 @@ export default class AgentOrchestrator extends View {
       try {
         const term = (terminals() ?? []).find((t) => t.address === addr);
         const kind = limitKind(term), waits = waitsIn(this.queueStore.byTerminal[addr]), now = Date.now();
-        const [why, { stopped, windows }] = await Promise.all([unsentText(addr, cx), kind === "claude" || kind && waits.length ? readLimits(term).catch(() => ({})) : {}]);
+        const [first, { stopped, windows }] = await Promise.all([inTheWay(addr, cx), kind === "claude" || kind && waits.length ? readLimits(term).catch(() => ({})) : {}]);
         if (windows && waits.length) await this.noteReset(waits, windows, now, cx); // the one before it may have run into the next limit
         const entry = this.queueStore.byTerminal[addr];
         if (!entry || this.offerWait(addr, term, stopped, cx)) return;
-        const waiting = why ? `${UNSENT[why]}，${why === "draft" ? "发出或清空" : "读到"}后会自动投递` : "";
-        if (waiting && waiting !== entry.waiting) notify({ title: `Prompt Queue 等待中 · ${addr}`, body: waiting, level: "info", timeout: 4000 });
-        entry.waiting = waiting;
-        this.publishQueues();
-        cx.notify();
-        if (why) {
+        if (first) {
+          this.sayWaiting(addr, first);
+          cx.notify();
           await cx.sleep(4000);
           return;
         }
@@ -944,19 +950,19 @@ export default class AgentOrchestrator extends View {
         if (meant && there.created_ms && there.created_ms !== meant) throw new Error("这个终端已经不是排队时的那个");
         // WITHOUT --force, so hc rejects a blocked agent and respects draft_wait.
         const isCompact = isCompactCommandText(item.text);
-        const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx, now ? "working,idle,done,error,none" : item.wait ? "idle,done,error,none" : undefined))
-          .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e), cut: true }));
-        // It was not sent and can wait. That also goes for one that was held up, because the person typed, and then cut off, if there is no new turn.
-        // Sent into a running turn it starts none, so there nobody can tell.
-        if (sendRes.held || st !== "working" && sendRes.cut && await hcGetJson(addr).then((r) => JSON.parse(r.stdout).turn === info?.turn).catch(() => false)) {
-          putBack(!sendRes.away ? sendRes.stderr : isCompact && st === "working" ? "要等这一轮结束才能压缩" : "Agent 已退出，或在等你确认");
+        const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx, now ? "working,idle,done,error,none" : item.wait ? "idle,done,error,none" : undefined));
+        if (sendRes.held) {
+          putBack(sendRes.stderr);
           // Herdr may call a terminal idle for good after its agent has quit. Ask again in 10 s, or as soon as the status changes.
           const entry = this.queueStore.byTerminal[addr];
-          if (sendRes.away && entry) Object.assign(entry, { idleSince: Date.now() + 10000, waiting: `${UNSENT.away}，它回来后会自动投递` });
+          if (sendRes.away && entry) entry.idleSince = Date.now() + 10000;
+          if (sendRes.away && !now) this.sayWaiting(addr, { why: "away", said: sendRes.stderr });
           return;
         }
         if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
+        const entry = this.queueStore.byTerminal[addr];
         finishInFlight(this.queueStore, addr, true);
+        if (entry) entry.waiting = "";
         if (isCompact) cx.spawn((cx) => this.reportCompact(addr, item.text, sendRes, cx));
         notify({ title: now ? "已发送" : "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
       } catch (e) {
