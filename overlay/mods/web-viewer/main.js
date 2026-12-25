@@ -234,11 +234,12 @@ export default class WebViewer extends View {
       if (app()?.visible === false) {
         // Still flush one visible->hidden transition so daemon hides cleanly & lastSyncSig resets to hidden
         if (this.opened && !this.lastSyncSig.includes("|0|")) {
-          this.scheduleSync(cx, false, { allowBind: Boolean(this._renderedOnce) });
+          this.scheduleSync(cx, false, { allowBind: false });
         }
         return;
       }
-      this.scheduleSync(cx, false, { allowBind: Boolean(this._renderedOnce) });
+      if (!this.paneId && this._renderedOnce) cx.notify();
+      this.scheduleSync(cx, false, { allowBind: false });
       if (this.opened && this.tabId && this.lastSyncSig.includes("|1|")
         && !this.underOverlay()) {
         const now = Date.now();
@@ -685,6 +686,8 @@ export default class WebViewer extends View {
     const t = theme();
     const wasRendered = Boolean(this._renderedOnce);
     this._renderedOnce = true;
+    // Only while it is drawn is the active tab its own: of two tabs opened together, the first would take the pane of the second.
+    if (!this.paneId) this.findOwnTab(true);
     const blockingOverlay = this.underOverlay();
     if (!checking() && wasRendered && this._lastBlockingOverlay !== blockingOverlay) {
       this._lastBlockingOverlay = blockingOverlay;
