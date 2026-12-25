@@ -838,3 +838,17 @@ test("SC28: on Windows a command goes to PowerShell as it was written, and nowhe
     assert.ok(args.at(-1).endsWith(`; ${prompt}`), what);
   }
 });
+
+test("SC29: of a list in a schedule the first wrong value is shown as it was written, so that a text is told from a number", () => {
+  const SEED = 0x5c29, rnd = mulberry32(SEED), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)];
+  const time = () => `${String(int(24)).padStart(2, "0")}:${String(int(60)).padStart(2, "0")}`;
+  const lists = { times: ["时刻", time], daysOfWeek: ["星期", () => int(7)], daysOfMonth: ["日期", () => 1 + int(31)] };
+  for (let i = 0; i < 400; i++) {
+    const field = pick(Object.keys(lists)), [what, good] = lists[field], list = Array.from({ length: int(4) }, good);
+    const wrong = () => pick([String(good()) + (field === "times" ? "x" : ""), field === "times" ? int(2400) : `${1 + int(6)}`, 99, -1 - int(9), 1.5, "", "25:61", true, null, { a: int(9) }, [good()], '"', "\\"]);
+    const bad = wrong(), at = int(list.length + 1);
+    list.splice(at, 0, bad, ...(rnd() < 0.3 ? [wrong()] : []));
+    const said = validateSchedule({ mode: "times", times: ["09:00"], daysOfWeek: [1], [field]: list });
+    assert.ok(said?.startsWith(`无效${what}：${JSON.stringify(bad)}，`), `seed ${SEED}, case ${i}: ${field} ${JSON.stringify(list)}: ${said}`);
+  }
+});
