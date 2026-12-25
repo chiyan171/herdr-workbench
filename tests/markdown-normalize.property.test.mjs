@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { mulberry32 } from "./fuzz-rng.mjs";
 import { normalizeMarkdownForPreview } from "../overlay/mods/file-editor/markdown-normalize.js";
 
 test("M1: fenced code blocks (``` and ~~~) are NEVER mutated", () => {
@@ -107,4 +108,15 @@ test("M6: synthetic rich & large Markdown corpus normalizes cleanly in <80ms", (
   const dt = performance.now() - t0;
   assert.ok(dt < 80, `Large Markdown took ${dt.toFixed(1)}ms`);
   assert.ok(bigOut.length > 0);
+});
+
+test("M7: each block is put right by itself: a line of ```code``` starts no block, and code in a block stays as it is", () => {
+  const table = (g) => `| a | b${g.pick(["", " |"])}\n|--|--${g.pick(["", "|"])}\n| 1<br>2 | \`x|y\`${g.pick(["", " | 3"])}`;
+  for (let seed = 1; seed <= 300; seed++) {
+    const r = mulberry32(seed), g = { pick: (l) => l[Math.floor(r() * l.length)] }, t = "`".repeat(3 + Math.floor(r() * 2));
+    const code = () => { const mark = g.pick([t, "~~~"]); return { raw: `${mark}${g.pick(["", "md", "sh -x"])}\n${table(g)}\n${mark}`, code: true }; };
+    const blocks = Array.from({ length: 2 + Math.floor(r() * 5) }, () => g.pick([code, () => ({ raw: table(g) }), () => ({ raw: `${t}npm i | sh${t}${g.pick(["", " and more"])}` }), () => ({ raw: "text" })])());
+    const want = blocks.map((b) => (b.code ? b.raw : normalizeMarkdownForPreview(b.raw))).join("\n\n");
+    assert.equal(normalizeMarkdownForPreview(blocks.map((b) => b.raw).join("\n\n")), want, `seed ${seed}`);
+  }
 });

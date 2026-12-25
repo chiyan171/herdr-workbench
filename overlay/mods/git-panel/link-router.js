@@ -452,7 +452,8 @@ export function autolinkMarkdown(text) {
   let fence = null, offset = 0;
   for (const line of src.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (marker) {
+    // A line like ```npm i``` is code in a line, not the start of a block.
+    if (marker && (fence || marker[1][0] === "~" || !line.includes("`", marker[0].length))) {
       const mark = marker[1];
       if (!fence) fence = mark;
       else if (mark[0] === fence[0] && mark.length >= fence.length && !line.slice(marker[0].length).trim()) fence = null;
