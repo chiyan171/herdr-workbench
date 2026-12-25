@@ -517,7 +517,7 @@ async function without({ id, agents }, repo) {
   const first = await read(repo, last.parent), living = await agentsIn(repo, agents), refused = refusal(repo, turn, all, agents, living);
   const was = new Map((await changes(repo, last.tree, first.tree)).map((f) => [f.name, f])), now = await snapshot(repo);
   const there = new Map(list((await now.run(["ls-files", "-s", "-z"])).out).map((line) => { const tab = line.indexOf("\t"); return [line.slice(tab + 1), line.slice(0, line.lastIndexOf(" ", tab))]; }));
-  const names = folded(MAC || WIN ? [...there.keys()] : []), away = new Set(now.left.map(([name]) => name)), [filters, index] = await filtered(repo, now, [...was.values()]);
+  const names = folded(MAC || WIN ? [...there.keys()] : []), away = new Set(now.left.map(([name]) => name)), [filters, index] = await filtered(repo, now, [...was.values()], first.tree);
   const why = new Map(), kept = new Set(), from = new Map(), goes = new Map(), put = [], both = [], changed = `${turn.kind === "back" ? "那" : "这一轮"}之后又改过同样的地方`;
   // Whether something that does not go itself is where `name` has to be made, and what is there in place of a folder of it.
   const wall = (name) => above(name).map((dir) => dir.slice(0, -1)).find((dir) => look(repo, dir)?.isDirectory() === false && !twin(repo, goes, dir));
@@ -565,12 +565,14 @@ async function without({ id, agents }, repo) {
 }
 
 // The files that a filter makes, such as Git LFS, now or with the .gitattributes of then, and an index with the files as they were then.
-async function filtered(repo, now, files) {
-  const index = { GIT_INDEX_FILE: path.join(repo.desk, "then") }, all = new Map();
+// `tree`: all files as they were recorded. What the filter made is in there, also when its rule was taken out since.
+async function filtered(repo, now, files, tree) {
+  const index = { GIT_INDEX_FILE: path.join(repo.desk, "then") }, recorded = { GIT_INDEX_FILE: path.join(repo.desk, "recorded") }, all = new Map();
   fs.copyFileSync(now.index, index.GIT_INDEX_FILE);
   await now.run(["update-index", "-z", "--index-info"], entries(repo, files.map((f) => [f.name, f.nextMode, f.next])), [0], index);
-  for (const at of [[], ["--cached"]]) {
-    const fields = list((await now.run(["check-attr", ...at, "-z", "--stdin", "filter"], lines(files.map((f) => f.name)), [0], index)).out);
+  await now.run(["read-tree", tree], "", [0], recorded);
+  for (const [at, which] of [[[], index], [["--cached"], index], [["--cached"], recorded]]) {
+    const fields = list((await now.run(["check-attr", ...at, "-z", "--stdin", "filter"], lines(files.map((f) => f.name)), [0], which)).out);
     for (let i = 0; i + 2 < fields.length; i += 3) if (!["unspecified", "unset"].includes(fields[i + 2])) all.set(fields[i], fields[i + 2]);
   }
   return [all, index];

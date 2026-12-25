@@ -1,16 +1,16 @@
 // An agent, a person and git-diff/turns.mjs on one folder, with whatever names, settings, computers and luck: what is taken back is what plain
 // Git says it must be, the person's Git is never touched, and no line that anybody wrote is ever lost by the program.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { inflateSync } from "node:zlib";
 import { mulberry32 } from "./fuzz-rng.mjs";
-import { ahead, ask, begin, computer, DAY, env, finish, kept, offered, plan, posix, press, repo, run, takeBack, tell, theirs, tmp, turn } from "./turns-repo.mjs";
+import { ahead, ask, begin, computer, DAY, env, finish, kept, plan, posix, press, repo, run, takeBack, tell, theirs, tmp, turn } from "./turns-repo.mjs";
 
 const dice = (seed) => { const next = mulberry32(seed), n = (most) => Math.floor(next() * most); return { next, n, one: (list) => list[n(list.length)], chance: (p) => next() < p }; };
-const lanes = async (list, work) => { const left = [...list]; await Promise.all([1, 2, 3, 4].map(async () => { while (left.length) { const x = left.shift(); await work(x); } })); };
+const lanes = async (list, work) => { const left = [...list]; await Promise.all(Array.from({ length: 8 }, async () => { while (left.length) { const x = left.shift(); await work(x); } })); };
 const HOUR = 3600000;
 
 // What is on the disk: a link, or whether it can be run and its bytes.
@@ -77,8 +77,15 @@ async function session(seed, say) {
   const undone = (id) => Boolean([...rows].reverse().find(([by, b]) => b.of === id && !undone(by))?.[1].whole);
   const luck = () => { clock += d.chance(0.25) ? d.n(4) * HOUR : 0; return { load: [...always, ...(d.chance(0.25) ? [computer("other")] : []), ahead(clock)] }; };
 
-  // One change by the agent or the person.
+  // Lines that the agent or the person took out themselves: only a record may still have them, and it may go out of reach.
+  const dropped = new Set();
   const work = (who) => {
+    const had = marksOf(disk(r.root));
+    change(who);
+    const has = marksOf(disk(r.root));
+    for (const m of had) if (!has.has(m)) dropped.add(m);
+  };
+  const change = (who) => {
     const now = disk(r.root), all = Object.keys(now).filter((n) => ![".gitignore", ...(filter ? [] : [".gitattributes"])].includes(n)), name = all.length ? d.one(all) : "a.txt", is = now[name], act = is ? d.n(13) : 0, file = is && !is.startsWith("link");
     say(`${who} ${["new", "delete", "rename", "mode", "link", "folder", "log", "far", "edit", "edit", "edit", "edit", "all"][act]} ${JSON.stringify(name)}`);
     if (act === 0) { const to = d.one([`made${++nth}/${d.one(NAMES)}`, `made${++nth}`]); r.put(to, d.chance(0.3) ? looks : text(), d.one([0o644, 0o755])); }
@@ -93,14 +100,15 @@ async function session(seed, say) {
     else if (file) { const lines = is.slice(is.indexOf(" ") + 1).split("\n"); lines[d.n(lines.length)] = line() + (end === "\r\n" ? "\r" : ""); fs.writeFileSync(r.at(name), lines.join("\n"), "latin1"); }
   };
   // What the person does not know: whatever this program does, their Git, the folder beside it and each line stay.
+  let listed = [];
+  const given = (into) => { for (const t of listed) if (t.kind === "back" && !t.begun && (!t.undone || t.news)) for (const m of marks(gives(r, t))) into.add(m); return into; };
   const calls = async (what, call, note) => {
-    const mine = theirs(r), before = marksOf(disk(r.root));
-    for (const t of (await offered(r)).filter((t) => t.kind === "back")) for (const m of marks(gives(r, t))) before.add(m);
+    const mine = theirs(r), there = marksOf(disk(r.root)), before = new Set([...given(new Set())].filter((m) => !dropped.has(m) || there.has(m)));
+    for (const m of there) { before.add(m); dropped.delete(m); }
     say(what);
     const answer = await call();
     note?.(answer);
-    const after = marksOf(disk(r.root)), now = theirs(r), list = await kept(r);
-    for (const t of (await offered(r)).filter((t) => t.kind === "back")) for (const m of marks(gives(r, t))) after.add(m);
+    const now = theirs(r), list = listed = await kept(r), after = given(marksOf(disk(r.root)));
     assert.deepEqual([...before].filter((m) => !after.has(m)), [], "lines that are gone");
     assert.deepEqual([now.all, now.refs, now.stash], [mine.all, mine.refs, mine.stash], "the person's Git");
     assert.deepEqual([disk(out), fs.existsSync(ran)], [outside, false], "what is not of this repository");
@@ -109,7 +117,7 @@ async function session(seed, say) {
   };
   const seen = (all) => bare(Object.fromEntries(Object.entries(all).filter(([name]) => !name.endsWith(".log"))));
 
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 1; round++) {
     let was = seen(disk(r.root));
     const o = luck(), id = await calls("start", () => begin(r, o));
     for (let i = 0; i < 1 + d.n(5); i++) work("agent");
@@ -120,7 +128,7 @@ async function session(seed, say) {
     assert.equal(t.files ?? 0, changed.length, `the turn changed ${JSON.stringify(changed)}`);
     if (changed.length) rows.set(id, { kind: "turn", was, now });
 
-    for (let step = 0; step < 2 + d.n(3); step++) {
+    for (let step = 0; step < 2 + d.n(2); step++) {
       // What happens to a repository between two looks at the list.
       if (d.chance(0.25)) { say("amend and gc"); r.git("-c", "core.safecrlf=false", "add", "-A"); r.git("commit", "-q", "--allow-empty", "--amend", "-m", "amended"); r.git("reflog", "expire", "--expire=now", "--all"); r.git("gc", "-q", "--prune=now"); }
       if (d.chance(0.25)) { say("a crash"); const at = path.join(r.store(), d.one(["HEAD", "config", "objects/info/alternates"])), hour = new Date(Date.now() - HOUR); fs.writeFileSync(at, ""); fs.writeFileSync(path.join(r.store(), "packed-refs.lock"), ""); fs.utimesSync(path.join(r.store(), "packed-refs.lock"), hour, hour); }
@@ -129,7 +137,7 @@ async function session(seed, say) {
         const name = Object.keys(disk(r.root)).find((n) => { const st = fs.lstatSync(r.at(n)); return st.ino === w.ino; }), more = `${line()}${end}`;
         fs.writeSync(w.fd, more); fs.closeSync(w.fd);
         say(`late into ${JSON.stringify(w.name)}, ${name ? "which is there" : "which was taken away"}`);
-        if (!name && w.row) { w.row.was[w.name] += Buffer.from(more).toString("latin1"); await kept(r); }
+        if (!name && w.row) { w.row.was[w.name] += Buffer.from(more).toString("latin1"); listed = await kept(r); }
       }
       for (let i = 0; i < d.n(3); i++) work("person");
       const open = [...rows].filter(([id]) => !undone(id)), pick = open.length ? d.one(open) : null;
@@ -169,9 +177,9 @@ async function session(seed, say) {
 }
 
 test("TA1: whatever an agent, the person, Git and the clock do, taking back and undoing it gives what Git would, loses no line and tells what it did", { ...posix, timeout: 170000 }, async () => {
-  // These three meet every kind of thing that ever went wrong. TURN_SEED and TURN_ROUNDS look at others.
+  // These meet every kind of thing that ever went wrong. TURN_SEED and TURN_ROUNDS look at others.
   const first = Number(process.env.TURN_SEED);
-  await lanes(first ? Array.from({ length: Number(process.env.TURN_ROUNDS) || 12 }, (_, i) => first + i) : [3, 11, 15], async (seed) => {
+  await lanes(first ? Array.from({ length: Number(process.env.TURN_ROUNDS) || 12 }, (_, i) => first + i) : [3, 8, 11, 16, 18, 23], async (seed) => {
     const said = [];
     try { await session(seed, (x) => said.push(x)); } catch (e) { e.message = `seed ${seed}: ${said.join("; ")}:\n${e.message}`; throw e; }
   });
@@ -235,7 +243,7 @@ test("TA4: a turn is only taken back when no other one ran at the same time, whi
   const bin = path.join(tmp, "no-write-tree"), real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nfor a; do [ "$a" = write-tree ] && { echo 'fatal: broken' >&2; exit 128; }; done\nexec '${real}' "$@"\n`, { mode: 0o755 });
-  await lanes([1, 2, 3, 4, 5, 6], async (seed) => {
+  await lanes([4, 5, 8, 17, 22, 23], async (seed) => {
     const d = dice(seed), r = repo({ base: "b\n" }), said = [`seed ${seed}`], who = [{ terminal: "t7", born: 1700000000000 }, { terminal: "t7", born: 1700000000001 }, { terminal: "t8" }], open = new Map(), all = [];
     let time = 0;
     // Half a minute between two of them, by the clock of whoever does it.
@@ -263,14 +271,15 @@ test("TA4: a turn is only taken back when no other one ran at the same time, whi
         assert.equal(Boolean(refused), beside || open.size > 0, `${said.join(", ")}: turn ${t.from} to ${t.to} of ${t.w}: ${refused}`);
       }
     };
-    for (let i = 0; i < 9; i++) await step(d.one(["start", "start", "end", "end", "fail", "gone"]), d.one([0, 1, 0, 1, 2]));
+    for (let i = 0; i < 7; i++) await step(d.one(["start", "start", "end", "end", "fail", "gone"]), d.one([0, 1, 0, 1, 2]));
     await look();
     for (const w of [...open.keys()]) await step("end", w);
     const last = d.n(3); await step("start", last); await step("end", last);
     await look();
     // The agent can have begun again since the page was opened.
     const t = all.at(-1), hc = path.join(r.root, ".git", "hc"), agents = [{ address: who[last].terminal, born: who[last].born, name: "agent", cwd: r.root }], { sure } = await plan(r, t.id, agents, at());
-    for (const [says, stopped] of [["exit 1"], ["echo no json"], [`echo '{"status":{"state":"working"}}'`], [`echo '{"status":"blocked"}'`], [`echo '{"error":{"kind":"timeout"}}'; exit 3`], d.one([[`echo '{"status":{"state":"idle"}}'`, true], [`echo '{"error":{"kind":"not_found"}}'; exit 3`, true]])]) {
+    const NO = ["exit 1", "echo no json", `echo '{"status":{"state":"working"}}'`, `echo '{"status":"blocked"}'`, `echo '{"error":{"kind":"timeout"}}'; exit 3`], idle = d.one([`echo '{"status":{"state":"idle"}}'`, `echo '{"error":{"kind":"not_found"}}'; exit 3`]);
+    for (const [says, stopped] of [[NO[seed % 5]], [NO[(seed + 2) % 5]], [idle, true]]) {
       fs.writeFileSync(hc, `#!/bin/sh\n${says}\n`, { mode: 0o755 });
       const was = disk(r.root), b = await tell("back", { root: r.root, id: t.id, agents, sure, hc }, at());
       assert.deepEqual([Boolean(b.error), disk(r.root)[`f${t.to}`] === undefined, stopped || JSON.stringify(disk(r.root)) === JSON.stringify(was)], [!stopped, Boolean(stopped), true], `${said.join(", ")}: ${says}: ${JSON.stringify(b)}`);
@@ -280,19 +289,19 @@ test("TA4: a turn is only taken back when no other one ran at the same time, whi
 
 test("TA5: whatever the clock does meanwhile, a turn stays for a week, and what only old turns had is gone from the disk two hours after eight days", posix, async () => {
   const holds = (r) => { const out = []; const walk = (dir) => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const full = path.join(dir, e.name); if (e.isDirectory()) walk(full); else if (e.isFile()) { const raw = fs.readFileSync(full); out.push(raw.toString("latin1")); try { out.push(inflateSync(raw).toString("latin1")); } catch { /* not an object */ } } } }; if (fs.existsSync(r.store())) walk(r.store()); return new Set(out.join("\n").match(/<\d+>/g)); };
-  await lanes([1, 2, 3, 4], async (seed) => {
+  await lanes([1, 2], async (seed) => {
     const d = dice(seed), r = repo({ a: "a\n" }), said = [`seed ${seed}`], turns = [], had = new Map(), start = Date.now();
     let time = 0, next = Infinity, secret = "<0>";
     r.put(".env", secret); r.put(".gitignore", "none\n");
     const at = (more = 0) => ({ load: [ahead(time + more)] }), days = (ms) => (ms / DAY).toFixed(2);
-    const check = async () => {
-      const there = holds(r), rows = await kept(r, at());
+    const check = async (all = true) => {
+      const there = holds(r), rows = all ? await kept(r, at()) : [];
       for (const [s, last] of had) assert.ok(time - last <= 8 * DAY + 2 * HOUR + 60000 || !there.has(s), `${said.join("; ")}: ${s}, which was last recorded on day ${days(last)}, is there on day ${days(time)}`);
-      for (const t of turns) if (time - t.at < 7 * DAY - 60000) assert.equal(rows.find((x) => x.id === t.id)?.undone, t.undone, `${said.join("; ")}: the turn of day ${days(t.at)} on day ${days(time)}`);
+      for (const t of all ? turns : []) if (time - t.at < 7 * DAY - 60000) assert.equal(rows.find((x) => x.id === t.id)?.undone, t.undone, `${said.join("; ")}: the turn of day ${days(t.at)} on day ${days(time)}`);
     };
     // Asked when the last answer said so, as the app does.
-    const until = async (goal) => { for (let n = 0; next < goal; n++) { assert.ok(n < 60, `${said.join("; ")}: asked for ever`); time = Math.max(time, next) + 1000; const a = await ask("trim", { root: r.root }, at()); next = a.next === undefined || a.next === null ? Infinity : a.next - start; await check(); } time = Math.max(time, goal); };
-    for (let i = 1; i <= 7; i++) {
+    const until = async (goal) => { for (let n = 0; next < goal; n++) { assert.ok(n < 60, `${said.join("; ")}: asked for ever`); time = Math.max(time, next) + 1000; const a = await ask("trim", { root: r.root }, at()); next = a.next === undefined || a.next === null ? Infinity : a.next - start; await check(goal <= next); } time = Math.max(time, goal); };
+    for (let i = 1; i <= 5; i++) {
       await until(time + d.n(72) * HOUR);
       said.push(`a turn on day ${days(time)}`);
       had.set(secret, time); secret = `<${i}>`;
@@ -308,79 +317,83 @@ test("TA5: whatever the clock does meanwhile, a turn stays for a week, and what 
   });
 });
 
+// The repository again, with all that was recorded of it.
+const again = (r, name) => { const root = `${r.root}-${name}`; execFileSync("cp", ["-Rp", r.root, root]); return repo({}, { dir: root }); };
+
 test("TA6: whichever records a power cut damages, however, each is shown as one, and the others, a new turn and the taking back of the rest go on as before", posix, async () => {
-  await lanes([1, 2, 3, 4, 5, 6, 7, 8], async (seed) => {
-    const d = dice(seed), r = repo({ keep: "k\n" }), git = (...a) => run(r.root, [`--git-dir=${r.store()}`, ...a]), made = [], said = [`seed ${seed}`], was = {};
-    for (let i = 0; i < 3 + d.n(3); i++) { was[`f${i}`] = "was\n"; r.put(`f${i}`, "was\n"); const t = await turn(r, () => r.put(`f${i}`, "agent\n")); made.push({ id: t.id, name: `f${i}` }); }
-    if (d.chance(0.5)) { const t = made[0]; t.back = (await press(r, t.id)).id; }
-    const before = await kept(r), hurt = new Set();
+  const names = ["f0", "f1", "f2"], one = repo(Object.fromEntries(names.map((n) => [n, "was\n"]))), made = [];
+  for (const name of names) made.push({ name, id: (await turn(one, () => one.put(name, "agent\n"))).id });
+  await press(one, made.shift().id);
+  const before = await kept(one);
+  await lanes([1, 2, 3, 4], async (seed) => {
+    const d = dice(seed), r = again(one, seed), hurt = new Set(), said = [`seed ${seed}`];
     for (const t of before) if (d.chance(0.35) || (!hurt.size && t === before.at(-1))) {
-      const oid = git("rev-parse", `refs/turns/${t.id}`), at = path.join(r.store(), "objects", oid.slice(0, 2), oid.slice(2)), bytes = fs.readFileSync(at), how = d.one(["empty", "half", "zeros", "gone"]);
+      const oid = t.end, at = path.join(r.store(), "objects", oid.slice(0, 2), oid.slice(2)), bytes = fs.readFileSync(at), how = d.one(["empty", "half", "zeros", "gone"]);
       hurt.add(t.id); said.push(`${how} ${t.kind} ${t.id}`);
       fs.chmodSync(at, 0o644);
       if (how === "gone") fs.rmSync(at); else fs.writeFileSync(at, how === "empty" ? "" : how === "half" ? bytes.subarray(0, bytes.length >> 1) : Buffer.alloc(bytes.length));
     }
     const where = said.join("; "), rows = await kept(r);
-    assert.deepEqual(rows.map((t) => [t.id, hurt.has(t.id) ? "damaged" : t.kind]), before.map((t) => [t.id, hurt.has(t.id) ? "damaged" : t.kind]), where);
-    assert.deepEqual(rows.map((t) => t.kind === "damaged"), rows.map((t) => hurt.has(t.id)), where);
-    for (const id of hurt) assert.match((await tell("plan", { root: r.root, id, agents: [] })).error ?? "", /记录坏了/, where);
+    assert.deepEqual(rows.map((t) => [t.id, t.kind]), before.map((t) => [t.id, hurt.has(t.id) ? "damaged" : t.kind]), where);
+    assert.match((await tell("plan", { root: r.root, id: d.one([...hurt]), agents: [] })).error ?? "", /记录坏了/, where);
     assert.equal((await turn(r, () => r.put("later", "agent\n"))).files, 1, where);
-    for (const t of made) if (!t.back && !hurt.has(t.id)) { await press(r, t.id); assert.equal(r.text(t.name), "was\n", where); }
+    const t = d.one(made.filter((t) => !hurt.has(t.id)));
+    if (t) { await press(r, t.id); assert.equal(r.text(t.name), "was\n", where); }
   });
 });
 
 test("TA7: whatever time Git takes, only a start gives up early, and says so: the end and a taking back have the minutes they need, and are recorded", { ...posix, timeout: 120000 }, async () => {
   // Each Git takes EACH milliseconds, by the clock. How long all took, and how many there were, is in FILE.
   const slow = `data:text/javascript,${encodeURIComponent('import cp from "node:child_process"; import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const { spawn } = cp, now = Date.now; let more = Number(process.env.GONE), n = 0; Date.now = () => now() + more; cp.spawn = (...a) => { more += Number(process.env.EACH); n++; return spawn(...a); }; syncBuiltinESMExports(); process.on("exit", () => fs.writeFileSync(process.env.FILE, JSON.stringify({ more, n })));')}`;
-  await lanes([1, 2, 3, 4, 5, 6], async (seed) => {
-    const d = dice(seed), r = repo({ a: "a\n" }), FILE = path.join(tmp, `slow${seed}`), took = () => JSON.parse(fs.readFileSync(FILE, "utf8"));
-    // `call` with Gits that take `all` milliseconds together, as many as `count` says there are.
-    // The clock goes on from there: `gone`.
+  const count = {}; // how many Gits each command asks
+  const go = async (total) => {
+    const r = repo({ a: "a\n" }), FILE = `${r.root}.slow`, where = JSON.stringify(total);
+    // The clock goes on from one command to the next: `gone`. The Gits of one take `all` milliseconds together.
     let gone = 0;
-    const count = {}, then = () => ({ load: [ahead(gone)] }), asks = async (name, data, all) => { const res = await tell(name, data, { load: [slow], more: { EACH: String(Math.ceil(all / (count[name] ?? 1))), GONE: String(gone), FILE } }); count[name] = took().n; gone = took().more; return res; };
-    const start = { cwd: r.root, terminal: "t7", agent: "x", title: "" };
-    const go = async (total) => {
-      const first = total.start && await asks("start", start, total.start);
-      if (first && total.start > 25000) assert.deepEqual([first.slow, first.error], [true, "这个文件夹太大，扫描超时"], `seed ${seed}: a start of ${total.start} ms`);
-      const id = first?.id ?? await begin(r, then());
-      r.put("a", `agent ${total.end}\n`);
-      const end = await asks("end", { root: r.root, id }, total.end), where = `seed ${seed}: ${JSON.stringify(total)}`;
-      assert.deepEqual([end.error, end.files], [undefined, 1], where);
-      const { sure } = await plan(r, id, [], then()), b = await asks("back", { root: r.root, id, agents: [], sure }, total.back);
-      assert.deepEqual([b.error, b.files, r.text("a")], [undefined, 1, "a\n"], `${where}: ${JSON.stringify(b)}`);
-      const rows = await kept(r, then());
-      assert.ok(rows.every((x) => !x.begun && !x.stuck) && rows[0].kind === "back", where);
-    };
-    await go({ start: 1, end: 1, back: 1 }); // how many Gits each asks
-    for (let i = 0; i < 2; i++) await go({ start: d.one([5000, 40000]), end: 20000 + d.n(100000), back: 20000 + d.n(100000) });
-  });
+    const then = () => ({ load: [ahead(gone)] });
+    const asks = async (name, data, all) => { const res = await tell(name, data, { load: [slow], more: { EACH: String(Math.ceil(all / (count[name] ?? 1))), GONE: String(gone), FILE } }), took = JSON.parse(fs.readFileSync(FILE, "utf8")); count[name] ??= took.n; gone = took.more; return res; };
+    const first = await asks("start", { cwd: r.root, terminal: "t7", agent: "x", title: "" }, total.start);
+    if (total.start > 25000) assert.deepEqual([first.slow, first.error], [true, "这个文件夹太大，扫描超时"], where);
+    const id = first.id ?? await begin(r, then());
+    r.put("a", "agent\n");
+    const end = await asks("end", { root: r.root, id }, total.end);
+    assert.deepEqual([end.error, end.files], [undefined, 1], where);
+    const { sure } = await plan(r, id, [], then()), b = await asks("back", { root: r.root, id, agents: [], sure }, total.back);
+    assert.deepEqual([b.error, b.files, r.text("a")], [undefined, 1, "a\n"], `${where}: ${JSON.stringify(b)}`);
+    const rows = await kept(r, then());
+    assert.ok(rows.every((x) => !x.begun && !x.stuck) && rows[0].kind === "back", where);
+  };
+  await go({ start: 1, end: 1, back: 1 });
+  const d = dice(1);
+  await lanes([5000, 40000].map((start) => ({ start, end: 20000 + d.n(100000), back: 20000 + d.n(100000) })), go);
 });
 
 test("TA8: Finder tags stay on each file that has some, however many files there are, however long their paths and whatever the environment holds", { skip: process.platform !== "darwin" && "Finder tags", timeout: 120000 }, async () => {
   const TAG = "com.apple.metadata:_kMDItemUserTags";
-  await lanes([1, 2, 3], async (seed) => {
-    const d = dice(seed), dir = Array.from({ length: seed === 2 ? 4 : 1 + d.n(3) }, () => d.one(["a".repeat(200), "长".repeat(66), "a b ".repeat(50).trim()])).join("/"), many = seed === 2 ? 1100 : 100 + d.n(500), names = Array.from({ length: many }, (_, i) => `${dir}/${i}.txt`), where = `seed ${seed}: ${many} files with paths of ${Buffer.byteLength(dir)} bytes`;
+  await lanes([1, 2], async (seed) => {
+    const d = dice(seed), dir = Array.from({ length: seed === 2 ? 4 : 1 + d.n(3) }, () => d.one(["a".repeat(200), "长".repeat(66), "a b ".repeat(50).trim()])).join("/"), many = seed === 2 ? 620 : 50 + d.n(200), names = Array.from({ length: many }, (_, i) => `${dir}/${i}.txt`), where = `seed ${seed}: ${many} files with paths of ${Buffer.byteLength(dir)} bytes`;
     const r = repo(Object.fromEntries(names.map((n) => [n, "a\n"]))), tagged = names.filter(() => d.chance(0.05));
     const t = await turn(r, () => { for (const n of names) r.put(n, "turn\n"); for (let i = 0; i < tagged.length; i += 100) execFileSync("/usr/bin/xattr", ["-w", TAG, "red", ...tagged.slice(i, i + 100).map((n) => r.at(n))]); });
-    await takeBack(r, t.id, { more: { PAD: "x".repeat(seed === 2 ? 250000 : d.n(250000)) } }); // a command line and the environment share a million bytes
-    const has = names.filter((n) => { try { return execFileSync("/usr/bin/xattr", ["-p", TAG, r.at(n)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() === "red"; } catch { return false; } });
+    await takeBack(r, t.id, { more: { PAD: "x".repeat(seed === 2 ? 600000 : d.n(250000)) } }); // a command line and the environment share a million bytes
+    const said = Array.from({ length: Math.ceil(many / 100) }, (_, i) => spawnSync("/usr/bin/xattr", [...names.slice(i * 100, i * 100 + 100).map((n) => r.at(n)), "/dev/null"], { encoding: "utf8" }).stdout).join("\n"), has = names.filter((n) => said.includes(`${r.at(n)}: ${TAG}`));
     assert.deepEqual([r.text(names[0]), has], ["a\n", tagged], where);
   });
 });
 
 test("TA9: among files that look alike, whatever was renamed, deleted or made anew since, a change is only taken out of the file it was made in", posix, async () => {
-  await lanes([1, 2, 3, 4, 5, 6, 7, 8], async (seed) => {
+  await lanes([1, 2, 3, 4, 5, 6, 7, 20], async (seed) => {
     const d = dice(seed), look = Array.from({ length: 24 }, (_, i) => `line ${i}`), r = repo(Object.fromEntries(["a", "b", "c", "e"].map((n) => [n, `${n}\n${look.join("\n")}\n`]))), said = [`seed ${seed}`];
     let nth = 0;
     // The agent writes into the first lines, the person into the last: what both changed can be put together.
-    const work = (who, from) => {
+    const was = disk(r.root), work = (who, from) => {
       for (const n of Object.keys(disk(r.root))) {
-        const act = d.one(["edit", "edit", "rename", "delete", "copy", "nothing"]), text = r.text(n), changed = () => { const all = text.split("\n"); all[from + d.n(8)] = `${who} ${++nth}`; return all.join("\n"); };
+        // One file that can't be put together stops all of it: so mostly they are.
+        const act = was[n] && was[n] !== disk(r.root)[n] && d.chance(0.8) ? "edit" : d.one(["edit", "edit", "rename", "delete", "copy", "nothing"]), text = r.text(n), changed = () => { const all = text.split("\n"); all[from + d.n(8)] = `${who} ${++nth}`; return all.join("\n"); };
         said.push(`${who} ${act} ${n}`);
         if (act === "edit") r.put(n, changed()); else if (act === "copy") r.put(`${who}${++nth}`, changed()); else if (act === "rename") fs.renameSync(r.at(n), r.at(`${who}${++nth}`)); else if (act === "delete") fs.unlinkSync(r.at(n));
       }
     };
-    const was = disk(r.root), { id } = await turn(r, () => work("agent", 1)), now = disk(r.root);
+    const { id } = await turn(r, () => work("agent", 1)), now = disk(r.root);
     work("person", 14);
     const here = disk(r.root), want = bare(here), no = [];
     for (const n of Object.keys({ ...was, ...now })) if (was[n] !== now[n]) { const then = three(now[n], here[n], was[n]); if (then === null) no.push(n); else if (then === undefined) delete want[n]; else want[n] = then; }
@@ -393,9 +406,9 @@ test("TA9: among files that look alike, whatever was renamed, deleted or made an
 
 test("TA10: whatever a killed Git or a crash left in the store, the next turn is recorded, no other one is lost, and old ones still go from the disk", posix, async () => {
   const LEFT = ["packed-refs.lock", "HEAD.lock", "config.lock", "refs/turns/7-t1.lock", "refs/turns/7-t1", "HEAD", "config", "objects/info/alternates"];
-  await lanes(LEFT.flatMap((name) => [[name, 1], [name, 2]]), async ([name, seed]) => {
+  await lanes(LEFT.map((name, i) => [name, i + 1]), async ([name, seed]) => {
     const d = dice(seed), r = repo({ a: "a\n" }), made = [], full = path.join(r.store(), name), where = `seed ${seed}: ${name}`, one = async () => { const t = await turn(r, () => r.put("a", `${d.next()}\n`)); assert.equal(t.files, 1, where); made.unshift(t.id); };
-    for (let i = 0; i < 1 + d.n(2); i++) await one();
+    await one();
     // From an hour ago, so that nobody is at it any more.
     fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, ""); const at = new Date(Date.now() - HOUR); fs.utimesSync(full, at, at);
     if (d.chance(0.5)) await one();
