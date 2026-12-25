@@ -120,16 +120,18 @@ test("SU4: a resume starts each conversation once in its own terminal, only wher
       if (t.fg) t.fg.boot = 0;
       t.ranBefore = t.ran.length;
     }
-    const items = entries.map((e) => ({ address: e.address, command: `cd /w/app && ${e.resumeCommand}`, sessionId: e.sessionId, agent: e.agent, title: e.title, prompt: e.prompt }));
+    // Some know only the command: whether that one started is what the core answers.
+    for (const t of all) t.nameless = (!t.fate || t.fate === "slow") && d.chance(0.15);
+    const items = entries.map((e) => ({ address: e.address, command: `cd /w/app && ${e.resumeCommand}`, sessionId: desk.tabs.get(e.address).nameless ? "" : e.sessionId, agent: e.agent, title: e.title, prompt: e.prompt }));
     const at = Date.now(), { results } = await runSendBatchAction({ payload: { items }, runner: desk.runner });
     // The core answers a send only after 5.2 s; an agent that tells its state is seen before that.
-    if (!all.some((t) => t.quiet)) assert.ok(Date.now() - at < 5000, `seed ${seed}: took ${Date.now() - at} ms`);
+    if (!all.some((t) => t.quiet || t.nameless)) assert.ok(Date.now() - at < 5000, `seed ${seed}: took ${Date.now() - at} ms`);
     for (const [i, r] of results.entries()) {
       const t = desk.tabs.get(items[i].address), told = `seed ${seed}, ${t.address}: ${t.agent}, ${t.fate || "as it was"}: ${r.reason}`, ran = t.ran.slice(t.ranBefore);
       if (!t.fate || t.fate === "slow" || t.quiet) {
         assert.equal(r.ok, true, told);
         assert.deepEqual([ran.length, t.fg?.id], [1, t.was], told);
-        assert.equal(r.reason, "started", told);
+        assert.equal(r.reason, t.nameless ? "sent" : "started", told);
       } else {
         assert.deepEqual(ran, [], told);
         assert.equal(r.ok, t.fate === "live" && t.agent !== "pi", told);
@@ -165,9 +167,10 @@ test("SU6: with its terminal gone a conversation opens in a new tab, by a comman
 });
 
 test("SU7: with a queue that is damaged or can't be written a suspend says so, ends no agent and leaves the file as it is", async () => {
-  await cases(30, 20273700, async (seed, d) => {
+  await cases(60, 20273700, async (seed, d) => {
     const desk = makeDesk(), all = fill(desk, d, ""), good = JSON.stringify({ version: 2, byMachine: { box: { machine: "box", entries: [{ address: "box/t9", sessionId: d.uuid(), resumeCommand: "claude --resume x" }] } } });
     const locked = d.chance(0.3) && process.platform !== "win32", bad = locked ? good : d.pick([good.slice(0, 1 + d.int(good.length - 1)), "", "[]", "null", "\0\0"]), told = `seed ${seed}: ${locked ? "a folder that can't be written" : JSON.stringify(bad.slice(0, 60))}`;
+    if (d.chance(0.5)) for (const t of all) t.listed = false;
     fs.mkdirSync(path.dirname(file(seed)), { recursive: true });
     fs.writeFileSync(file(seed), bad);
     if (locked) fs.chmodSync(path.dirname(file(seed)), 0o500);

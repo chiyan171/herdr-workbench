@@ -522,7 +522,8 @@ export async function runSuspendAction({
   const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
   const { hcExec, hcGet, hcRead, hcKill } = runner || makeHcRunner({ hcBin, env: runEnv, mockBinDir, homeDir });
 
-  readRecords(suspendedPath); // Agents that can't be put in the queue are not stopped.
+  // Agents that can't be put in the queue are not stopped: it must be whole, and there must be room to write it.
+  withFileLock(suspendedPath, () => writeJsonAtomic(suspendedPath, readRecords(suspendedPath)));
 
   // Reserve all pre-captured session IDs first so strict fallback never double-claims them
   const usedSessionIds = new Set();
