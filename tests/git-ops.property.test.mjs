@@ -167,11 +167,11 @@ test("GO2: a worktree only goes after everything that goes with it was named, an
         assert.equal(Boolean(a.confirm.loss), lost.length > 0, `${where}: ${said(a.confirm.loss)}`);
         if (reason) assert.ok(a.confirm.detail.includes(reason), `${where}: ${a.confirm.detail}`);
         // More to lose by the time of the yes.
-        const had = lost.length;
+        const asked = a.confirm.loss;
         if (!more && d.chance(0.6)) { const kind = d.one(["ignored", "commit"]); where.push(`then ${kind}`); await ADD[kind](); }
-        const known = new Set(lost.slice(0, had));
+        const again = named(asked).length;
         a = await perform({ ...at, ...a.confirm.request });
-        if (!lost.slice(had).some((x) => !known.has(x) && !said(a.confirm?.request.seen).length === false)) break;
+        if (!again) break;
       }
       assert.deepEqual([a.error, there()], [undefined, false], `${where}: ${JSON.stringify(a).slice(0, 300)}`);
     }));

@@ -142,8 +142,12 @@ test("GV5: once it has read, a view does nothing more, however often it is drawn
     p.init({}, cx);
     // Many frames can be drawn before the first task has its turn.
     did.length = 0;
+    p.render(cx);
+    const once = [...did];
     for (let i = 0; i < 6; i++) p.render(cx);
+    assert.deepEqual(did, once, `${what}: drawn before the first read`);
     await settle();
+    assert.ok(!on || did.filter((x) => /git-snap|git-probe/.test(x)).length === (folder ? 1 : 0), `${what}: asked more than once\n${did.join("\n")}`);
     const reads = () => did.filter((x) => /git-snap|git-probe/.test(x)).length;
     assert.ok(reads() <= 2, `${what}: ${reads()} reads at once\n${did.join("\n")}`);
     for (let i = 0; i < 4; i++) { draw(); await settle(); }
@@ -154,7 +158,10 @@ test("GV5: once it has read, a view does nothing more, however often it is drawn
     assert.equal(p.error ?? null, folder === null ? "No folder" : folder === r.root ? null : "Not a git repository", what);
     if (folder === r.root) {
       r.put("base.txt", `${what}\n`); p.stale = true; p.cost = 0; // as the watch of the folder says it
+      p.render(cx);
+      const asked = [...did];
       for (let i = 0; i < 6; i++) p.render(cx);
+      assert.deepEqual(did, asked, `${what}: drawn before it is read again`);
       await settle();
       assert.deepEqual(shown(p), await truth(r), `${what}: changed`);
       assert.ok(reads() === 1, `${what}: read ${reads()} times`);
