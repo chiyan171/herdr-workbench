@@ -145,7 +145,8 @@ function number(v, { before, whole, rest, after, shift, group, dot, exp }, sign)
   let n = 0;
   // A zero at the end shows for 0, not for #, and keeps its place for ?.
   const decimals = rest.map((i) => { if (!i.digits) return i.text ?? ""; const d = b[n++]; return n <= last || i.digits === "0" ? d : i.digits === "?" ? " " : ""; });
-  return plain(before, v) + sign + fill(whole, a === "0" ? "" : a, group) + (dot ? "." : "") + decimals.join("") + tail;
+  // The minus comes before the currency too: -$5.
+  return sign + plain(before, v).trimStart() + fill(whole, a === "0" ? "" : a, group) + (dot ? "." : "") + decimals.join("") + tail;
 }
 
 function date(v, part, is1904) {

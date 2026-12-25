@@ -2,7 +2,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import zlib from "node:zlib";
-import { parseXlsxBuffer } from "../overlay/mods/docview/ooxml.mjs";
+import { sheetsFromHtml } from "../overlay/mods/docview/core.js";
+import { colIndex, columnName, extractEntry, MAX_ENTRY_BYTES, parseXlsxBuffer, readZipIndex } from "../overlay/mods/docview/ooxml.mjs";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 function zip(files) {
   const parts = [], list = []; let at = 0;
@@ -66,4 +68,94 @@ test("XV4: a format that is not known shows the plain value, and a damaged one n
 
 test("XV5: numbers stay on the right, dates and text on the left", () => {
   assert.deepEqual(cells([[10, 0.5], [ACCOUNT, 5], [0, 1e20], [14, 45306], [0, "5"]]).map((c) => c.align), ["right", "right", "right", undefined, undefined]);
+});
+
+// ---- Over generated values
+const rnd = (seed) => { const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)]; return { r, int, pick, some: (n, f) => Array.from({ length: n }, (_, i) => f(i)) }; };
+// n / 10^k with `places` decimals, half up, by whole numbers only.
+const exact = (n, k, places, group) => {
+  let v = BigInt(Math.abs(n)) * 10n ** BigInt(places); const cut = 10n ** BigInt(k);
+  const s = String((v + cut / 2n) / cut).padStart(places + 1, "0"), whole = s.slice(0, s.length - places);
+  return (group ? whole.replace(/\B(?=(\d{3})+$)/g, ",") : whole) + (places ? `.${s.slice(-places)}` : "");
+};
+
+test("XV6: any number shows with the decimals, the thousands, the sign, the percent and the currency its format asks for, and without one as it was typed", () => {
+  for (let seed = 1; seed <= 25; seed++) {
+    const g = rnd(seed), list = g.some(60, () => {
+      const k = g.int(5), n = (g.int(2) ? 1 : -1) * g.int(g.pick([100, 1e5, 1e9])), places = g.int(5), zeros = places ? `.${"0".repeat(places)}` : "", group = g.int(2), whole = group ? "#,##0" : "0", neg = n < 0 ? "-" : "";
+      // As a computed sheet holds it: 0.1 + 0.2.
+      const value = g.int(3) ? n / 10 ** k : (n / 10 ** k / 3) * 3, text = exact(n, k, places, group);
+      return g.pick([
+        () => [`${whole}${zeros}`, value, neg + text],
+        () => [`${whole}${zeros}%`, value, `${neg}${exact(n * 100, k, places, group)}%`],
+        () => { const money = g.pick(["¥", "€", "US$ "]); return [`"${money}"${whole}${zeros}`, value, `${neg}${money}${text}`]; },
+        () => { const money = g.pick(["£", "¥", "kr"]); return [`[$${money}-409]${whole}${zeros};\\([$${money}-409]${whole}${zeros}\\)`, value, neg ? `(${money}${text})` : money + text]; },
+        () => (Math.abs(n) < 1e5 ? [0, value, String(n / 10 ** k)] : [0, n, String(n)]),
+      ])();
+    });
+    const got = cells(list);
+    list.forEach(([format, value, want], i) => assert.equal((got[i]?.text ?? "").trim(), want, `seed ${seed}, row ${i + 1}: ${value} as ${format}`));
+  }
+});
+
+test("XV7: any moment shows as its date, time or elapsed time, to the thousandth of a second, in both date systems", () => {
+  for (let seed = 1; seed <= 25; seed++) {
+    const g = rnd(seed), date1904 = seed % 2 === 0, zero = date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30), two = (n) => String(n).padStart(2, "0");
+    const list = g.some(60, () => {
+      const day = 61 + g.int(80000), second = g.int(86400), ms = g.pick([0, 0, g.int(1000)]), value = day + (second * 1000 + ms) / 86400000;
+      const iso = new Date(zero + day * 86400000 + second * 1000 + ms).toISOString(), [ymd, hms] = [iso.slice(0, 10), iso.slice(11, 19)], h = Math.floor(second / 3600), min = two(Math.floor(second / 60) % 60);
+      return g.pick([
+        () => ["yyyy-mm-dd hh:mm:ss.000", value, `${ymd} ${iso.slice(11, 23)}`], () => ["yyyy-mm-dd", value, ymd], () => [14, day, ymd], () => [20, (second + 0.01) / 86400, `${h}:${min}`], () => [21, second / 86400, `${h}:${hms.slice(3)}`],
+        () => ["[h]:mm:ss", day % 50 + second / 86400, `${(day % 50) * 24 + h}:${hms.slice(3)}`], () => ['yyyy"年"m"月"d"日"', value, `${+ymd.slice(0, 4)}年${+ymd.slice(5, 7)}月${+ymd.slice(8)}日`], () => ["h:mm AM/PM", second / 86400 + 1e-7, `${h % 12 || 12}:${min} ${h < 12 ? "AM" : "PM"}`],
+      ])();
+    });
+    const got = cells(list, { date1904 });
+    list.forEach(([format, value, want], i) => assert.equal(got[i]?.text, want, `seed ${seed}, row ${i + 1}, ${date1904 ? 1904 : 1900}: ${value} as ${format}`));
+  }
+});
+
+test("XV8: no format, however damaged, keeps a sheet from opening", () => {
+  const BIT = ['"', "\\", "[", "]", "[h", "[$", "[<", "[>=1]", ";", "0", "#", "?", ",", ".", "%", "/", "E+", "E-", "*", "_", "@", "m", "s", "h", "yyyy", "General", "AM/PM", "A/", "中", " ", "00", "[DBNum1]", "g", "\u{1f600}"];
+  for (let seed = 1; seed <= 150; seed++) {
+    const g = rnd(seed), list = g.some(6, () => [g.some(1 + g.int(9), () => g.pick(BIT)).join(""), g.pick([0, -1.5, 45306.5, 1e300, -1e-300, 2958465.99, "text"]), null]);
+    let got; assert.doesNotThrow(() => { got = cells(list); }, `seed ${seed}: ${JSON.stringify(list)}`);
+    for (const c of got) assert.equal(typeof (c?.text ?? ""), "string", `seed ${seed}`);
+  }
+});
+
+test("XV9: a sheet of an old workbook opens with any character written as a number, also one that does not exist", () => {
+  for (let seed = 1; seed <= 200; seed++) {
+    const g = rnd(seed), list = g.some(8, () => { const n = g.pick([g.int(0xd800), 0x10000 + g.int(0x10000), 0x110000 + g.int(1e9), Number.MAX_SAFE_INTEGER]), raw = g.int(2) ? `&#${n};` : `&#x${n.toString(16)};`; return [raw, n > 0x10ffff ? raw : String.fromCodePoint(n)]; });
+    const page = (f) => f(list.map((e) => e[0]).join("a")), want = list.map((e) => e[1]).join("a").trim();
+    let got; assert.doesNotThrow(() => { got = sheetsFromHtml(page((t) => `<h1><em>${t}</em></h1><table><tr><td>${t}</td></tr></table>`)); }, `seed ${seed}`);
+    assert.deepEqual([got[0].name, got[0].rows[0][0]?.text ?? ""], [want || "Sheet1", want], `seed ${seed}`);
+  }
+});
+
+test("XV10: a part of a document that would fill the memory is refused, and one that fits is read whole", () => {
+  // One MiB of letters, packed so that any number of them make one stream.
+  const mb = zlib.deflateRawSync(Buffer.alloc(1 << 20, 65), { finishFlush: zlib.constants.Z_FULL_FLUSH }), end = zlib.deflateRawSync(Buffer.from("end"));
+  const pack = (n) => {
+    const data = Buffer.concat([...Array(n).fill(mb), end]), z = zip({ x: "" }), at = z.indexOf(Buffer.from([0x50, 0x4b, 1, 2])), out = Buffer.concat([z.subarray(0, at), data, z.subarray(at)]), dir = at + data.length;
+    out.writeUInt16LE(8, 8); out.writeUInt16LE(8, dir + 10); out.writeUInt32LE(data.length, dir + 20); out.writeUInt32LE(dir, out.length - 6);
+    return out;
+  };
+  const most = MAX_ENTRY_BYTES / (1 << 20);
+  for (let seed = 1; seed <= 8; seed++) {
+    const g = rnd(seed), n = seed % 2 ? 1 + g.int(most - 1) : most + g.int(100), buf = pack(n), read = () => extractEntry(buf, readZipIndex(buf), "x");
+    if (n < most) assert.equal(read().length, n * (1 << 20) + 3, `seed ${seed}: ${n} MiB`);
+    else assert.throws(read, `seed ${seed}: ${buf.length} bytes that hold ${n} MiB`);
+  }
+});
+
+test("XV11: every column has the name Excel gives it, and what is no column has none", () => {
+  for (let n = 0, name = "A"; n < 16384; n++) {
+    assert.deepEqual([columnName(n), colIndex(`${name}7`)], [name, n]);
+    const at = name.search(/Z*$/), z = name.length - at;
+    name = at ? name.slice(0, at - 1) + String.fromCharCode(name.charCodeAt(at - 1) + 1) + "A".repeat(z) : "A".repeat(z + 1);
+  }
+  for (let seed = 1; seed <= 200; seed++) {
+    const g = rnd(seed), bad = g.pick([-1 - g.int(1e6), NaN, Infinity, -Infinity, undefined]);
+    assert.deepEqual([columnName(bad), colIndex(g.pick([null, undefined, g.int(99), {}]))], ["", 0], `seed ${seed}: ${bad}`);
+  }
 });
