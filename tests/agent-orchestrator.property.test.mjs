@@ -9,13 +9,13 @@ import { execFileSync, spawnSync } from "node:child_process";
 
 import {
   DEFAULT_PROFILES, buildLaunchArgv, deleteProfile, formatEnvText,
-  loadProfilesStore, parseEnvText, resolvePickerProfiles, resolveTargetPlatform,
+  joinArgs, loadProfilesStore, parseEnvText, resolvePickerProfiles, resolveTargetPlatform,
   splitArgs, upsertProfile,
 } from "../overlay/mods/agent-orchestrator/profiles-core.js";
 import {
   beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem,
   extractTerminalStatus, finishInFlight, holdQueueForRestart, isTerminalReady, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
-  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, setPaused, trackGoneTerminals,
+  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused, trackGoneTerminals,
 } from "../overlay/mods/agent-orchestrator/queue-core.js";
 import {
   buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput, stripAnsi,
@@ -25,6 +25,9 @@ import {
   evaluateWorktreeCleanup, parseWorktreeInspectOutput, slugifyBranch, remoteIsRepo,
 } from "../overlay/mods/agent-orchestrator/worktree-core.js";
 import { mulberry32 } from "./fuzz-rng.mjs";
+
+const pick = (rng, list) => list[Math.floor(rng() * list.length)];
+const word = (rng, letters, most) => Array.from({ length: Math.floor(rng() * (most + 1)) }, () => pick(rng, letters)).join("");
 
 test("AO1: 150-round Launch Profile CRUD, splitArgs, env & argv invariants", () => {
   const rng = mulberry32(1001);
@@ -580,4 +583,139 @@ test("AO-REPO: a remote is the PR's repository only when the whole path is the s
     assert.equal(remoteIsRepo("git@gitlab.example:b/sub/x.git", repo), false, repo);
   }
   assert.equal(remoteIsRepo("https://github.com/o/r", ""), false);
+});
+
+test("AO10: the arguments of a profile are the same after the form has shown and split them again, and a typed Windows path stays whole", () => {
+  const rng = mulberry32(4210), odd = [..."ab-= '\"\\$`*#\n\t中\u3000\u00a0’C:"];
+  for (let i = 0; i < 3000; i++) {
+    const args = Array.from({ length: Math.floor(rng() * 5) }, () => word(rng, odd, 8));
+    for (const win of [undefined, true, false]) assert.deepEqual(splitArgs(joinArgs(args), win), args, `case ${i}, win ${win}: ${joinArgs(args)}`);
+    // Typed by hand, plain or in quotes, on Windows or for a Windows machine.
+    const paths = Array.from({ length: 1 + Math.floor(rng() * 3) }, () => `${pick(rng, ["C:\\", "d:\\", "\\\\box\\"])}${Array.from({ length: 1 + Math.floor(rng() * 3) }, () => pick(rng, ["new", "Users", "tmp", "x.json", "My Dir", "b"])).join("\\")}`);
+    assert.deepEqual(splitArgs(paths.map((p) => (p.includes(" ") || rng() < 0.3 ? `"${p}"` : p)).join(" ")), paths, `case ${i}`);
+  }
+});
+
+/** What PowerShell makes of a line of $env:K='…' and one & '…' '…'. It takes a typographic quote for a quote, and two of them for one. */
+function powershell(line) {
+  const words = [], env = {}, quote = /['‘’‚‛]/;
+  for (let i = 0; i < line.length;) {
+    const name = /^\$env:(\w+)=/.exec(line.slice(i))?.[1];
+    if (name) i += name.length + 6;
+    if (!quote.test(line[i])) { assert.ok(!name && /[ ;&]/.test(line[i]), `a word without quotes at ${i}: ${line}`); i++; continue; }
+    let text = "";
+    for (i++; i < line.length && (!quote.test(line[i]) || quote.test(line[i + 1] ?? "")); i++) { text += line[i]; if (quote.test(line[i])) i++; }
+    i++;
+    if (name) env[name] = text; else words.push(text.replace(/(\\*)\\"/g, (_all, back) => `${"\\".repeat(back.length / 2)}"`)); // as the program it starts reads them
+  }
+  return { env, words };
+}
+
+test("AO11: an agent gets its variables and arguments as they are in the profile, by the wrapper of the machine it runs on and not of this one", () => {
+  const rng = mulberry32(4211), odd = [..."ab '\"’‘‚‛$`;&中"];
+  for (let i = 0; i < 1500; i++) {
+    const args = Array.from({ length: Math.floor(rng() * 4) }, () => word(rng, odd, 6)), env = Object.fromEntries(Array.from({ length: Math.floor(rng() * 3) }, (_, k) => [`K_${k}`, word(rng, odd, 6)]));
+    const on = rng() < 0.5 ? "box" : null, win = rng() < 0.5, here = on ? pick(rng, ["macos", "windows"]) : win ? "windows" : "macos";
+    const folder = win ? pick(rng, ["C:\\work\\x", "d:/work", "\\\\box\\share\\x"]) : "/srv/x";
+    const argv = buildLaunchArgv({ id: "p", name: "P", command: "claude", args, env }, { platform: resolveTargetPlatform({ on, folder, appPlatform: here }) }), said = `case ${i}, from ${here} on ${on} in ${folder}: ${JSON.stringify(argv)}`;
+    if (!Object.keys(env).length) assert.deepEqual(argv, ["claude", ...args], said);
+    else if (win) {
+      assert.deepEqual([argv.length, argv[0]], [4, "powershell.exe"], said);
+      assert.deepEqual(powershell(argv[3]), { env, words: ["claude", ...args] }, said);
+    } else assert.deepEqual(argv, ["/usr/bin/env", ...Object.entries(env).map(([k, v]) => `${k}=${v}`), "claude", ...args], said);
+  }
+});
+
+test("AO12: a worktree gets one folder of its own beside the repository, in the way the machine writes paths, and is told from the main one", () => {
+  const rng = mulberry32(4212), odd = [..."ab/.-_ \\:*中#~^"];
+  for (let i = 0; i < 2000; i++) {
+    const win = rng() < 0.5, sep = win ? pick(rng, ["\\", "/"]) : "/", dirs = Array.from({ length: Math.floor(rng() * 3) }, () => pick(rng, ["work", "My Code", "中文", "a.b"]));
+    const parent = `${win ? "C:" : ""}${["", ...dirs].join(sep)}`, main = `${parent}${sep}app`, given = [main + (rng() < 0.2 ? sep : ""), word(rng, odd, 12)];
+    assert.doesNotThrow(() => computeWorktreePath(...given), `case ${i}: ${given} has no place`);
+    const at = computeWorktreePath(...given), said = `case ${i}: ${main} gives ${at}`;
+    const same = (p) => (win ? p.replaceAll("\\", "/") : p);
+    assert.ok(same(at).startsWith(`${same(parent)}/app-wt-`), said);
+    assert.match(same(at).slice(same(parent).length + 1), /^[A-Za-z0-9._-]+$/, said);
+    if (win) assert.ok(!at.includes("/"), said);
+    // git on Windows answers with either slash.
+    const git = `${main}${sep}.git`, linked = rng() < 0.7, B = `B${i}`, line = (tag, text) => `\n${B}:${tag}\n${text}`;
+    const info = parseWorktreeInspectOutput(["EXISTS", "TOP", "GDIR", "CDIR", "BRANCH", "HEAD", "LOCKED", "MERGED", "END"].map((tag, k) => line(tag, ["1", linked ? at : main, linked ? [git, "worktrees", "x"].join(sep) : git, git, "b", "c0", "0", "1", ""][k])).join(""), B);
+    assert.deepEqual([info.isLinked, info.isMain, evaluateWorktreeCleanup({ ...info, commits: [], changes: [], ignored: [] }, { force: true }).allowed], [linked, !linked, linked], said);
+  }
+});
+
+test("AO13: a pull request is fetched from its own repository only, and two with one number get two branches", () => {
+  const rng = mulberry32(4213), names = ["a", "b", "sub", "x", "o.r"];
+  for (let i = 0; i < 3000; i++) {
+    const path = () => Array.from({ length: 2 + Math.floor(rng() * 3) }, () => pick(rng, names)).join("/"), mine = path(), other = rng() < 0.4 ? mine : path(), host = pick(rng, ["gitlab.example", "git.example:8443"]);
+    const url = pick(rng, [(p) => `https://${host}/${p}.git`, (p) => `git@${host.split(":")[0]}:${p.toUpperCase()}.git`, (p) => `ssh://git@${host}/${p}/`])(other);
+    // The repository's name comes with its host where there are several, and always for a nested group: what is before the first slash is a host only with a dot in it.
+    const repo = mine.split("/").length > 2 || rng() < 0.3 ? `${host}/${mine}` : mine;
+    assert.equal(remoteIsRepo(url, repo), `/${other}`.endsWith(`/${mine}`), `case ${i}: ${url} and ${repo}`); // a server may have its groups below a folder
+    const num = 1 + Math.floor(rng() * 9), forge = pick(rng, ["github", "gitlab"]), remotes = ["origin", "upstream", "fork-2"].map((r) => buildPrRefspec(num, forge, r));
+    assert.equal(new Set(remotes.map((r) => r.localBranch)).size, 3, `case ${i}: ${remotes.map((r) => r.localBranch)}`);
+    for (const r of remotes) assert.equal(r.refspec, `refs/${forge === "github" ? "pull" : "merge-requests"}/${num}/head:refs/heads/${r.localBranch}`, `case ${i}`);
+  }
+});
+
+test("AO14: a handoff goes to the agent that was picked or to nobody, and never to a shell", () => {
+  const rng = mulberry32(4214);
+  for (let i = 0; i < 3000; i++) {
+    const targets = Array.from({ length: Math.floor(rng() * 5) }, (_, k) => {
+      const shell = rng() < 0.5;
+      return { address: `t${k}`, shell, state: "live", status: shell ? "" : pick(rng, ["idle", "done", "working", "blocked", ""]), program: shell ? pick(rng, [{ shell: true, key: "zsh" }, { shell: true }]) : pick(rng, [{ agent: true }, { key: "claude" }, { agent: true, key: "codex" }]), foreground: { name: shell ? "zsh" : "claude" } };
+    });
+    const wanted = rng() < 0.6 ? `t${Math.floor(rng() * 5)}` : "", locks = rng() < 0.2 ? { t0: { token: "r", expiresAt: 99 } } : null, mode = pick(rng, ["send", "enqueue"]);
+    const got = resolveHandoffDestination({ targets, wantedTarget: wanted, mode, restartLocks: locks, now: 1 }), agents = targets.filter((t) => !t.shell), meant = wanted ? agents.find((t) => t.address === wanted) : agents[0], said = `case ${i}: ${JSON.stringify({ wanted, targets, got })}`;
+    assert.equal(got.dest?.address, meant?.address, said);
+    assert.equal(got.ok, Boolean(meant && meant.status !== "blocked" && !(locks && meant.address === "t0")), said);
+  }
+});
+
+test("AO15: a closed terminal's queue stays for 30 days from when it was closed and says so once, whatever is cleared, undone and restarted meanwhile", () => {
+  const rng = mulberry32(4215), DAY = 86400000, ADDR = "box/t1", term = { title: "Claude", created_ms: 5 };
+  for (let i = 0; i < 400; i++) {
+    let s = createQueueStore(), now = 0, closedAt = null, told = 0, times = 0, was = "here";
+    const log = [], track = () => { told += trackGoneTerminals(s, new Map(was === "here" ? [[ADDR, term]] : []), [{ name: null, layout: "ready" }, { name: "box", layout: was === "away" ? "unavailable" : "ready" }], now).closed.length; };
+    enqueueItem(s, ADDR, "mine", 0, 5);
+    track();
+    for (let k = 0; k < 14; k++) {
+      now += rng() < 0.5 ? 1000 + rng() * DAY : rng() * 12 * DAY;
+      const step = pick(rng, ["here", "away", "closed", "closed", "undo", "undo", "restart", "wait"]);
+      log.push(`${step} at day ${(now / DAY).toFixed(1)}`);
+      if (step === "undo") { // cleared, and taken back 8 s later at most
+        const e = s.byTerminal[ADDR], items = [...e.items], before = beforeRemoval(e);
+        clearQueue(s, ADDR, items.map((x) => x.id));
+        if (rng() < 0.7) track();
+        putBackItems(s, ADDR, items, 0, before);
+      } else if (step === "restart") s = normalizeQueueStore(JSON.stringify(s), now);
+      else if (step !== "wait") was = step;
+      const first = was === "closed" && closedAt === null;
+      if (was === "here") closedAt = null;
+      track();
+      now += 6000; // it is believed after some seconds
+      track();
+      if (first) { closedAt = now; times++; }
+      const said = `case ${i}: ${log.join(", ")}: ${JSON.stringify(s.byTerminal)}`;
+      if (was === "closed" && now - closedAt > 30 * DAY) { assert.equal(s.byTerminal[ADDR], undefined, said); break; }
+      const e = s.byTerminal[ADDR];
+      assert.deepEqual([e?.items.map((x) => x.text), e?.title, told], [["mine"], "Claude", times], said);
+      if (was !== "here") assert.ok(e.gone === was && e.paused && e.lastError, said);
+    }
+  }
+});
+
+test("AO16: a picker has every profile once, the default first, stands still when one is clicked, and a pick that is gone is the default", () => {
+  const rng = mulberry32(4216);
+  for (let i = 0; i < 300; i++) {
+    let store = loadProfilesStore(null);
+    for (let k = Math.floor(rng() * 20); k > 0; k--) store = upsertProfile(store, { id: `own-${k}`, name: `Own ${k}`, command: "claude", args: [], env: {}, builtin: false }).store;
+    for (let k = Math.floor(rng() * 4); k > 0; k--) store = deleteProfile(store, pick(rng, store.profiles).id).store ?? store;
+    store = { ...store, defaultId: pick(rng, store.profiles).id };
+    const ids = store.profiles.map((p) => p.id), wanted = pick(rng, [...ids, "", "deleted-since"]), got = resolvePickerProfiles(store, wanted), said = `case ${i}: ${wanted || "nothing"} of ${ids.length}, ${store.defaultId} is the default`;
+    assert.deepEqual([got.items.map((p) => p.id).sort(), got.items[0].id], [[...ids].sort(), store.defaultId], said);
+    const meant = ids.includes(wanted) ? wanted : store.defaultId;
+    assert.deepEqual([got.activeId, got.activeProfile?.id], [meant, meant], `one that is not there is picked (${said})`);
+    assert.deepEqual(resolvePickerProfiles(store, pick(rng, ids)).items.map((p) => p.id), got.items.map((p) => p.id), `the others move at a click (${said})`);
+  }
 });

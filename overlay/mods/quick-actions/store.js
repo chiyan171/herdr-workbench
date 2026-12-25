@@ -107,7 +107,16 @@ export async function loadList() {
       if (a.id != null && ids.has(a.id)) throw new Error(`two actions have the id "${a.id}"`);
       ids.add(a.id);
     });
-    return { list: json.actions.map(normalize), text, json };
+    // An action without an id has the same one each time the file is read, else a change finds nothing to change.
+    const named = (a) => {
+      const text = JSON.stringify(a);
+      let n = 0, id;
+      for (const c of text) n = (Math.imul(n, 31) + c.codePointAt(0)) >>> 0;
+      do id = `q${(n++).toString(36)}`; while (ids.has(id));
+      ids.add(id);
+      return { ...a, id };
+    };
+    return { list: json.actions.map((a) => normalize(a.id == null ? named(a) : a)), text, json };
   } catch (e) {
     return { list: null, error: `quick-actions.json can't be used: ${e?.message ?? e}. It is as you left it, in ${dataDir()}. Repair it, or move it away to start a new list.` };
   }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import {
   applyPromptUsageBump,
   buildPromptNavModel,
@@ -445,7 +445,7 @@ test("PM12: Host-contract invariants for prompt-manager/main.js (no exec stdin, 
   assert.equal(pmSrc.includes('pm-n-pin'), false, "redundant pinned tab must stay removed");
   assert.equal(pmSrc.includes('pm-n-pr'), false, "redundant principles tab must stay removed");
   assert.ok(pmSrc.includes('setShared("prompt-manager.rev"'), "mutations must broadcast rev for sidebar <-> wide tab sync");
-  assert.ok(pmSrc.includes("this.undoBanner = null;") && pmSrc.includes("onRollback()"), "save rollback must clear undoBanner");
+  assert.ok(pmSrc.includes("this.undoBanner = null;") && pmSrc.includes("this.takeBack.run()"), "save rollback must clear undoBanner");
   assert.equal(pmSrc.includes("ensureVarInput"), false, "main.js must NEVER lazily create InputState during render()");
   assert.ok(pmSrc.includes("this.varSlotInputs") && pmSrc.includes("syncVarSlots("), "variable fill-in inputs must use pre-allocated pool created in init()");
 });
@@ -1410,4 +1410,247 @@ test("PM27 [SELECTABLE-VERBATIM-BODY]: detail body renders as selectable TextVie
   const mainSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/prompt-manager/main.js"), "utf8");
   assert.match(mainSrc, /TextView\.markdown\("pm-d-body", promptBodyMarkdown\(rendered\)\)\.raw_html\(false\)\.selectable\(true\)/, "detail body must be a selectable verbatim TextView");
   assert.ok(!/text_color\(t\.foreground\)\.child\(rendered\)/.test(mainSrc), "detail body must not regress to an unselectable plain div");
+});
+
+// Texts that break a Markdown file, a JSON line or a heading when they are written there as they are.
+const HOSTILE = ["```", "````", "`x`", "\r", "\r\n", "\n", "\n\n", "\u2028", "\u2029", "---", "### [P-9] a heading", "## 回收站 (9)", "#### 变体：假 [en]", "```yaml herdr-meta\nid: P-1", "```text herdr-body", "```json herdr-store\n{}\n```",
+  "\"", "\\", "\\n", ": ", "id: P-1", "true", "[1]", "{{名字}}", "正文", "plain words", "- **标签**：x", " ", "\t", "é", "😀"];
+
+/** A library somebody could have. Each text has `#n#` in it, so that it can be looked for afterwards. */
+function randomLibrary(r, { ids = 12, name = "", text = () => "", bin = 0 } = {}) {
+  let n = 0;
+  const int = (m) => Math.floor(r() * m), pick = (list) => list[int(list.length)], some = (p, value) => (r() < p ? value() : "");
+  const words = () => `${text()}#${name}${++n}#${text()}`;
+  const cats = ["work", "修bug", "yolo"].filter(() => r() < 0.7).map((id) => ({ id, label: `${id} ${words()}`, description: some(0.6, words) }));
+  const one = (id) => ({
+    id, kind: id.startsWith("M") ? "principle" : "prompt", title: words(), prompt: words(), category: pick(cats)?.id ?? "general",
+    variants: Array.from({ length: int(3) }, (_, i) => ({ label: `v${i} ${words()}`, lang: pick(["zh", "en"]), text: words() })),
+    when_to_use: some(0.5, words), dont_use_when: some(0.3, words), anti_pattern: some(0.3, words), notes: some(0.5, words), source: some(0.3, words),
+    tags: ["ops", "review", "c:d", "标签"].filter(() => r() < 0.4), pinned: r() < 0.3, archived: r() < 0.3, use_count: int(5), last_used_at: int(3) * 1e12, added_at: "2026-01-02", updated_at: `2026-0${1 + int(9)}-01`,
+  });
+  const all = Array.from({ length: ids }, (_, i) => `${i % 4 === 3 ? "M" : "P"}-${String(i + 1).padStart(2, "0")}`);
+  return {
+    categories: cats, prompts: all.filter(() => r() < 0.5).sort(() => r() - 0.5).map(one),
+    trash: Array.from({ length: bin || int(4) }, () => one(pick(all))), nextPromptNum: int(40), nextPrincipleNum: int(40),
+  };
+}
+const texts = (x) => new Set(JSON.stringify(x).match(/#[a-z]*\d+#/g));
+
+test("PM28: any library comes back from its Markdown and its JSON as it was, and a damaged file is refused", () => {
+  for (let seed = 2800; seed < 3000; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), at = `seed ${seed}`;
+    const lib = normalizeStore(randomLibrary(r, { ids: 8, bin: seed % 50 ? 0 : 230, text: () => Array.from({ length: int(4) }, () => HOSTILE[int(HOSTILE.length)]).join("") }));
+    const md = formatExportMarkdown(lib), empty = () => normalizeStore({ revision: 0 });
+    for (const [kind, raw] of [["JSON", JSON.parse(JSON.stringify(lib))], ...[["Markdown", md], ["Markdown saved on Windows", md.replace(/\n/g, "\r\n")]].map(([k, text]) => {
+      const res = parseImportMarkdown(text);
+      assert.ok(res.ok, `${at}: ${k} is read (${res.error})`);
+      return [k, res.rawStore];
+    })]) {
+      const back = mergeImportedStore(empty(), raw, { mode: "align" }).store;
+      assert.deepEqual(back.prompts, lib.prompts, `${at}: every prompt, in its order, from ${kind}`);
+      assert.deepEqual(back.trash, lib.trash, `${at}: 回收站 from ${kind}`);
+      if (lib.categories.length) assert.deepEqual(back.categories, lib.categories, `${at}: the categories from ${kind}`);
+      assert.deepEqual([back.nextPromptNum, back.nextPrincipleNum], [lib.nextPromptNum, lib.nextPrincipleNum], `${at}: the next numbers from ${kind}`);
+      const again = mergeImportedStore(back, raw, { mode: "align" });
+      assert.deepEqual([again.added, again.updated, again.trashSynced, again.categoriesUpdated], [0, 0, 0, 0], `${at}: a second import of ${kind} changes nothing`);
+    }
+
+    // A heading stays one line that says nothing else, or a reader of the file is misled.
+    const own = lib.prompts.length + lib.trash.length, blocks = md.split("\n").reduce((s, line) => {
+      const ticks = /^`{3,}/.exec(line)?.[0].length ?? 0;
+      if (s.open) return ticks === s.open && line.length === ticks ? { ...s, open: 0 } : s;
+      return ticks ? { ...s, open: ticks } : { ...s, heads: s.heads + /^### /.test(line) };
+    }, { open: 0, heads: 0 });
+    assert.deepEqual(blocks, { open: 0, heads: own }, `${at}: one heading for each prompt`);
+
+    // Cut off anywhere: refused, or what did come is whole.
+    for (let k = 0; k < 6; k++) {
+      const cut = 1 + int(md.length - 1), res = parseImportMarkdown(md.slice(0, cut));
+      for (const p of res.ok ? [...res.store.prompts, ...res.store.trash] : []) {
+        assert.ok([...lib.prompts, ...lib.trash].some((x) => x.id === p.id && x.title === p.title && x.prompt === p.prompt && x.notes === p.notes), `${at}: ${p.id} is a part of a prompt, from a file cut at ${cut}`);
+      }
+    }
+    // One prompt twice, one without its text, the head twice.
+    const starts = [...md.matchAll(/^### \[.*\n\n`+yaml herdr-meta$/gm)].map((m) => m.index).filter((i) => md.indexOf("bucket: \"prompts\"", i) > 0);
+    const from = md.indexOf("\n### ["), head = md.slice(0, md.indexOf("\n## ") + 1 || md.length);
+    if (lib.prompts.length && !md.includes("herdr-body\nid") && lib.prompts.every((p) => !p.prompt.includes("###") && !p.title.includes("#### "))) {
+      const next = lib.prompts.length + lib.trash.length > 1 ? md.indexOf("\n### [", from + 1) : md.length;
+      assert.equal(parseImportMarkdown(md.slice(0, next) + md.slice(from, next) + md.slice(next)).ok, false, `${at}: a prompt that is there twice is refused`);
+      const body = md.indexOf("\n#### ", from), end = md.indexOf("\n#### ", body + 1);
+      if (starts.length && body > 0 && (end < 0 || end > next)) assert.equal(parseImportMarkdown(md.slice(0, body) + md.slice(next)).ok, false, `${at}: a prompt without its text is refused`);
+    }
+    assert.equal(parseImportMarkdown(head + md).ok, false, `${at}: two heads are refused`);
+  }
+});
+
+test("PM29: an import loses nothing that was written here, brings all that was sent, and keeps what it does not mention", () => {
+  const freeze = (x) => { if (x && typeof x === "object") Object.values(Object.freeze(x)).forEach(freeze); return x; };
+  for (let seed = 2900; seed < 3300; seed++) {
+    const r = mulberry32(seed), at = `seed ${seed}`, mine = freeze(normalizeStore(randomLibrary(r, { name: "a" }))), raw = randomLibrary(r, { name: "b" });
+    // Some of it is the same prompt again: with another count or pin, or only a few of its fields.
+    raw.prompts = raw.prompts.map((p) => {
+      const own = [...mine.prompts, ...mine.trash].find((x) => x.id === p.id), kind = r();
+      if (own && kind < 0.3) return { ...structuredClone(own), use_count: 90, pinned: !own.pinned, updated_at: "2026-12-31" };
+      return kind < 0.7 ? Object.fromEntries(Object.entries(p).filter(([k]) => k === "id" || r() < 0.6)) : p;
+    });
+    freeze(raw);
+    const out = mergeImportedStore(mine, raw, { mode: "align" }).store, left = texts(out);
+    for (const x of texts(mine)) assert.ok(left.has(x), `${at}: ${x} was here and is gone`);
+    const sent = texts(normalizeStore(raw).prompts);
+    for (const x of sent) assert.ok(left.has(x), `${at}: ${x} was sent and did not come`);
+    for (const p of raw.prompts) {
+      const now = out.prompts.find((x) => x.id === p.id), norm = normalizePrompt(p), old = mine.prompts.find((x) => x.id === p.id);
+      assert.ok(now, `${at}: ${p.id} is in the list`);
+      for (const k of ["title", "prompt", "variants", "when_to_use", "dont_use_when", "anti_pattern", "notes", "source", "tags", "category", "pinned", "archived", "use_count", "added_at"]) {
+        if (k in p) assert.deepEqual(now[k], norm[k], `${at}: ${p.id} has the ${k} that was sent`);
+        else if (old) assert.deepEqual(now[k], old[k], `${at}: ${p.id} keeps its ${k}, nothing was said of it`);
+      }
+      if (old && JSON.stringify({ ...now, pinned: 0, archived: 0, use_count: 0, updated_at: 0, category: 0 }) === JSON.stringify({ ...old, pinned: 0, archived: 0, use_count: 0, updated_at: 0, category: 0 })) {
+        assert.equal(out.trash.filter((x) => x.prompt === old.prompt).length, mine.trash.filter((x) => x.prompt === old.prompt).length, `${at}: ${p.id} is not kept twice for a count, a pin or a date`);
+      }
+    }
+    for (const c of mine.categories) {
+      const now = out.categories.find((x) => x.id === c.id);
+      assert.ok(now.label === c.label && (!c.description || now.description === c.description), `${at}: the category ${c.id} keeps its name and its note`);
+    }
+    // Every number is one prompt, and the next one that is given out is free.
+    assert.equal(new Set(out.prompts.map((p) => p.id)).size, out.prompts.length, `${at}: a number is given twice`);
+    for (const kind of ["prompt", "principle"]) assert.ok(![...out.prompts, ...out.trash].some((p) => p.id === nextPromptId(out, kind).id), `${at}: the next ${kind} gets a number that is in use`);
+    const again = mergeImportedStore(out, raw, { mode: "align" });
+    assert.deepEqual([again.added, again.updated, again.trashSynced], [0, 0, 0], `${at}: the same file again changes nothing`);
+  }
+});
+
+const storeScript = fileURLToPath(new URL("../overlay/mods/prompt-manager/store.mjs", import.meta.url));
+
+test("PM30: programs that write at once lose nothing of each other, also after one that died with the lock", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pm30-")), file = path.join(dir, "prompts.json");
+  try {
+    saveStoreAtomic(file, { prompts: [], trash: [] });
+    const dead = execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" });
+    fs.writeFileSync(`${file}.lock`, JSON.stringify({ pid: Number(dead), host: os.hostname(), token: "gone" }));
+    const writer = `import { loadOrSeedStore, saveStoreAtomic } from ${JSON.stringify(storeScript)};
+      const [file, who] = process.argv.slice(1);
+      for (let k = 0; k < 8; k++) for (;;) {
+        const { store } = await loadOrSeedStore({ storePath: file, seedStarter: false });
+        store.prompts.push({ id: who + "-" + k, title: who + k, prompt: "x" });
+        if (saveStoreAtomic(file, store, { expectedRevision: store.revision }).ok) break;
+      }`;
+    const ends = await Promise.all(["A", "B", "C", "D"].map((who) => new Promise((done) => execFile(process.execPath, ["--input-type=module", "-e", writer, file, who], (err, _out, stderr) => done(err ? stderr : "")))));
+    assert.deepEqual(ends, ["", "", "", ""], "every program came to its end");
+    const now = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.deepEqual(now.prompts.map((p) => p.id).sort(), ["A", "B", "C", "D"].flatMap((w) => Array.from({ length: 8 }, (_, k) => `${w}-${k}`)), "each one's prompts are all there");
+    assert.equal(now.revision, 33, "each save has a number of its own");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("PM31: a damaged library is named and left alone, and no number of a save is ever given twice", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pm31-"));
+  try {
+    for (let seed = 3100; seed < 3155; seed++) {
+      const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], file = path.join(dir, `${seed}`, "prompts.json"), trail = [];
+      const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8") : null), good = (s) => { try { return typeof JSON.parse(s) === "object"; } catch { return false; } };
+      let n = 0, top = saveStoreAtomic(file, { prompts: [{ id: "P-01", title: `#${++n}#`, prompt: "x" }] }).revision;
+      for (let step = 0; step < 8; step++) {
+        const at = () => `seed ${seed}: ${trail.join(" · ")}`;
+        if (r() < 0.35) {
+          const which = pick(["", "", ".bak", ".rev", ".lock"]), text = read(file + which) ?? "{\"pid\":1}";
+          trail.push(`damage prompts.json${which}`);
+          fs.writeFileSync(file + which, pick([text.slice(0, int(text.length)), "", "\0\0\0\0", "7", `${text}}`]));
+        }
+        else if (r() < 0.2) { // somebody takes the file away, or puts the backup in its place
+          const back = r() < 0.6 && read(`${file}.bak`) !== null && good(read(`${file}.bak`));
+          trail.push(back ? "the backup is put back" : "the file is taken away");
+          if (back) fs.copyFileSync(`${file}.bak`, file); else fs.rmSync(file, { force: true });
+        }
+        const was = { main: read(file), bak: read(`${file}.bak`), lock: read(`${file}.lock`) }, op = pick(["save", "save", "save at", "load", "import"]);
+        trail.push(op);
+        let out = null, error = null;
+        const next = { prompts: [{ id: "P-01", title: `#${++n}#`, prompt: "x" }] };
+        try {
+          if (op === "save") out = saveStoreAtomic(file, next);
+          else if (op === "save at") { const res = saveStoreAtomic(file, next, { expectedRevision: r() < 0.5 ? top : top - 1 }); out = res.ok ? res : null; }
+          else if (op === "load") out = (await loadOrSeedStore({ storePath: file, seedStarter: false })).store;
+          else { fs.writeFileSync(path.join(dir, "in.json"), JSON.stringify(next)); out = (await importFile({ storePath: file, inPath: path.join(dir, "in.json") })).store; }
+        } catch (e) { error = e; }
+        if (error || !out) {
+          assert.deepEqual([read(file), read(`${file}.bak`)], [was.main, was.bak], `a refused ${op} leaves the files alone (${at()})`);
+          if (error) assert.match(error.message, new RegExp(path.basename(dir)), `${op} says which file it is (${at()})`);
+        } else {
+          assert.ok(was.main === null || good(was.main), `${op} over a damaged library (${at()})`);
+          assert.ok(!was.lock, `${op} past a damaged lock (${at()})`);
+          if (op === "load" && was.main !== null) assert.equal(out.revision, JSON.parse(was.main).revision);
+          else {
+            assert.ok(out.revision > top, `${op} gives out ${out.revision} again, ${top} was used (${at()})`);
+            top = out.revision;
+          }
+        }
+        // Somebody repairs what was damaged, sometimes.
+        if (r() < 0.6) fs.rmSync(`${file}.lock`, { force: true });
+        if (r() < 0.6 && !good(read(`${file}.rev`) ?? "{}")) fs.writeFileSync(`${file}.rev`, JSON.stringify({ revision: top }));
+      }
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("PM32: the store's script works through a linked folder, takes a library in parts, and refuses one that is cut off", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pm32-")), link = path.join(dir, "mods"), file = path.join(dir, "prompts.json");
+  try {
+    fs.symlinkSync(path.dirname(storeScript), link);
+    const run = (args) => new Promise((done) => execFile(process.execPath, [path.join(link, "store.mjs"), ...args, "--store", file], (err, stdout) => done({ code: err?.code ?? 0, stdout })));
+    const first = await run(["load"]);
+    assert.ok(first.stdout && JSON.parse(first.stdout).ok, "a load through the link answers");
+    let revision = JSON.parse(first.stdout).revision;
+    for (let seed = 3200; seed < 3206; seed++) {
+      const r = mulberry32(seed), lib = normalizeStore(randomLibrary(r)), text = JSON.stringify(lib), cut = seed % 3 === 0, size = 1 + Math.floor(r() * 900);
+      const parts = (cut ? text.slice(0, 1 + Math.floor(r() * (text.length - 1))) : text).match(new RegExp(`[^]{1,${size}}`, "g")).map((t, i) => { const f = path.join(dir, `in-${i}`); fs.writeFileSync(f, t); return f; });
+      const before = fs.readFileSync(file, "utf8"), res = await run(["save", ...parts.flatMap((f) => ["--in", f]), "--expected-rev", String(revision)]);
+      assert.ok(parts.every((f) => !fs.existsSync(f)), `seed ${seed}: the parts are taken away`);
+      assert.ok(res.stdout, `seed ${seed}: the script answers`);
+      assert.equal(JSON.parse(res.stdout).ok, !cut, `seed ${seed}: ${cut ? "a library that is cut off is refused" : res.stdout}`);
+      if (cut) { assert.equal(fs.readFileSync(file, "utf8"), before, `seed ${seed}: nothing of it is written`); continue; }
+      revision = JSON.parse(res.stdout).revision;
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).prompts, lib.prompts, `seed ${seed}: all of it is on disk`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("PM33: every word somebody wrote finds its prompt, however it is typed, and a list counts what is in it", () => {
+  const other = { " ": "\u3000", "\"": "\u201C", "'": "\u2019" }, wide = (s) => [...s].map((c) => other[c] ?? (c > " " && c <= "~" ? String.fromCharCode(c.charCodeAt(0) + 0xFEE0) : c)).join("");
+  for (let seed = 3400; seed < 3700; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)];
+    const lib = normalizeStore(randomLibrary(r, { text: () => pick(["", "Don't ", "say \"Hi\" ", "修 Bug ", "(A+B) "]) })), ready = preparePrompts(lib);
+    for (const scope of ["all", "archived"]) {
+      const { categoryFacets } = buildPromptPlan(ready, { scope });
+      for (const c of categoryFacets) assert.equal(c.count, lib.prompts.filter((p) => p.category === c.id && p.archived === (scope === "archived")).length, `seed ${seed}: ${c.id} in ${scope}`);
+    }
+    for (const p of lib.prompts) {
+      const written = [p.id, p.title, p.prompt, p.when_to_use, p.dont_use_when, p.anti_pattern, p.notes, p.source, ...p.tags, ...p.variants.flatMap((v) => [v.label, v.text]), lib.categories.find((c) => c.id === p.category)?.label].filter((x) => x?.trim());
+      const from = pick(written).trim(), a = int(from.length), part = r() < 0.3 ? from : from.slice(a, a + 1 + int(from.length - a)), typed = pick([(s) => s, (s) => s.toUpperCase(), wide, (s) => `  ${s}\u3000`])(part);
+      if (!typed.trim()) continue;
+      const got = buildPromptPlan(ready, { scope: p.archived ? "archived" : "all", query: typed }).items;
+      assert.ok(got.some((x) => x.id === p.id), `seed ${seed}: "${typed}" of "${from}" does not find ${p.id}`);
+      if (/^#\d+#$/.test(part)) {
+        const has = lib.prompts.filter((x) => x.archived === p.archived && (JSON.stringify(x).includes(part) || lib.categories.some((c) => c.id === x.category && c.label.includes(part))));
+        assert.deepEqual(got.map((x) => x.id).sort(), has.map((x) => x.id).sort(), `seed ${seed}: "${typed}" finds another`);
+      }
+    }
+  }
+});
+
+test("PM34: a file that is added to a library changes no word that is there, fills what is empty, and brings back nothing that was deleted", () => {
+  for (let seed = 3700; seed < 4000; seed++) {
+    const r = mulberry32(seed), at = `seed ${seed}`, mine = normalizeStore(randomLibrary(r, { name: "a" })), theirs = normalizeStore(randomLibrary(r, { name: "b" })), before = JSON.stringify([mine, theirs]);
+    const out = mergeImportedStore(mine, theirs).store, gone = mine.trash.map((p) => p.id);
+    assert.equal(JSON.stringify([mine, theirs]), before, `${at}: what was given is changed`);
+    assert.deepEqual(out.trash, mine.trash, `${at}: 回收站 stays as it is`);
+    for (const p of theirs.prompts) {
+      const old = mine.prompts.find((x) => x.id === p.id), now = out.prompts.find((x) => x.id === p.id);
+      assert.equal(Boolean(now), Boolean(old) || !gone.includes(p.id), `${at}: ${p.id}, which ${old ? "is here" : gone.includes(p.id) ? "was deleted" : "is new"}`);
+      if (!old && now) assert.deepEqual(now, p, `${at}: ${p.id} is new`);
+      if (old) for (const k of ["title", "prompt", "when_to_use", "dont_use_when", "anti_pattern", "notes", "source"]) assert.equal(now[k], old[k] || p[k], `${at}: the ${k} of ${p.id}`);
+      if (old) for (const v of [...old.variants, ...p.variants]) assert.ok(now.variants.some((x) => x.text === v.text), `${at}: a variant of ${p.id} is missing`);
+    }
+    for (const c of mine.categories) assert.deepEqual(out.categories.find((x) => x.id === c.id), { ...c, description: c.description || theirs.categories.find((x) => x.id === c.id)?.description || "" }, `${at}: the category ${c.id}`);
+  }
 });

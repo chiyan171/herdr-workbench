@@ -148,7 +148,8 @@ export function claimPendingTab(pending, allSpaces, space, currentMap, now = Dat
   if (!space || pending.space !== space.id) return { claimed: false, expired: false, nextMap: null, tabId: null };
   const shown = space.tabs ?? [];
   const before = new Set(pending.before ?? []);
-  const created = shown.find((t) => !before.has(t.id) && t.name === pending.name) ?? shown.find((t) => !before.has(t.id));
+  // By name only: another new tab is someone else's, a second module opened right after this one, say.
+  const created = shown.find((t) => !before.has(t.id) && t.name === pending.name);
   if (!created) return { claimed: false, expired: false, nextMap: null, tabId: null };
   const valid = new Set((allSpaces ?? []).flatMap((s) => (s.tabs ?? []).map((t) => t.id)));
   const nextMap = {};
@@ -175,27 +176,26 @@ export function findActiveWideKind(space, selectedTabId, panesByTab, fileTabs, t
   return null;
 }
 
+/** The tab to go back to from a module's tab: the last one that is no module's, else the first such one, else null. */
+export function findWorkingTab({ space, excludeId, lastReturnTab = null, panesByTab, fileTabs, toolTabs }) {
+  const tabs = (space?.tabs ?? []).filter((t) => t.id !== excludeId);
+  return (tabs.find((t) => t.id === lastReturnTab) ?? tabs.find((t) => !isAnyToolTab(t.id, space, panesByTab, fileTabs, toolTabs)))?.id ?? null;
+}
+
 export function decidePanelAction({
   panelId, activePanel, space, selectedTabId, panesByTab, fileTabs, toolTabs, lastReturnTab = null,
 }) {
   const slot = panelId === "git" ? "changes" : panelId;
   const wideKind = PANEL_TO_WIDE_KIND[slot] ?? null;
   const activeWide = space ? findActiveWideKind(space, selectedTabId, panesByTab, fileTabs, toolTabs) : null;
-  const resolveBackTab = (excludeId) => {
-    if (!space || !Array.isArray(space.tabs)) return null;
-    if (lastReturnTab && lastReturnTab !== excludeId && space.tabs.some((t) => t.id === lastReturnTab)) {
-      return lastReturnTab;
-    }
-    const nonTool = space.tabs.find((t) => t.id !== excludeId && !isAnyToolTab(t.id, space, panesByTab, fileTabs, toolTabs));
-    return nonTool?.id ?? space.tabs.find((t) => t.id !== excludeId)?.id ?? null;
-  };
+  const workingTab = (excludeId) => findWorkingTab({ space, excludeId, lastReturnTab, panesByTab, fileTabs, toolTabs });
 
   if (wideKind && space) {
     const wideTabId = findToolTab(wideKind, space, panesByTab, fileTabs, toolTabs);
     if (wideTabId) {
       const closePanel = Boolean(activePanel);
       if (wideTabId === selectedTabId) {
-        return { action: "close-wide", tabId: wideTabId, backTabId: resolveBackTab(wideTabId), closePanel, hideWideFiles: true };
+        return { action: "close-wide", tabId: wideTabId, backTabId: workingTab(wideTabId) ?? space.tabs.find((t) => t.id !== wideTabId)?.id ?? null, closePanel, hideWideFiles: true };
       }
       return { action: "select", tabId: wideTabId, closePanel, hideWideFiles: wideKind !== "editor" };
     }
@@ -203,7 +203,7 @@ export function decidePanelAction({
   // 3A Strict 5-module mutex: clicking module B while module A is open in wide mode exits wide mode
   // cleanly back to the working terminal and shows module B's right sidebar (zero dual-panel clutter).
   if (activeWide && activeWide.kind !== wideKind) {
-    const backTabId = resolveBackTab(activeWide.tabId);
+    const backTabId = workingTab(activeWide.tabId);
     return {
       action: "leave-wide-and-show-panel",
       leaveTabId: activeWide.tabId,

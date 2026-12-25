@@ -1704,10 +1704,10 @@ export default class AgentOrchestrator extends View {
         .child(div().text_size(11).text_color(t.dim).child("交接方式:"))
         .child(pill("ao-ho-existing", "发给已有 Agent", t, this.handoffDestKind === "existing", (_e, cx) => { this.handoffDestKind = "existing"; cx.notify(); }))
         .child(pill("ao-ho-newtab", "按 Profile 新开 Agent", t, this.handoffDestKind === "new-tab", (_e, cx) => { this.handoffDestKind = "new-tab"; cx.notify(); })))
-      .when(this.handoffDestKind === "existing", (e) => e.child(h_flex().flex_none().gap(5).items_center().flex_wrap()
+      .when(this.handoffDestKind === "existing", (e) => e.child(h_flex().id("ao-handoff-targets").flex_none().max_h(80).overflow_y_scroll().gap(5).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("目标 Agent:"))
         .when(!destTerms.length, (x) => x.child(div().text_size(11).text_color(t.muted).child("无其他运行中 Agent（可切换「按 Profile 新开」或复制）")))
-        .children(destTerms.slice(0, 5).map((tm) => {
+        .children(destTerms.map((tm) => {
           const addr = String(tm.address ?? tm.id);
           return pill(`ao-hd-${addr.replace(/[^a-zA-Z0-9_-]/g, "_")}`, `${tm.title || addr} (${tm.status || "idle"})`, t, addr === this.handoffTarget,
             (_e, cx) => { this.handoffTarget = addr; cx.notify(); });
