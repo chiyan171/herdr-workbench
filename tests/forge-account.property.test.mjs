@@ -11,9 +11,11 @@ import path from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { accountEnv, readForgeConfig } from "../overlay/mods/git-panel/account-env.mjs";
+import { accountEnv, envFor, readForgeConfig } from "../overlay/mods/git-panel/account-env.mjs";
+import { buildLaunchArgv } from "../overlay/mods/agent-orchestrator/profiles-core.js";
 import { accountFor, accountHosts, accountOf, bindAccount, bindPlaces, withFound } from "../overlay/mods/git-panel/forge-account.js";
 import { buildForgeEnvPairs, deleteForgeProfile, detectRemotes, extractLocalForgeDefaults, hostTrouble, normalizeForgeConfig, repoMatchesConfiguredHost, selectForgeProfile, tokenGoesTo, upsertForgeProfile } from "../overlay/mods/git-panel/forge-core.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
 import { certificate } from "./tls.mjs";
 
 const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "forge-account-"))), at = (...p) => path.join(HOME, ...p);
@@ -421,4 +423,355 @@ test("FA13: on Windows a comment arrives as it was written, whoever is logged in
     assert.equal(args[args.indexOf("--repo") + 1], "acme/app");
   }
   assert.ok(!W.ran.some(([cmd]) => /powershell/i.test(cmd)));
+});
+
+// ---- the same as rules over made-up accounts
+
+const dice = (seed) => { const r = mulberry32(seed), n = (k) => Math.floor(r() * k); return { r, n, of: (list) => list[n(list.length)], yes: (p = 0.5) => r() < p }; };
+const SERVERS = { github: ["github.com", "ghe.corp", "ghe.corp:8443"], gitlab: ["gitlab.com", "gl.corp", "gl.corp:8443"] };
+const nameOf = (server, place) => (["github.com", "gitlab.com"].includes(server) && place.split("/").length === 2 ? place : `${server}/${place}`);
+// Accounts of one provider, bound to some places, and repositories: { spec, server, place }.
+function people(d, provider) {
+  const places = (deep) => ["acme/app", "acme/site", "me/app", ...(deep ? ["acme/team/app", "acme/team/sub/app"] : [])];
+  const repos = SERVERS[provider].flatMap((server) => places(provider === "gitlab").map((place) => ({ server, place, spec: nameOf(server, place) })));
+  const profiles = Array.from({ length: 1 + d.n(4) }, (_, i) => ({ id: `p${i}`, host: d.of(SERVERS[provider]), token: d.yes(0.75) ? `tok-${provider}-${i}-${MARK}` : "", proxy: d.yes(0.3) ? `http://u:${MARK}@proxy.test:1` : "" }));
+  const bindings = {};
+  for (let i = d.n(6); i > 0; i--) { const { server, place } = d.of(repos), parts = place.split("/"); bindings[[server, ...parts.slice(0, 1 + d.n(parts.length))].join("/")] = d.of(profiles).id; }
+  return { config: { activeProfileId: d.of(profiles).id, profiles, bindings }, repos };
+}
+// Whose token goes along, worked out in another way than forge-account.js does it: the longest binding that covers the
+// repository and whose account is of its server, else the active account if that is of its server, else nobody's.
+function tokenOf({ activeProfileId, profiles, bindings }, { server, place }) {
+  const by = (id) => profiles.find((p) => p.id === id), covers = Object.entries(bindings).filter(([k, id]) => `${server}/${place}/`.startsWith(`${k}/`) && by(id).host === server).sort((a, b) => b[0].length - a[0].length)[0];
+  const who = covers ? by(covers[1]) : by(activeProfileId);
+  return who.host === server && who.token ? who.token : null;
+}
+const saved = (provider, config) => ({ github: { profiles: [{ id: "none", host: "github.com" }] }, gitlab: { profiles: [{ id: "none", host: "gitlab.com" }] }, [provider]: config });
+const SHA = "a".repeat(40);
+// What gh or glab was run with, wherever: { on, token, args }. Everything is answered at once.
+function listen() {
+  const calls = [];
+  W.answer = async (cmd, args, opts) => {
+    const job = /env-run\.mjs$/.test(args[0] ?? "") ? JSON.parse(fs.readFileSync(args[1], "utf8")) : null, line = [cmd, ...args], i = line.findIndex((a) => /(^|\/)(gh|glab)$/.test(a));
+    if (cmd === "git") return { code: 0, stdout: args[0] === "remote" ? `origin\thttps://${opts.cwd.slice(3)}.git (fetch)\norigin\thttps://${opts.cwd.slice(3)}.git (push)\n` : "", stderr: "" };
+    if (i < 0) return { code: 1, stdout: "", stderr: "" };
+    const pairs = job ? job.env : line.slice(0, i), token = pairs.find((p) => /^\w*TOKEN=/.test(p))?.replace(/^\w+=/, "") ?? null, rest = line.slice(i + 1), said = rest.join(" ");
+    calls.push({ on: (job ? job.on : opts.on) ?? null, token, args: rest, ...(job && { server: job.server }) });
+    const pr = { number: 7, iid: 7, title: "T", state: "OPEN", url: "https://github.com/acme/app/pull/7" };
+    return { code: 0, stderr: "", stdout: line.includes("job-log") ? "BEGIN_LOG\nmine\n\n0\n" : /diff 7/.test(said) ? "diff" : /\.head\.sha/.test(said) ? SHA : /--log-failed/.test(said) ? "mine" : /--jq|auth status/.test(said) ? "me" : /^api user/.test(said) ? '{"username":"me"}' : / list |projects\?/.test(` ${said}`) ? JSON.stringify([pr]) : JSON.stringify(pr) };
+  };
+  return calls;
+}
+const ASKS = {
+  list: [(p, r, at) => cli.listItems(p, { ...at, repo: r }), (x) => x[0].number === 7],
+  view: [(p, r, at) => cli.viewItem(p, 7, { ...at, repo: r }), (x) => x.number === 7],
+  diff: [(p, r, at) => cli.readItemDiff(p, 7, { ...at, repo: r }), (x) => x === "diff"],
+  comment: [(p, r, at) => cli.commentItem(p, 7, "hello", { ...at, repo: r })],
+  review: [(p, r, at) => cli.reviewItem(p, 7, { action: "approve", sha: SHA, body: "fine" }, { ...at, repo: r }), (x) => x === null],
+  close: [(p, r, at) => cli.setCloseState(p, 7, true, { ...at, repo: r })],
+  draft: [(p, r, at) => cli.setDraftState(p, 7, false, { ...at, repo: r })],
+  update: [(p, r, at) => cli.updateBranch(p, 7, { ...at, repo: r })],
+  checkout: [(p, r, at) => cli.checkoutItem(p, 7, { ...at, repo: r })],
+  marks: [async (_p, r, at) => hub.read(at.cwd, at.on, r), (x) => x.prs[0].number === 7],
+  jobs: [(_p, r, at) => hub.failedJobs({ id: 5 }, at.cwd, at.on, r)],
+  log: [(_p, r, at) => hub.failedLog("9", at.cwd, at.on, r), (x) => x.includes("mine")],
+};
+
+test("FA20: whatever the panel asks gh or glab, the account of the repository asks it, from here, and nobody can read a token in it", { skip: NO_SH }, async () => {
+  globalThis.fetch = async () => { throw new Error("offline"); };
+  const unsaid = [];
+  for (let seed = 1; seed <= 150; seed++) {
+    const d = dice(seed), provider = d.of(["github", "gitlab"]), { config, repos } = people(d, provider), known = repos.filter((r) => tokenOf(config, r)), repo = d.of(known.length && d.yes() ? known : repos), on = d.yes(0.4) ? "box" : null, asked = Object.keys(ASKS)[seed % (provider === "github" ? 12 : 9)];
+    // A remote on a server that no account names is not known, so nothing is checked out from it.
+    const op = asked === "checkout" && ![`${provider}.com`, ...config.profiles.map((p) => p.host)].includes(repo.server) ? "view" : asked;
+    W.platform = d.of(["macos", "linux", "windows"]);
+    await cli.saveForgeConfig(saved(provider, config));
+    W.ran = [];
+    const calls = listen(), want = tokenOf(config, repo), said = `seed ${seed}: ${op} of ${repo.spec}${on ? " on a machine" : ""}, ${W.platform}`, [ask, right = () => true] = ASKS[op];
+    let got;
+    await assert.doesNotReject(async () => { got = await ask(provider, repo.spec, { cwd: `/w/${repo.server}/${repo.place}`, on }); }, said);
+    assert.ok(right(got), `${said}: ${JSON.stringify(got)}`);
+    assert.ok(calls.length, said);
+    for (const c of calls) {
+      assert.equal(c.token, want, said);
+      if (c.server !== undefined && c.server !== repo.server && !/^api user/.test(c.args.join(" "))) unsaid.push(said);
+      // The working tree is there. The marks come from there only without a token here.
+      assert.equal(c.on, op === "checkout" || (["marks", "jobs", "log"].includes(op) && !want) ? on : null, said);
+    }
+    assert.equal(W.ran.flat().filter((a) => String(a).includes(MARK)).length, 0, `seed ${seed}: arguments with a secret in them, ${op}${on ? " on a machine" : ""}`);
+    assert.deepEqual(left(), [], said);
+  }
+  assert.deepEqual(unsaid, [], "env-run.mjs must know whom is asked, to keep a token of the surroundings back");
+});
+
+test("FA21: a server that sends a question on to another one gives it no token", { skip: NO_SH }, async () => {
+  for (let seed = 1; seed <= 120; seed++) {
+    const d = dice(seed), provider = d.of(["github", "gitlab"]), { config, repos } = people(d, provider), repo = d.of(repos), op = d.of(["list", "view", "diff", "me", "repos", "test"]), account = config.profiles.find((p) => p.id === config.activeProfileId);
+    const own = new Set(config.profiles.flatMap((p) => (p.host === "github.com" ? ["github.com", "api.github.com"] : [p.host]))), seen = [];
+    globalThis.fetch = async (url, { headers = {} } = {}) => {
+      const { host, protocol } = new URL(url);
+      seen.push({ host, protocol, headers });
+      return Response.json(/user$/.test(url) ? { login: "me", username: "me" } : []);
+    };
+    await cli.saveForgeConfig(saved(provider, config));
+    listen();
+    const at = { cwd: "/w/x", on: null };
+    await ({ me: () => cli.readMe(provider, { ...at, repo: repo.spec }), repos: () => cli.listRepos(provider, at), test: () => cli.testForgeConnection(provider, account, at) }[op] ?? (() => ASKS[op][0](provider, repo.spec, at)))();
+    for (const { host, protocol, headers } of seen) {
+      // As fetch follows a redirect to another server: this one header is dropped, the others go along.
+      const there = Object.keys(headers).filter((k) => k.toLowerCase() !== "authorization" && headers[k].includes(MARK));
+      assert.deepEqual(there, [], `seed ${seed}: ${op}, headers that go along with the token in them`);
+      assert.ok(own.has(host) && protocol === "https:", `seed ${seed}: ${host}`);
+      const mine = config.profiles.find((p) => p.token && JSON.stringify(headers).includes(p.token));
+      assert.ok(host === mine.host || host === `api.${mine.host}`, `seed ${seed}: the token for ${mine.host} went to ${host}`);
+    }
+  }
+});
+
+test("FA22: a token goes to an address only when its server, its port and https are the account's own, however the address is written", () => {
+  for (let seed = 1; seed <= 3000; seed++) {
+    const d = dice(seed), provider = d.of(["github", "gitlab"]), home = `${provider}.com`, account = d.of(["", home, "forge.corp", "forge.corp:8443"]), [own, port = "443"] = (account || home).split(":");
+    // An address built from parts, so that it is known whose it is.
+    const host = d.of([own, own, own, `${own}.evil.test`, `evil.test`, `x${own}`, own.replace(".", "-")]), at = d.of([port, port, port, "443", "8443", "444"]), scheme = d.of(["https", "https", "https", "HTTPS", "http", "ftp"]), user = d.of(["", "", "", `${own}@`, `${own}:${port}@`, "me:x@", "@"]);
+    const written = d.yes(0.2) ? host.toUpperCase() : host, tail = d.of(["", "/a.png", `/${own}/a`, `?x=${own}`, `#@${own}/`, `/@${own}`, "/\\@x"]), address = `${scheme}://${user}${written}${at === "443" && d.yes() ? "" : `:${at}`}${tail}`;
+    assert.equal(tokenGoesTo(address, provider, account), scheme.toLowerCase() === "https" && user.length < 2 && host === own && at === port, `seed ${seed}: ${address} with an account on ${account || "nowhere named"}`);
+  }
+  // GitHub's two other servers are github.com's alone.
+  for (const host of ["", "github.com", "ghe.corp"]) for (const other of ["api.github.com", "raw.githubusercontent.com"]) assert.equal(tokenGoesTo(`https://${other}/x`, "github", host), host !== "ghe.corp", `${host} ${other}`);
+});
+
+test("FA23: a clone carries the token of its own server only, wherever its address points", { skip: NO_SH }, async () => {
+  const jobs = [];
+  for (let seed = 1; seed <= 120; seed++) {
+    const d = dice(seed), provider = d.of(["github", "gitlab"]), { config, repos } = people(d, provider), repo = d.of(repos);
+    await cli.saveForgeConfig(saved(provider, config));
+    W.answer = (_cmd, args) => { if (args[1] === "--job") jobs.push(JSON.parse(fs.readFileSync(args[2], "utf8"))); return { code: 0, stdout: "{}", stderr: "" }; };
+    await cli.syncRepoToLocal({ provider, repo: { provider, spec: repo.spec, name: "app" }, parentDir: "/p", folderName: "app", profile: (await cli.loadForgeConfig())[provider] });
+    const job = jobs.at(-1), said = `seed ${seed}: ${repo.spec}`;
+    assert.equal(job.token || null, tokenOf(config, repo), said);
+    assert.equal(job.cloneUrl.replace(/^\w+:\/\//, "").split("/")[0], repo.server, said);
+    assert.ok(!JSON.stringify(W.ran).includes(MARK), said);
+    W.ran = [];
+  }
+});
+
+test("FA24: accounts that are switched show at once what each of them saw before, and never what another one saw", { skip: NO_SH }, async () => {
+  for (let seed = 1; seed <= 15; seed++) {
+    const d = dice(seed), profiles = [0, 1, 2].slice(0, 2 + d.n(2)).map((i) => ({ id: `p${i}`, host: "github.com", token: `tok-${seed}-${i}-${MARK}` })), had = new Set();
+    globalThis.fetch = async (_url, { headers }) => Response.json([{ number: 1, title: headers.Authorization, state: "open", html_url: "https://github.com/acme/app/pull/1" }]);
+    listen();
+    await cli.saveForgeConfig(saved("github", { activeProfileId: "p0", profiles }));
+    let now = "p0";
+    for (let step = 0; step < 12; step++) {
+      const shown = cli.peekCached(cli.listCacheKey("github", { repo: "acme/app" })), said = `seed ${seed}, step ${step}: ${now} after ${[...had]}`;
+      assert.equal(shown?.[0].title ?? null, had.has(now) ? `Bearer ${profiles.find((p) => p.id === now).token}` : null, said);
+      if (d.yes(0.6)) { await cli.listItems("github", { cwd: "/w/x", repo: "acme/app" }); had.add(now); }
+      if (d.yes(0.8)) await cli.switchForgeProfile("github", now = d.of(profiles).id);
+    }
+  }
+});
+
+test("FA25: a token without a server goes to the public one, whatever server this computer knows", { skip: NO_SH }, async () => {
+  for (let seed = 1; seed <= 300; seed++) {
+    const d = dice(seed), provider = d.of(["github", "gitlab"]), home = `${provider}.com`, found = { github: { host: d.of(["", "ghe.corp"]), token: d.of(["", "tok-found"]) }, gitlab: { host: d.of(["", "gl.corp"]), token: d.of(["", "tok-found"]) } };
+    const token = d.of(["", "tok-a"]), config = withFound(normalizeForgeConfig({ [provider]: { activeProfileId: "a", profiles: [{ id: "b", host: "third.test", token: "tok-b" }, { id: "a", host: "", token }] } }), found)[provider];
+    for (const server of [home, "ghe.corp", "gl.corp", "other.test"]) {
+      const env = buildForgeEnvPairs(provider, accountFor(config, provider, `${server}/o/r`)), sent = env.find((p) => /TOKEN=/.test(p))?.split("=")[1] ?? null;
+      // A token of its own is the public server's; without one the account is the one that this computer knows.
+      const want = token ? (server === home ? token : null) : server === found[provider].host && found[provider].token ? "tok-found" : null;
+      assert.equal(sent, want, `seed ${seed}: ${provider} ${server} ${JSON.stringify([token, found[provider]])}`);
+    }
+    // An account that is only tried has no repository: glab must be told the server.
+    const tried = buildForgeEnvPairs("gitlab", { host: "", token: "tok-a", proxy: d.of(["", "http://p"]) });
+    assert.ok(tried.includes("GITLAB_HOST=gitlab.com"), `seed ${seed}: ${tried}`);
+  }
+});
+
+test("FA26: a server under a path is refused before anything is asked, any other address is taken, and a project that is not there says why", { skip: NO_SH }, async () => {
+  for (let seed = 1; seed <= 200; seed++) {
+    const d = dice(seed), server = d.of(["corp.com", "gl.corp", "203.0.113.7", "localhost"]) + d.of(["", ":8443"]), deep = d.yes(), host = d.of(["", "https://", "http://", "HTTPS://"]) + server + (deep ? `/${d.of(["gitlab", "a/b", "x"])}` : "") + d.of(["", "/", " "]);
+    assert.equal(Boolean(hostTrouble(host)), deep, `seed ${seed}: ${host}`);
+    let asked = 0;
+    globalThis.fetch = async () => { asked++; return Response.json({ username: "me" }); };
+    W.answer = async (_c, args) => { if (args.some((a) => /glab$/.test(a))) asked++; return { code: 0, stdout: '{"username":"me"}', stderr: "" }; };
+    const said = await cli.testForgeConnection("gitlab", { host: host.trim().replace(/\/$/, ""), token: "tok-a" }, { cwd: HOME });
+    assert.deepEqual([said.ok, asked > 0], [!deep, !deep], `seed ${seed}: ${host} ${said.detail}`);
+    // host/path/group/project: it looks like a group in a group.
+    const parts = 2 + d.n(3), repo = [d.of(["gitlab.com", "corp.com"]), ...Array.from({ length: parts }, (_, i) => `g${i}`)].join("/");
+    W.answer = async (_c, args) => (args.some((a) => /glab$/.test(a)) ? { code: 1, stdout: "", stderr: "404 {message: 404 Project Not Found}" } : { code: 1, stdout: "", stderr: "" });
+    await assert.rejects(cli.runCli("gitlab", ["mr", "list"], { cwd: HOME, repo }), (e) => /子路径/.test(e.message) === (parts > 2 && repo.startsWith("corp.com")), `seed ${seed}: ${repo}`);
+  }
+});
+
+// The programs without the panel, with a home of their own and a gh and a glab that only write down whose token they got.
+const ALONE = at("alone"), ASKED = at("asked");
+if (!NO_SH) {
+  fs.mkdirSync(path.join(ALONE, "data/git-panel/reviews"), { recursive: true });
+  fs.mkdirSync(path.join(ALONE, "data/herdr-workbench"), { recursive: true });
+  for (const name of ["gh", "glab"]) fs.writeFileSync(path.join(ALONE, name), `#!/bin/sh\nfor a; do case $a in user|graphql|repos/*|projects/*|/*) where=$a;; esac; done\necho "$RUN \${GH_TOKEN}\${GH_ENTERPRISE_TOKEN}\${GITLAB_TOKEN}" >> '${ASKED}'\necho '{}'\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(ALONE, "data/herdr-workbench/runtime-env.json"), JSON.stringify({ node: process.execPath, gh: path.join(ALONE, "gh"), glab: path.join(ALONE, "glab") }));
+}
+const alone = (run, program, { provider, spec, config }, more = {}) => new Promise((done) => {
+  const app = path.join(ALONE, String(run)), dir = path.join(app, "data/git-panel/reviews"), file = path.join(app, "job.json");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.cpSync(path.join(ALONE, "data/herdr-workbench"), path.join(app, "data/herdr-workbench"), { recursive: true });
+  fs.writeFileSync(path.join(app, "data/git-panel/forge-config.json"), config);
+  const op = { "review-cli.mjs": "load", "pr-cli.mjs": "state", "pr-look.mjs": "look" }[program], job = JSON.stringify({ op, dir, id: "x", provider, repo: spec, number: 7, own: [], mark: "", pr: { provider, repo: spec, number: 7 }, bin: path.join(ALONE, provider === "github" ? "gh" : "glab"), ...more });
+  fs.writeFileSync(file, job);
+  const child = execFile(process.execPath, [fileURLToPath(new URL(`git-panel/${program}`, MODS)), program === "pr-look.mjs" ? app : file], { env: { ...env, RUN: String(run), ...more.env } }, (_e, stdout) => done(stdout));
+  child.stdin.on("error", () => {}).end(job);
+});
+const askedBy = (run) => (fs.existsSync(ASKED) ? fs.readFileSync(ASKED, "utf8").split("\n").filter((l) => l.startsWith(`${run} `)).map((l) => l.slice(String(run).length + 1) || null) : []);
+const PROGRAMS = ["review-cli.mjs", "pr-cli.mjs", "pr-look.mjs"];
+
+test("FA27: a review, a merge and a look go out as the account of the repository, and with no token of the surroundings that is for another server", { skip: NO_SH }, async () => {
+  fs.rmSync(ASKED, { force: true });
+  await Promise.all([...Array(12)].map(async (_, i) => {
+    const d = dice(1000 + i), provider = d.of(["github", "gitlab"]), { config, repos } = people(d, provider), repo = d.of(repos), program = PROGRAMS[i % 3], run = `r${i}`;
+    // What the person's shell has: a token, and the server that it is for.
+    const its = d.of(SERVERS[provider].slice(1)), loose = provider === "github" ? { GH_ENTERPRISE_TOKEN: "tok-loose", GH_HOST: its } : { GITLAB_TOKEN: "tok-loose", GITLAB_HOST: d.of([its, `https://${its}/`]) };
+    await alone(run, program, { provider, spec: repo.spec, config: JSON.stringify(saved(provider, config)) }, { env: loose });
+    const got = askedBy(run), want = tokenOf(config, repo) ?? (repo.server === its ? "tok-loose" : null), said = `seed ${1000 + i}: ${program} on ${repo.spec}, the shell's is for ${its}`;
+    assert.ok(got.length, `${said}: nothing was asked`);
+    // GitHub's own token and that of the surroundings have two names, and gh takes the one for the server.
+    for (const token of got) assert.equal(token?.replace(repo.server === "github.com" ? "tok-loose" : /(?<=.)tok-loose$/, "") || null, want, said);
+  }));
+});
+
+test("FA28: accounts that are cut off in the middle send nothing, wherever they are cut", { skip: NO_SH }, async () => {
+  fs.rmSync(ASKED, { force: true });
+  await Promise.all([...Array(6)].map(async (_, i) => {
+    const d = dice(2000 + i), provider = d.of(["github", "gitlab"]), { config, repos } = people(d, provider), whole = JSON.stringify(saved(provider, config)), cut = d.n(whole.length), run = `c${i}`;
+    const said = await alone(run, d.of(PROGRAMS.slice(0, 2)), { provider, spec: d.of(repos).spec, config: whole.slice(0, cut) });
+    assert.deepEqual([askedBy(run).length, JSON.parse(said).error?.kind], [0, "refused"], `seed ${2000 + i}, cut at ${cut}: ${said}`);
+  }));
+});
+
+test("FA29: a token of the surroundings is given only for the server that is named with it", () => {
+  const LOOSE = { github: [["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"], ["GH_HOST"]], gitlab: [["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"], ["GITLAB_HOST", "GITLAB_URI", "GL_HOST"]] };
+  const before = { ...process.env };
+  try {
+    for (let seed = 1; seed <= 400; seed++) {
+      const d = dice(seed), provider = d.of(["github", "gitlab"]), [tokens, names] = LOOSE[provider], home = `${provider}.com`, its = d.of(["", "own.corp", home]), about = d.of(["own.corp", home, "evil.test", "own.corp:8443"]);
+      for (const k of [...tokens, ...names]) delete process.env[k];
+      const token = d.of(tokens);
+      process.env[token] = "tok-loose";
+      if (its) process.env[d.of(names)] = d.of(["", "https://"]) + its;
+      const config = normalizeForgeConfig(saved(provider, { profiles: [{ id: "a", host: "third.test", token: "tok-a" }] }));
+      // Without a server named the program takes it for its public one.
+      assert.equal(envFor(config, provider, `${about}/o/r`)[token], about === (its || home) ? "tok-loose" : undefined, `seed ${seed}: ${token} for ${its || "nobody"}, asked about ${about}`);
+    }
+  } finally { for (const k of Object.keys(process.env)) if (!(k in before)) delete process.env[k]; Object.assign(process.env, before); }
+});
+
+test("FA30: the login that this computer has is asked for by the server it is kept for", { skip: NO_SH }, async (t) => {
+  const files = { github: at(".config/gh/hosts.yml"), gitlab: at(".config/glab-cli/config.yml") }, was = fs.existsSync(files.gitlab) ? fs.readFileSync(files.gitlab) : null;
+  t.after(() => { fs.rmSync(files.github, { force: true }); if (was) fs.writeFileSync(files.gitlab, was); else fs.rmSync(files.gitlab, { force: true }); });
+  for (const f of Object.values(files)) fs.mkdirSync(path.dirname(f), { recursive: true });
+  // As gh and glab: without a server they tell the login of whatever server is their default.
+  W.answer = async (_cmd, args) => {
+    const line = /env-run\.mjs$/.test(args[0]) ? args.slice(2) : args, server = line.includes("--hostname") ? line[line.indexOf("--hostname") + 1] : "default.test";
+    return { code: 0, stdout: line.includes("status") ? "" : `tok@${server}\n`, stderr: line.includes("status") ? `${server}\n  ✓ Token: tok@${server}\n` : "" };
+  };
+  for (let seed = 1; seed <= 60; seed++) {
+    const d = dice(seed), gh = d.of(["github.com", "ghe.corp", "git.example.org"]), gl = d.of(["gitlab.com", "gl.corp"]);
+    fs.writeFileSync(files.github, `${gh}:\n    user: me\n    git_protocol: https\n`);
+    fs.writeFileSync(files.gitlab, `host: ${gl}\nhosts:\n    ${gl}:\n        api_host: ${gl}\n`);
+    for (const [provider, host] of [["github", gh], ["gitlab", gl]]) {
+      const { cli: found } = await cli.detectForgeImportSources(provider, { force: true });
+      assert.deepEqual([found.host, found.token], [host, `tok@${host}`], `seed ${seed}: ${provider}`);
+    }
+  }
+});
+
+// What a program gets from a line for Windows PowerShell 5.1: its strings, then the one command line that it makes of them
+// (it puts quotes around white space and escapes none), then how a C program reads that line.
+function powershell(line) {
+  const strings = [], last = line.slice(line.lastIndexOf("& '") + 2), q = "'\u2018\u2019\u201a\u201b";
+  for (let i = 0; i < last.length; i++) {
+    if (!q.includes(last[i])) { assert.equal(last[i], " ", `outside of a string: ${last.slice(i)}`); continue; }
+    let s = "";
+    for (i++; !(q.includes(last[i]) && !q.includes(last[i + 1] ?? "x")); i++) { assert.ok(i < last.length, "a string without an end"); s += last[i]; if (q.includes(last[i])) i++; }
+    strings.push(s);
+  }
+  const quotes = (a) => { let n = 0, need = false; for (let i = 0; i < a.length; i++) { if (a[i] === '"' && a[i - 1] !== "\\") n++; else if (/\s/.test(a[i]) && n % 2 === 0) need = true; } return need; };
+  const raw = strings.slice(1).map((a) => (quotes(a) ? `"${a}"` : a)).join(" "), out = [];
+  let cur = "", inside = false, any = false;
+  for (let i = 0; i <= raw.length; i++) {
+    if (i === raw.length || (/[ \t]/.test(raw[i]) && !inside)) { if (any) out.push(cur); cur = ""; any = false; continue; }
+    any = true;
+    let n = 0;
+    while (raw[i] === "\\") { n++; i++; }
+    if (raw[i] !== '"') { cur += "\\".repeat(n); if (n) { i--; continue; } cur += raw[i] ?? ""; continue; }
+    cur += "\\".repeat(n >> 1);
+    if (n % 2) cur += '"'; else inside = !inside;
+  }
+  return [strings[0], ...out];
+}
+// Words with everything that a shell or a command line has a use for. No backslash at the end, which this PowerShell loses by itself.
+const nasty = (d, many) => `x${Array.from({ length: 1 + d.n(many) }, () => d.of(['"', '""', "'", "\u2019", "\\", '\\"', " ", "a", "é", "$env:PATH", "`n", "%PATH%", "--repo", "| & ;", "$(1)"])).join("")}z`;
+
+test("FA31: on Windows a comment arrives as it was written, whatever is in it", { skip: NO_SH }, async () => {
+  W.platform = "windows";
+  const got = [];
+  W.answer = (cmd, args) => {
+    const line = /powershell/i.test(cmd) ? powershell(args.at(-1)) : /env-run\.mjs$/.test(args[0]) ? args.slice(2) : [cmd, ...args];
+    if (line.includes("comment") || line.includes("note")) got.push(line);
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  for (let seed = 1; seed <= 200; seed++) {
+    const d = dice(seed), provider = d.of(["github", "gitlab"]), body = nasty(d, 12), repo = `${provider}.com/acme/app`;
+    await cli.commentItem(provider, 7, body, { cwd: HOME, repo });
+    assert.deepEqual(got.at(-1).slice(1), provider === "github" ? ["pr", "comment", "7", "--body", body, "--repo", repo] : ["mr", "note", "7", "-m", body, "-R", repo], `seed ${seed}`);
+  }
+  // And env-run.mjs hands them on.
+  W.answer = null;
+  for (let seed = 1; seed <= 3; seed++) {
+    fs.rmSync(at("calls"), { force: true });
+    const body = nasty(dice(seed), 30);
+    await cli.commentItem("github", 7, body, { cwd: HOME, repo: "acme/app" });
+    assert.equal(lines("calls")[0]?.args[4], body, `seed ${seed}`);
+  }
+});
+
+test("FA32: on Windows an agent gets its own arguments as they are in its profile, also when that sets variables", () => {
+  for (let seed = 1; seed <= 500; seed++) {
+    const d = dice(seed), args = Array.from({ length: 1 + d.n(4) }, () => nasty(d, 8)), launch = buildLaunchArgv({ id: "a", name: "A", command: "C:\\Program Files\\it's\\agent.exe", args, env: d.yes(0.8) ? { KEY: nasty(d, 4).replaceAll("&", "") } : {} }, { platform: "windows" });
+    assert.deepEqual(/powershell/.test(launch[0]) ? powershell(launch.at(-1)) : launch, ["C:\\Program Files\\it's\\agent.exe", ...args], `seed ${seed}: ${JSON.stringify(launch)}`);
+  }
+});
+
+test("FA33: a picture is fetched with the token only from the account's own server, in the one header that is dropped when it is sent on", { skip: NO_SH }, async () => {
+  for (let seed = 1; seed <= 100; seed++) {
+    const d = dice(seed), provider = d.of(["github", "gitlab"]), { config, repos } = people(d, provider), repo = d.of(repos), [host, port] = d.of(["github.com", "gitlab.com", "ghe.corp:8443", "gl.corp", "gl.corp:8443", "evil.test"]).split(":");
+    const address = `${d.of(["https", "https", "http"])}://${d.of(["", "", `${repo.server.split(":")[0]}@`])}${host}${port ? `:${port}` : ""}/pic-${seed}.png`, said = `seed ${seed}: ${address} in ${repo.spec}`, seen = [];
+    W.ran = [];
+    W.answer = (_cmd, args) => { const k = args.indexOf("-K"); if (k >= 0) seen.push(...fs.readFileSync(args[k + 1], "utf8").split("\n")); if (args.includes("-o")) fs.writeFileSync(args[args.indexOf("-o") + 1], "x"); return { code: args.includes("-s") ? 1 : 0, stdout: "", stderr: "" }; };
+    await cli.saveForgeConfig(saved(provider, config));
+    await cli.downloadForgeAttachment(provider, { url: address, name: "a", ext: "png" }, { repo: repo.spec }).catch(() => {});
+    assert.ok(!JSON.stringify(W.ran).includes(MARK), `${said}: in the list of processes`);
+    const header = seen.filter((l) => l.startsWith("header")), all = header.join();
+    assert.deepEqual(header.map((l) => l.split(":")[0]).filter((l) => l !== 'header = "Authorization'), [], `seed ${seed}`);
+    // Whose account asks is accountOf's; whatever it is, its own server is the only one that may hear its token.
+    for (const p of config.profiles) if (p.token && all.includes(p.token)) assert.equal(address.startsWith(`https://${p.host}/`), true, `${said}: ${all}`);
+    const active = config.profiles.find((p) => p.id === config.activeProfileId);
+    if (!Object.keys(config.bindings).length && active.token && address.startsWith(`https://${active.host}/`)) assert.ok(all.includes(active.token), `${said}: its own server gets it`);
+  }
+});
+
+test("FA34: a gh that does not know a field still shows the pull request when it can do without it, and names the field when not", async () => {
+  await cli.saveForgeConfig({});
+  for (let seed = 1; seed <= 60; seed++) {
+    const d = dice(seed), missing = [...(d.yes() ? ["autoMergeRequest"] : []), ...(d.yes(0.3) ? [d.of(["title", "reviews", "headRefOid", "statusCheckRollup"])] : [])], said = `seed ${seed}: without ${missing}`;
+    W.answer = (_cmd, args) => {
+      if (!args.includes("--json")) return { code: 0, stdout: "me", stderr: "" };
+      const no = args[args.indexOf("--json") + 1].split(",").find((f) => missing.includes(f));
+      return no ? { code: 1, stdout: "", stderr: `Unknown JSON field: "${no}"\nAvailable fields:\n  author\n  url` }
+        : { code: 0, stdout: JSON.stringify({ number: seed, title: `T${seed}`, state: "OPEN", author: { login: "a" }, ...(!missing.length && { autoMergeRequest: { enabledBy: { login: "bob" } } }) }), stderr: "" };
+    };
+    const [other] = missing.filter((f) => f !== "autoMergeRequest"), got = await cli.viewItem("github", seed, { cwd: HOME, repo: "acme/app", force: true }).then((x) => [x.title, x.autoMerge?.by ?? null], (e) => e.message);
+    if (other) assert.ok(String(got).includes(other), `${said}: ${got}`);
+    else assert.deepEqual(got, [`T${seed}`, missing.length ? null : "bob"], said);
+  }
+  W.answer = null;
 });

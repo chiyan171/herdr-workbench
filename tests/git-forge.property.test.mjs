@@ -762,7 +762,7 @@ test("GF28: what others wrote reaches an agent only between fences, and the reas
       assert.ok(!/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(prompt), `seed ${seed}, ${what}: a control character`);
       // The title is one line of its own, which says what it is.
       const free = outside(prompt).split("\n").filter((l) => !l.startsWith("- 编号: "));
-      assert.ok(!free.join("\n").includes(EVIL), `seed ${seed}, ${what}: ${JSON.stringify(free)}`);
+      assert.ok(!free.join("\n").includes(EVIL), `seed ${seed}, ${what}: ${JSON.stringify(free.filter((l) => l.includes(EVIL)).map((l) => l.slice(0, 60)))}`);
     }
     for (const what of ["ci", "watch"]) for (const [i, c] of failed.slice(0, 20).entries()) {
       assert.ok(prompts[what].includes(`${i + 1}. ${c.name}${c.url ? ` ${c.url}` : ""}`), `seed ${seed}, ${what}: ${c.name}`);
