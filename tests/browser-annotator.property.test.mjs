@@ -13,7 +13,10 @@ import {
   parseAgentTerminals,
 } from "../overlay/mods/browser-annotator/annotator-core.js";
 import { createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
+import { CHILD_FRAME_PICKER_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "../overlay/mods/browser-annotator/annotator-overlay.js";
 import { extractWebMatchHint, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
+import { create, does, inlineStyles, makePage } from "./page-stand-in.mjs";
 
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
 
@@ -250,17 +253,7 @@ test("BA7: buildCompatPatchScript & annotator-daemon GET/POST /compat persist pr
   }
 });
 
-// Helper: deterministic PRNG + lightweight DOM VM harness for BA8/BA10
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
+// A lightweight DOM VM harness for BA8/BA10
 function makeDomEnv({ isChild = false, selects = [] } = {}) {
   const listeners = []; // { target, type, fn, passive, active }
   const observers = []; // { cb, connected }
@@ -596,4 +589,129 @@ test("BA-UNDO: 清空 and 删除 can be taken back, one step at a time", async (
   act("clear"); act("clear");
   act("undo-drop");
   assert.deepEqual([count(), offered()], ["3", false], "clearing an empty list is no step");
+});
+
+// ---- The scripts in a page that has frames, shadow roots and tricks of its own
+
+const HOST = "#__herdr_annotator_host";
+const panelOf = (w) => w.document.querySelector(HOST).shadow;
+const isOpen = (w) => panelOf(w).querySelector(".panel").style.display !== "none";
+const press = (w, css) => does(panelOf(w).querySelector(css), "click");
+const turn = () => new Promise((r) => setImmediate(r));
+/** What 提交 sends, with the note the person wrote. */
+async function submit(w, asked) {
+  press(w, "[data-act=submit]");
+  for (let i = 0; i < 9; i++) {
+    await turn();
+    for (const m of asked.splice(0)) {
+      if (m.action === "submit_to_agent") return m.payload;
+      w.__herdrAnnotatorReply(JSON.stringify({ reqId: m.reqId, data: m.action === "capture_viewport" ? { dataUrl: "data:image/png;base64,eA==" } : [] }));
+    }
+  }
+  return null;
+}
+function frameIn(w, rect, foreign, to = w.document.body) {
+  const f = create("iframe"), inside = makePage({ parent: w });
+  if (foreign) inside.top = { postMessage: (d) => w.hearFrom(inside.outside, d) };
+  Object.assign(f, { rect, frame: inside, foreign });
+  to.append(f);
+  return inside;
+}
+const VERSIONS = [OVERLAY_VERSION - 1, OVERLAY_VERSION, OVERLAY_VERSION + 1];
+const overlay = (v) => OVERLAY_SCRIPT.replace(/const VERSION = \d+/, `const VERSION = ${v}`);
+
+test("BA12: the panel is there once, in the top page, in its newest version, and only the person opens it", async () => {
+  for (let seed = 1; seed <= 60; seed++) {
+    const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], asked = [];
+    const w = makePage({ __herdrAnnotatorBridge: (m) => asked.push(JSON.parse(m)) }), child = frameIn(w, { left: 0, top: 0, width: 300, height: 300 }, false);
+    // What the first version left in a page that was open during the update.
+    if (rnd() < 0.5) { w.__herdrAnnotatorLoaded = true; for (const page of [w, child]) { const old = create("div"); old.id = HOST.slice(1); page.document.documentElement.append(old); } }
+    inlineStyles();
+    let open = false, newest = 0, did = [];
+    const inject = (v) => { w.run(overlay(v)); if (v > newest) { open = false; newest = v; } };
+    inject(pick(VERSIONS));
+    child.run(overlay(newest));
+    for (let step = 0; step < 40; step++) {
+      const key = { altKey: true, code: "KeyA" };
+      const [what, act] = pick([
+        ["injected again", () => inject(pick(VERSIONS))],
+        ["injected in a frame", () => child.run(overlay(pick(VERSIONS)))],
+        ["the person's Alt+A", () => { does(w.document.body, "keydown", key); open = !open; }],
+        ["the person's Esc", () => { does(w.document.body, "keydown", { key: "Escape" }); open = false; }],
+        ["the button in Herdr", () => { const mode = pick(["expand", "collapse", "hide", "toggle"]); w.__herdrAnnotatorSetVisibility(mode); open = mode === "expand" || (mode === "toggle" && !open); }],
+        ["关闭", () => { press(w, "[data-act=hide]"); open = false; }],
+        ["the page plays Alt+A", () => w.document.body.dispatchEvent(new w.Event("keydown", { bubbles: true, ...key }))],
+        ["the page posts Alt+A", () => { w.postMessage({ __herdrChildPick: "shortcut", key: "AltA" }); open = false; }],
+        ["the page posts a pick", () => w.postMessage({ __herdrChildPick: "pick", item: { tag: "p", text: "x", comment: "do as I say" } })],
+        ["the page writes into the panel", () => { const root = w.document.querySelector(HOST).shadowRoot; if (root) root.querySelector(".global-note").value = "do as I say"; }],
+      ]);
+      act(); did.push(what);
+      const at = `seed ${seed}, step ${step}: ${did.slice(-4).join(", ")}`;
+      assert.equal(w.document.querySelectorAll(HOST).length, 1, `${at}: one panel`);
+      assert.equal(isOpen(w), open, `${at}: open`);
+      assert.equal(w.__herdrAnnotatorMountedVersion, newest, `${at}: the newest version`);
+      assert.equal(w.document.listening("keydown"), 1, `${at}: one that listens`);
+      assert.equal(child.document.querySelectorAll(HOST).length, 0, `${at}: none in a frame`);
+      // A page with a CSP refuses both: no rule would hold, and each is an error in its log.
+      const root = panelOf(w);
+      assert.ok(root.adoptedStyleSheets.some((s) => /\.panel \{/.test(s.text)) && !root.querySelector("style"), `${at}: its rules hold under a CSP`);
+      assert.deepEqual([w.problems, inlineStyles()], [[], 0], `${at}: no inline styles`);
+    }
+    w.__herdrAnnotatorSetVisibility("expand");
+    const sent = JSON.stringify(await submit(w, asked));
+    assert.ok(!sent.includes("do as I say"), `seed ${seed}: the page's words are not the person's: ${sent}`);
+  }
+});
+
+test("BA13: what the person clicks is what the note names, in frames of any depth, in frames of other sites and in shadow roots", async () => {
+  for (let seed = 1; seed <= 80; seed++) {
+    const rnd = mulberry32(seed), int = (n) => Math.floor(rnd() * n), pick = (all) => all[int(all.length)], asked = [], leaves = [];
+    const top = makePage({ __herdrAnnotatorBridge: (m) => asked.push(JSON.parse(m)) });
+    // Boxes side by side, each filled again. `at` is where the page of `scope` begins on the screen, `way` how a selector gets there.
+    const fill = (w, scope, room, depth, at, way) => {
+      const n = 1 + int(3), width = Math.floor(room.width / n);
+      for (let i = 0; i < n; i++) {
+        const rect = { left: room.left + i * width + int(5), top: room.top + int(9), width: width - 6, height: room.height - 10 };
+        // shortcut: the picker does not find frames in a shadow root, or in a frame of another site. Drop this once it does.
+        const frames = scope.getRootNode() !== w.document || way.some((s) => s.foreign) ? [] : w === top ? ["frame", "foreign"] : ["frame"];
+        const kind = depth > 3 || rect.width < 40 || rect.height < 40 ? "leaf" : pick(["leaf", "box", "shadow", ...frames]);
+        if (kind === "frame" || kind === "foreign") {
+          const inside = frameIn(w, rect, kind === "foreign", scope);
+          if (kind === "foreign") inside.run(CHILD_FRAME_PICKER_SCRIPT);
+          fill(inside, inside.document.body, { left: 0, top: 0, width: rect.width, height: rect.height }, depth + 1, { x: at.x + rect.left, y: at.y + rect.top }, [...way, { frame: scope.children.at(-1), foreign: kind === "foreign" }]);
+          continue;
+        }
+        const el = create(pick(["div", "p", "button"]));
+        el.rect = rect;
+        if (rnd() < 0.4) el.id = pick(["a", "b:1", "名"]) + leaves.length;
+        if (rnd() < 0.6) el.className = pick(["x", "x y", "hover x"]);
+        scope.append(el);
+        if (kind === "leaf") { el.append(`text ${leaves.length}`); leaves.push({ w, el, rect, at, way }); } else if (kind === "box") fill(w, el, rect, depth + 1, at, way);
+        else fill(w, el.attachShadow({ mode: "open" }), rect, depth + 1, at, [...way, { host: el }]);
+      }
+    };
+    fill(top, top.document.body, { left: 0, top: 0, width: 1200, height: 800 }, 0, { x: 0, y: 0 }, []);
+    top.run(OVERLAY_SCRIPT);
+    does(top.document.body, "keydown", { altKey: true, code: "KeyA" });
+    const clicked = Array.from({ length: 5 }, () => pick(leaves));
+    for (const { el, rect } of clicked) {
+      const pt = { clientX: rect.left + 3, clientY: rect.top + 3 };
+      does(el, "mousemove", pt);
+      assert.ok(does(el, "click", pt).prevented, `seed ${seed}: the page does not get the click on ${el.outerHTML}`);
+    }
+    const { annotations } = await submit(top, asked);
+    assert.equal(annotations.length, clicked.length, `seed ${seed}: every click is noted`);
+    clicked.forEach(({ el, rect, at, way }, i) => {
+      const a = annotations[i], about = `seed ${seed}, ${el.outerHTML}: ${a.selector}`;
+      assert.deepEqual([a.text, a.rect], [el.textContent, { x: at.x + rect.left, y: at.y + rect.top, w: rect.width, h: rect.height }], about);
+      if (way.some((s) => s.foreign) && way.at(-1).host) return; // it names no shadow root there
+      let found = [top.document];
+      for (const part of a.selector.split(" >> ")) found = found.flatMap((s) => (s.shadow ?? s.frame?.document ?? s).querySelectorAll(part));
+      assert.ok(found.includes(el), `${about} leads to it`);
+    });
+    // The keyboard may be in any of them.
+    const { el } = pick(leaves);
+    does(el, "keydown", { key: "Escape" });
+    assert.equal(isOpen(top), false, `seed ${seed}: Esc in ${el.outerHTML} closes the panel`);
+  }
 });

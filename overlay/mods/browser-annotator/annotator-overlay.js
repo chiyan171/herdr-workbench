@@ -5,7 +5,7 @@
 // - Zero passive:false wheel/mousemove/click listeners & zero iframe MutationObserver when closed/idle
 // - Strict DOM + listener singleton & anti-downgrade guard
 
-export const OVERLAY_VERSION = 10;
+export const OVERLAY_VERSION = 11;
 
 const SHARED_CSS_SEL = `function cssSelector(el) {
     if (!el || el.nodeType !== 1) return "";
@@ -354,6 +354,8 @@ export const OVERLAY_SCRIPT = `(() => {
         const pref = hoverState ? hoverState.prefix : (hit.prefix ? framePrefix + " >> " + hit.prefix : framePrefix);
         pushElementAnnotation(buildElementPayload(chosen, { left: rawR.left + offX, top: rawR.top + offY, width: rawR.width, height: rawR.height }, pref));
       }, optCap);
+      // The picker sends its keys here itself, but it only runs in frames that were loaded after it.
+      if (!subWin.__herdrChildPickerVersion) subDoc.addEventListener("keydown", onKey, optCap);
       subDoc.querySelectorAll("iframe").forEach((cf) => bindSameOriginIframe(cf, inspectSig, boundDocs, getOffset, framePrefix));
     }
 
@@ -713,7 +715,7 @@ export const OVERLAY_SCRIPT = `(() => {
     });
     q(".color-pick")?.addEventListener("input", (ev) => { state.color = ev.target.value; });
 
-    document.addEventListener("keydown", (ev) => {
+    function onKey(ev) {
       if (!ev.isTrusted) return;
       if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyA") {
         ev.preventDefault();
@@ -725,7 +727,8 @@ export const OVERLAY_SCRIPT = `(() => {
         else if (state.canvasOpen) { state.canvasOpen = false; applyVisibility(); }
         else if (state.open) window.__herdrAnnotatorSetVisibility("collapse");
       }
-    }, sig ? { capture: true, signal: sig } : true);
+    }
+    document.addEventListener("keydown", onKey, sig ? { capture: true, signal: sig } : true);
 
     window.__herdrAnnotatorSetVisibility = (mode) => {
       if (mode === "hide") { state.hidden = true; state.open = false; state.canvasOpen = false; }
