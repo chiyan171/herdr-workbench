@@ -296,6 +296,11 @@ export default class Tabs extends View {
       if (pane) run("pane.focus", { pane: pane.pane });
       else run("tab.select", { id: dec.tabId });
     } else if (dec.action === "create") {
+      if (kind === "editor") { // said to all that open a file, and heard from them: one Files tab a space
+        const pending = `herdr.pendingFilesWorkspace.${space.id}`;
+        if (Date.now() - (shared(pending) ?? 0) < 1500) return;
+        setShared(pending, Date.now());
+      }
       this.pendingTools.set(pendingKey, { space: space.id, kind, key: dec.key, name: dec.name, before: dec.before, at: Date.now() });
       run("tab.new", { name: dec.name, space: space.id, mod: dec.mod, props: dec.props });
     }

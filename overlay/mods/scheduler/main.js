@@ -198,6 +198,9 @@ function openFile(path) {
     return;
   }
   setShared("herdr.fileOpenQueue", [...(shared("herdr.fileOpenQueue") ?? []), request]);
+  const pending = `herdr.pendingFilesWorkspace.${sp?.id}`;
+  if (sp?.id && now - (shared(pending) ?? 0) < 1500) return;
+  if (sp?.id) setShared(pending, now);
   run("tab.new", { name: "Files", space: sp?.id, mod: "file-editor", props: { workspace: sp?.id ?? null } });
 }
 

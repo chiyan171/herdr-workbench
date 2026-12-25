@@ -892,9 +892,9 @@ export class ForgeController {
     }
     const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
     setShared("herdr.fileOpenQueue", [...curQ, { space: space?.id ?? null, path, on, select: null, forceEditor: false, at: now }]);
-    const pend = shared("herdr.pendingFilesWorkspace");
-    if (space?.id && pend && pend.space === space.id && now - (pend.at || 0) < 1500) return;
-    if (space?.id) setShared("herdr.pendingFilesWorkspace", { space: space.id, at: now });
+    const pending = `herdr.pendingFilesWorkspace.${space?.id}`;
+    if (space?.id && now - (shared(pending) ?? 0) < 1500) return;
+    if (space?.id) setShared(pending, now);
     run("tab.new", { name: "Files", space: space?.id, mod: "file-editor", props: { workspace: space?.id ?? null } });
   }
 
