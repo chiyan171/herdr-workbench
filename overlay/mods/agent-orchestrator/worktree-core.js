@@ -94,6 +94,26 @@ export function buildSetupArgv({ platform = "", result: [file, key], main, comma
   ].join("; ")];
 }
 
+// Finishes a worktree whose checkout was cut off, and leaves one alone that has an index: git writes that last, and someone may be
+// at work there since. Every file that is there stays as it is; those that differ from the commit are printed, because one may be
+// half written. git brings a `sh` for its aliases, on Windows too.
+// shortcut: a sparse checkout gets all its files; `git sparse-checkout reapply` when somebody misses it.
+const FINISH_SH = `unset GIT_DIR GIT_WORK_TREE
+dir=$(git rev-parse --absolute-git-dir) || exit
+if [ ! -f "$dir/index" ]; then
+  export GIT_INDEX_FILE="$dir/herdr-index"
+  rm -f "$GIT_INDEX_FILE" "$GIT_INDEX_FILE.lock"
+  git read-tree HEAD || exit
+  git checkout-index -a -q -u
+  git update-index -q --refresh
+  left=$(git ls-files -d | head -n 1)
+  [ -z "$left" ] || { echo "$left" >&2; exit 1; }
+  git -c core.quotePath=false diff-files --name-only
+  mv "$GIT_INDEX_FILE" "$dir/index" && rm -f "$dir/index.lock" || exit
+fi
+[ "$(cat "$dir/locked" 2>/dev/null)" != initializing ] || rm -f "$dir/locked"`;
+export const FINISH_ARGS = ["-c", "checkout.workers=0", "-c", "alias.sh=!sh", "sh", "-c", FINISH_SH, "finish"];
+
 /** Whether a remote's address still leads to `repo` (owner/name, or host/group/name). */
 export function remoteIsRepo(url, repo) {
   const parts = (x) => String(x ?? "").trim().toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).filter(Boolean);
@@ -174,16 +194,18 @@ export function evaluateWorktreeCleanup(info, { force = false, deleteBranch = fa
   }
   const reasons = [];
   if (info.commits.length) reasons.push(`commits:${info.commits.length}`);
+  if (info.pushes?.length) reasons.push(`unpushed:${info.pushes.length}`);
   if (info.changes.length) reasons.push(`dirty:${info.changes.length}`);
   if (info.ignored.length && !ignoredSeen) reasons.push(`ignored:${info.ignored.length}`);
   if (info.locked) reasons.push("locked");
+  if (info.submodules) reasons.push("submodules"); // git removes no worktree that has some, clean or not, without --force
   if (deleteBranch && info.branch && !info.merged) reasons.push("unmerged-branch");
 
   if (reasons.length > 0 && !force) {
     return { allowed: false, needsForce: true, reasons, gitWorktreeArgs: null, gitBranchArgs: null };
   }
 
-  const gitWorktreeArgs = ["worktree", "remove", ...(force ? ["--force"] : []), info.top];
+  const gitWorktreeArgs = ["worktree", "remove", ...(force ? ["--force"] : []), ...(force && info.locked ? ["--force"] : []), info.top];
   // Not -d: git would compare with the branch the main folder happens to be on. The reasons above have settled it.
   const gitBranchArgs = deleteBranch && info.branch ? ["branch", "-D", info.branch] : null;
   return { allowed: true, needsForce: false, reasons, gitWorktreeArgs, gitBranchArgs };

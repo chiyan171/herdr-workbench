@@ -1563,7 +1563,7 @@ export default class AgentOrchestrator extends View {
         // Not from the worktree: its folder is gone when the branch's turn comes. --git-dir also suits a bare repository.
         const { commonDir } = this.wtInspect;
         const git = (args, timeout) => exec("git", ["--no-optional-locks", `--git-dir=${commonDir}`, ...args], { cwd: commonDir, on, timeout });
-        const rm = await git(plan.gitWorktreeArgs, 20000);
+        const rm = await git(plan.gitWorktreeArgs, 600000); // cut off, it leaves half a folder
         if (rm.code !== 0) throw new Error((rm.stderr || rm.stdout || "git worktree remove failed").trim());
         this.sendOp({ kind: "worktree", act: "forget", path: this.wtInspect.top, on: on ?? null });
         const br = plan.gitBranchArgs && await git(plan.gitBranchArgs, 10000).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
@@ -1871,7 +1871,8 @@ export default class AgentOrchestrator extends View {
         .child(div().text_size(12).child(`分支: ${info.branch || "(detached)"} · ${info.isLinked ? "Linked Worktree" : "主仓库（禁止移除）"}`))
         .when(info.isLinked, (x) => x.child(div().text_size(11.5).text_color(lost ? t.ansi1 : t.ansi2)
           .child(lost ? `⚠ 清理会永久删除下面 ${lost} 项，不进废纸篓` : "✓ 工作区干净，没有会丢失的文件或提交")))
-        .when(info.locked, (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child("⚠ Worktree 处于 locked 状态")))
+        .when(info.locked, (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child(`⚠ 已锁定${info.lockReason ? `：${info.lockReason}` : ""}。可能有人或程序还在用它，确定不用了再强制清理`)))
+        .when(info.submodules, (x) => x.child(div().text_size(11.5).text_color(t.blocked).child("⚠ 里面有子模块，Git 只肯强制清理")))
         .when(Boolean(info.branch), (x) => x.child(div().text_size(11.5).text_color(info.merged && !own ? t.ansi2 : t.blocked)
           .child(own ? `⚠ 有 ${own} 个提交只在这个分支上，删除分支就会丢失` : info.merged ? "✓ 分支已合并至默认分支" : "⚠ 分支尚未合并至默认分支")))))
       .when(Boolean(info?.isLinked), (e) => e.child(h_flex().gap(8).flex_wrap()

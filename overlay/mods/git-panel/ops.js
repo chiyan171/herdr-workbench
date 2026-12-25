@@ -49,6 +49,7 @@ const KEY = "git-panel.request";
 const FRESH = 10000;
 // A push or a fetch waits for the network, and a commit for the repository's hooks.
 const LONG = 120000;
+const CHECKOUT = 600000; // a whole folder is written or deleted: cut off, half of it is left
 
 export function request(r) {
   setShared(KEY, { ...r, at: Date.now() });
@@ -411,24 +412,26 @@ export async function perform(r) {
           args.push(target);
           if (r.ref) args.push(String(r.ref).trim());
         }
-        return done(await exec("git", args, { ...at, timeout: LONG }), "创建 Worktree 失败", `已创建 Worktree: ${target}`);
+        return done(await exec("git", args, { ...at, timeout: CHECKOUT }), "创建 Worktree 失败", `已创建 Worktree: ${target}`);
       }
       case "worktree-remove": {
         const target = String(r.path ?? "").trim();
         if (!target) return { error: "Worktree 路径不能为空" };
         const known = parseWorktrees((await git(["worktree", "list", "--porcelain"])).stdout).find((w) => w.path === target);
         const loss = known?.prunable ? await goneLoss([known], r.root, r.on) : await worktreeLoss(target, r.on);
-        if (loss.changes.length && !r.force) return { error: `没有移除：有 ${loss.changes.length} 项改动未提交。先提交，或用「强制移除」` };
+        const locked = known?.locked ? `已锁定${known.lockReason ? `（${known.lockReason}）` : ""}` : "";
+        const no = loss.changes.length ? `有 ${loss.changes.length} 项改动未提交。先提交，或用「强制移除」` : locked ? `${locked}。先解锁，或用「强制移除」` : loss.submodules ? "里面有子模块，Git 只肯强制移除。请用「强制移除」" : "";
+        if (no && !r.force) return { error: `没有移除：${no}` };
         if (!r.seen || losesMore(loss, r.seen)) {
           const n = lossCount(loss), what = r.force ? "强制移除" : "移除";
           return { error: "Removing it needs a yes", confirm: {
             title: `${what} Worktree “${target.slice(target.lastIndexOf("/") + 1)}”?`,
-            detail: `将删除目录 ${target} 及其 worktree 注册信息。${n ? `${r.seen ? "列表有变化，请再看一遍：" : ""}下面 ${n} 项会永久删除，不进废纸篓：` : "里面没有会丢失的内容。"}`,
+            detail: `将删除目录 ${target} 及其 worktree 注册信息。${locked ? `它${locked}，可能有人或程序还在用。` : ""}${n ? `${r.seen ? "列表有变化，请再看一遍：" : ""}下面 ${n} 项会永久删除，不进废纸篓：` : "里面没有会丢失的内容。"}`,
             loss: n ? loss : null, button: n ? `永久删除 ${n} 项并移除` : `${what} Worktree`, danger: true, request: { ...r, seen: loss },
           } };
         }
-        const args = ["worktree", "remove", ...(r.force ? ["--force"] : []), target];
-        return done(await exec("git", args, { ...at, timeout: LONG }), "移除 Worktree 失败", "已移除 Worktree");
+        const args = ["worktree", "remove", ...(r.force ? ["--force"] : []), ...(r.force && locked ? ["--force"] : []), target];
+        return done(await exec("git", args, { ...at, timeout: CHECKOUT }), "移除 Worktree 失败", "已移除 Worktree");
       }
       case "worktree-lock": {
         const target = String(r.path ?? "").trim();

@@ -954,6 +954,41 @@ test("One task for several agents: when one fails the others go on, the message 
   drawn(next); await until(() => next.inTask.value() === "another task", "the text is there in the next dialog");
   assert.match(drawn(next).text, /✓ 同一任务给多个 Agent/, "and can be seen");
 });
+
+test("Worktree: a try again after git was killed in the checkout finishes it, and touches nothing that is there", POSIX, async () => {
+  open();
+  const r = await repo();
+  for (const f of ["b.js", "deep/c.js", "d.js"]) { fs.mkdirSync(path.dirname(path.join(r.main, f)), { recursive: true }); fs.writeFileSync(path.join(r.main, f), `all of ${f}\n`); }
+  r.git(r.main, "add", "b.js", "deep", "d.js"); r.git(r.main, "commit", "-qm", "more");
+  const { exec } = W, dirOf = (at) => r.git(at, "rev-parse", "--absolute-git-dir");
+  const two = [...new Set((await r.dialog()).profilesStore.profiles.map((p) => p.command))].slice(0, 2);
+  /** git is killed: it writes its index last, and leaves what it had locked. */
+  const cut = (damage) => { W.exec = async (cmd, args, opts) => { const done = await exec(cmd, args, opts); if (!args?.includes("worktree") || !args.includes("add")) return done; W.exec = exec; damage(args.find((a) => a.startsWith(`${r.main}-wt-`))); return { code: 137, stdout: "", stderr: "Killed" }; }; };
+  const half = (at) => { const dir = dirOf(at); fs.renameSync(path.join(dir, "index"), path.join(dir, "index.lock")); fs.writeFileSync(path.join(dir, "locked"), "initializing\n"); fs.rmSync(path.join(at, "deep"), { recursive: true }); };
+  const again = async (branch, damage, ...clicks) => {
+    cut(damage);
+    await together(await r.dialog(), branch, "the task", two);
+    await until(() => worktrees().filter((x) => x.branch.startsWith(branch) && (x.error || x.step === "done")).length === 2, "one is killed, the other one is through");
+    const { id } = worktrees().find((x) => x.error), run = () => worktrees().find((x) => x.id === id);
+    for (const wanted of clicks) {
+      drawn(open({ mode: "worktree-runs", overlay: "o2" })).click(`ao-wr-again-${run().id}`);
+      await until(() => (wanted ? wanted.test(run().error) : run().step === "done"), `${branch}: ${wanted ?? "done"}: ${run().error}`);
+      if (wanted) assert.ok(!run().agent, "no agent in half a worktree");
+    }
+    return run();
+  };
+  let run = await again("cut", half, null);
+  assert.deepEqual([r.git(run.path, "status", "--porcelain"), fs.readFileSync(path.join(run.path, "deep/c.js"), "utf8"), taskOf(run)], ["", "all of deep/c.js\n", ["the task"]]);
+  assert.deepEqual(fs.readdirSync(dirOf(run.path)).filter((f) => /lock|herdr/.test(f)), [], "nothing is left of it, or git could not remove it");
+
+  // One file is half written, and somebody has put another one there.
+  run = await again("torn", (at) => { half(at); fs.writeFileSync(path.join(at, "b.js"), "all o"); fs.writeFileSync(path.join(at, "mine"), "keep"); }, /b\.js 和提交里的不一样/, null);
+  assert.deepEqual([r.git(run.path, "status", "--porcelain").split("\n").map((l) => l.trim()), fs.readFileSync(path.join(run.path, "b.js"), "utf8"), fs.readFileSync(path.join(run.path, "mine"), "utf8")], [["M b.js", "?? mine"], "all o", "keep"]);
+
+  // The checkout was through: what is missing or changed there now is somebody's work.
+  run = await again("whole", (at) => { fs.rmSync(path.join(at, "d.js")); fs.writeFileSync(path.join(at, "b.js"), "work"); }, null);
+  assert.deepEqual([fs.existsSync(path.join(run.path, "d.js")), fs.readFileSync(path.join(run.path, "b.js"), "utf8")], [false, "work"]);
+});
 const resolveOrder = (view) => { const all = view.profilesStore.profiles, d = all.find((p) => p.id === view.profilesStore.defaultId) ?? all[0]; return [d, ...all.filter((p) => p !== d && !p.builtin), ...all.filter((p) => p !== d && p.builtin)]; };
 
 test("One task for several agents: one that failed can go off the list while the next is made, and the dialog still ends", POSIX, async () => {
@@ -1101,7 +1136,7 @@ test("Worktree: the ticked branch is deleted with the folder and the space close
   })) {
     W.platform = how.platform ?? "macos"; W.runs = []; W.notes = [];
     const real = W.exec, away = [];
-    W.exec = (cmd, args, opts) => { away.push(opts.on ?? null); return real(cmd, args, opts); };
+    W.exec = (cmd, args, opts) => { away.push(opts.on ?? null); if (args.includes("remove")) assert.ok(opts.timeout >= 600000, "a large folder has the time it needs: cut off, half of it is left"); return real(cmd, args, opts); };
     const w = await worktree(how);
     assert.ok(w.says().includes("分支已合并"), what);
     await w.press("ao-wt-delbr", "ao-wt-rm");

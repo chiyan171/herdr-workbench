@@ -6,7 +6,7 @@
 import { exec, machines, notify, setShared, spaces, terminals, window as app } from "herdr";
 import { buildLaunchArgv, resolveTargetPlatform } from "./profiles-core.js";
 import { isWinPlatform } from "./platform-runtime.js";
-import { buildSetupArgv, remoteIsRepo } from "./worktree-core.js";
+import { FINISH_ARGS, buildSetupArgv, remoteIsRepo } from "./worktree-core.js";
 
 const MOD = "agent-orchestrator";
 export const SH_WORKTREES = `${MOD}.worktrees`; // what worktrees.json holds, for the dialogs
@@ -150,7 +150,12 @@ export class WorktreeRuns {
   async make(run) {
     const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd: run.cwd, on: run.on, timeout: LONG });
     // A second try finds what the first one made.
-    if (run.retry && (await git(["-C", run.path, "symbolic-ref", "--short", "HEAD"])).stdout.trim() === run.branch) return;
+    if (run.retry && (await git(["-C", run.path, "symbolic-ref", "--short", "HEAD"])).stdout.trim() === run.branch) {
+      const end = await git(["-C", run.path, ...FINISH_ARGS]), names = end.stdout.trim().split("\n").filter(Boolean);
+      if (end.code !== 0) throw new Error(`文件没有写全：${said(end, run.path)}`);
+      if (names.length) throw new Error(`其余文件已补齐。${names.slice(0, 5).join("、")}${names.length > 5 ? ` 等 ${names.length} 个文件` : ""} 和提交里的不一样，可能只写了一半。请看一眼，再重试`);
+      return;
+    }
     if (run.pr && !run.from) {
       const { remote, repo, refspec } = run.pr;
       if (repo && !remoteIsRepo((await git(["remote", "get-url", "--", remote])).stdout, repo)) throw new Error(`远端 ${remote} 已经不是 ${repo}，请刷新 Git 面板后再打开`);
