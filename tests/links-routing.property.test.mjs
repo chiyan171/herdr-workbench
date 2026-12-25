@@ -2,7 +2,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { execFile } from "node:child_process";
 import { registerHooks } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -473,5 +475,31 @@ test("LK14: in a machine's terminal, ~ is that machine's home and every name of 
     const file = `${g.pick(["notes", "文档"])}/n${seed}.md`;
     assert.equal(await handleLink({ link: { kind: "file", raw: `~/${file}` }, source: { tab: "t", machine: on, cwd: "/tmp" } }), "handled", say);
     assert.deepEqual((W.shared.get("herdr.fileOpenQueue") ?? []).map((o) => [o.path, o.on]), [[`${there}/${file}`, on]], `${say}: ~/${file}`);
+  }
+});
+
+test("LK15: the browser that is chosen opens the page, the system's when that one is gone, and terminal-browser is found wherever it is", { skip: process.platform === "win32" && "sh programs" }, async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-links-")), log = path.join(tmp, "log");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const tool = (dir, name, text) => { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${text}\n`, { mode: 0o755 }); return path.join(dir, name); };
+  // The system's own way to open: it knows the apps whose bundle ends in ".here", and says what it opened.
+  for (const name of ["open", "xdg-open"]) tool(path.join(tmp, "bin"), name, `if [ "$1" = -b ]; then case $2 in *.here) ;; *) exit 1;; esac; printf '%s' "$2:$3" >> '${log}'; else printf '%s' "system:$1" >> '${log}'; fi`);
+  const run = (PATH) => (cmd, args) => new Promise((done) => { execFile(cmd, args, { env: { PATH } }, (e, stdout, stderr) => done({ code: e ? 1 : 0, stdout, stderr })); });
+  for (let seed = 1; seed <= 24; seed++) {
+    const g = rnd(seed), platform = g.pick(["macos", "linux"]), url = `${URLS(g)}${seed}`.trim(), here = g.int(2);
+    const own = here ? tool(path.join(tmp, `my apps ${seed}`), "browse", `printf '%s' "own:$1" >> '${log}'`) : path.join(tmp, "gone", "browse");
+    const cfg = g.pick([null, "system", { id: "system" }, { id: "a", bundle: `org.e${seed}.${here ? "here" : "gone"}`, name: "A" }, { id: "b", command: own, name: "B" }]);
+    const want = cfg?.command ? (here ? "own" : "system") : cfg?.bundle && platform === "macos" && here ? cfg.bundle : "system";
+    fs.writeFileSync(log, "");
+    const cmd = resolveExternalOpenCommand(url, cfg, platform);
+    await run(`${path.join(tmp, "bin")}:/bin:/usr/bin`)(cmd.command, cmd.args);
+    assert.equal(fs.readFileSync(log, "utf8"), `${want}:${url}`, `seed ${seed}, ${platform}: ${JSON.stringify(cfg)}`);
+
+    if (seed > 8) continue;
+    // Each time a mod that has not looked yet.
+    const { findTerminalBrowser } = await import(`../overlay/mods/editor-links/link-router.js?look=${seed}`), dir = path.join(tmp, g.pick(["homebrew", "my bin", "本地"]) + seed);
+    const bin = seed % 4 ? tool(dir, "terminal-browser", "") : null;
+    const known = ["/opt/homebrew/bin/terminal-browser", "/usr/local/bin/terminal-browser"].find((f) => fs.existsSync(f)) ?? null;
+    assert.equal(await findTerminalBrowser(run(`${dir}:/bin:/usr/bin`)), bin ?? known, `seed ${seed}`);
   }
 });
