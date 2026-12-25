@@ -539,8 +539,8 @@ const sameReply = (a, b) => a?.type === 'assistant' && b?.type === 'assistant' &
 function addLines(agent, data, to) {
   const needles = (agent === 'claude' ? CLAUDE_NEEDLES : CODEX_NEEDLES).map((n) => Buffer.from(n));
   matchLines(data, needles, (s, e) => {
-    const text = slim(agent, data.toString('utf8', s, e));
-    const o = text === '!' ? text : JSON.parse(text);
+    let o = '!';
+    try { o = JSON.parse(slim(agent, data.toString('utf8', s, e))); } catch {}
     if (sameReply(to.lines[to.lines.length - 1], o)) to.lines.pop();
     to.lines.push(o);
     to.n++;
