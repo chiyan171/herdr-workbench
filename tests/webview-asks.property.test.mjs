@@ -1,6 +1,6 @@
 // What a web page may ask of the person in the built-in browser: a sign-in window, a download, a dialog, a file, a password.
 // Real WKWebView, the real host, a site of our own. webview-probe.swift presses the buttons the person would.
-import test, { after, afterEach, before } from "node:test";
+import nodeTest, { after, afterEach, before } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -11,6 +11,11 @@ import path from "node:path";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 
+// One after another these tests take 12 minutes, so three files run them at once, each with a host of its own: this one the
+// first part, webview-asks-2 and -3 the rest. WEBVIEW_PART=all runs every test here, as --test-name-pattern needs it.
+const PART = process.env.WEBVIEW_PART ?? "1", CUTS = [0, 31, 47, Infinity];
+let nth = 0;
+const test = (...a) => { const n = nth++; if (PART === "all" || (n >= CUTS[PART - 1] && n < CUTS[PART])) nodeTest(...a); };
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const VERSION = Number(/DAEMON_VERSION = (\d+)/.exec(fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8"))[1]);
 const skip = !(process.platform === "darwin" && fs.existsSync("/usr/bin/swiftc")) && "needs macOS and swiftc";
