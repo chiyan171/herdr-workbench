@@ -289,3 +289,81 @@ test("SSH prewarm serves bounded same-project CSS/JS without another round trip 
     assert.equal(await get("style.css"), "new");
   } finally { d.close(); }
 });
+
+test("HP11: a request in any pieces, whole or damaged, gets its answer; old pages make room for new ones; and no crash leaves half a state file", async () => {
+  const { default: http } = await import("node:http"), tmp = fs.mkdtempSync(path.join(os.tmpdir(), "html-pieces-")), stateFile = path.join(tmp, "daemon.json"), file = path.join(tmp, "页 é😀.html");
+  fs.writeFileSync(file, "<h1>here</h1>");
+  // A crash at any write: what is on disk then is the old state, the new one, or none.
+  const real = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync }, { default: net } = await import("node:net"), listen = net.Server.prototype.listen, open = [];
+  net.Server.prototype.listen = function (...a) { open.push(this); return listen.apply(this, a); };
+  try { for (let at = 0; at < 4; at++) for (const old of [null, JSON.stringify({ port: 1, token: "old" })]) {
+    fs.rmSync(stateFile, { force: true }); if (old) real.writeFileSync(stateFile, old);
+    let n = 0, d = null, left;
+    fs.writeFileSync = (p, data, o) => { if (String(p).startsWith(stateFile) && n++ === at) { real.writeFileSync(p, String(data).slice(0, 9), o); throw new Error("the power went"); } return real.writeFileSync(p, data, o); };
+    fs.renameSync = (a, b) => { if (String(b) === stateFile && n++ === at) throw new Error("the power went"); return real.renameSync(a, b); };
+    try { d = await createHtmlDaemon({ stateFile, idleMs: 60000 }); } catch (e) { assert.match(e.message, /power went/); } finally { Object.assign(fs, real); left = fs.existsSync(stateFile) ? fs.readFileSync(stateFile, "utf8") : null; d?.close(); }
+    assert.ok(left === old || (() => { try { return JSON.parse(left).port > 1; } catch { return false; } })(), `a crash at write ${at} leaves ${JSON.stringify(left)}`);
+  } } finally { net.Server.prototype.listen = listen; for (const s of open) s.close(); }
+  const daemon = await createHtmlDaemon({ stateFile, idleMs: 60000 }), [host, port] = daemon.host.split(":");
+  const send = (parts) => new Promise((done) => {
+    const req = http.request({ host, port, path: "/browse", method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": daemon.token } }, async (res) => { let t = ""; res.setEncoding("utf8"); for await (const c of res) t += c; done({ status: res.statusCode, ...JSON.parse(t) }); });
+    req.on("error", (e) => done({ status: 0, error: e.code })); req.setTimeout(3000, () => { done({ status: -1, error: "no answer" }); req.destroy(); });
+    (async () => { for (const p of parts) { if (!req.destroyed) req.write(p); await new Promise((r) => setImmediate(r)); } req.end(); })();
+  });
+  const died = []; const note = (e) => died.push(e.message); process.on("uncaughtException", note);
+  try {
+    const urls = [];
+    for (let seed = 1; seed <= 200; seed++) {
+      const rng = makeRng(seed), good = Buffer.from(JSON.stringify({ path: file, on: "" })), kind = pick(rng, ["whole", "whole", "whole", "cut", "noise"]);
+      const body = kind === "whole" ? good : kind === "cut" ? good.subarray(0, randInt(rng, 1, good.length - 1)) : Buffer.from(Array.from({ length: randInt(rng, 1, 300) }, () => randInt(rng, 0, 255)));
+      const most = pick(rng, [2, 40]), parts = []; for (let at = 0; at < body.length;) { const n = randInt(rng, 1, most); parts.push(body.subarray(at, at + n)); at += n; }
+      const got = await send(parts);
+      assert.equal(got.status, kind === "whole" ? 200 : 400, `seed ${seed}, ${kind}: ${got.error}, ${died}`);
+      if (kind === "whole") { urls.push(got.url); assert.equal(await (await fetch(got.url)).text(), "<h1>here</h1>", `seed ${seed}`); }
+    }
+    const alive = (await Promise.all(urls.map(async (u) => (await fetch(u)).status === 200))).filter(Boolean).length;
+    assert.ok(urls.length > 90 && alive >= 20 && alive <= 64, `${alive} of ${urls.length} pages are kept`);
+    assert.deepEqual(died, []);
+  } finally { process.off("uncaughtException", note); daemon.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("HP12: however many page daemons and document daemons are started while one lives, that one stays and the others end", { skip: process.platform === "win32" && "POSIX signals" }, async () => {
+  const { spawn } = await import("node:child_process"), mods = new URL("../overlay/mods/", import.meta.url), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  await Promise.all([["file-editor/html-daemon.mjs", 1], ["docview/docview-daemon.mjs", 2]].map(async ([program, seed]) => {
+    const rng = makeRng(seed), tmp = fs.mkdtempSync(path.join(os.tmpdir(), "one-daemon-")), stateFile = path.join(tmp, "daemon.json"), all = [];
+    const start = () => { const p = spawn(process.execPath, [new URL(program, mods).pathname, stateFile, tmp], { stdio: "ignore", env: { ...process.env, DOCVIEW_NO_NATIVE: "1" } }); p.over = new Promise((r) => p.on("exit", r)); all.push(p); return p; };
+    try {
+      const first = start(); for (let i = 0; i < 200 && !fs.existsSync(stateFile); i++) await sleep(25);
+      const was = fs.readFileSync(stateFile, "utf8"); assert.equal(JSON.parse(was).pid, first.pid, program);
+      for (let round = 0; round < 2; round++) {
+        const more = Array.from({ length: randInt(rng, 1, 3) }, start);
+        const ended = await Promise.all(more.map((p) => Promise.race([p.over.then(() => true), sleep(8000).then(() => false)])));
+        assert.ok(ended.every(Boolean), `${program}, round ${round}: ${ended.filter((x) => !x).length} of ${more.length} more go on`);
+        assert.equal(fs.readFileSync(stateFile, "utf8"), was, `${program}, round ${round}: the state names the first`);
+      }
+      assert.equal(first.exitCode, null, program);
+    } finally { for (const p of all) p.kill("SIGKILL"); await Promise.all(all.map((p) => p.over)); fs.rmSync(tmp, { recursive: true, force: true }); }
+  }));
+});
+
+test("HP13: once a page on a machine was saved, the next look shows what was saved, its style sheet too", { skip: process.platform === "win32" && "sh programs" }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "html-saved-")), hc = path.join(tmp, "hc"), was = process.env.HERDR_HC_BIN;
+  fs.writeFileSync(hc, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n', { mode: 0o755 }); process.env.HERDR_HC_BIN = hc;
+  // Read once, when the module starts: a real `hc` must not be asked.
+  const { createHtmlDaemon: create } = await import("../overlay/mods/file-editor/html-daemon.mjs?saved"), daemon = await create({ stateFile: path.join(tmp, "daemon.json"), idleMs: 60000 });
+  const post = async (at, body) => (await fetch(`http://${daemon.host}${at}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": daemon.token }, body: JSON.stringify(body) })).json();
+  try {
+    await Promise.all(Array.from({ length: 5 }, async (_, i) => {
+      const seed = i + 1, rng = makeRng(seed), dir = path.join(tmp, `site ${seed}`, pick(rng, ["", "a b", "中文"])), file = path.join(dir, "page.html"), did = []; let version = 0, looks = 0;
+      fs.mkdirSync(dir, { recursive: true });
+      const save = () => { version++; fs.writeFileSync(file, `<link rel=stylesheet href="s.css"><h1>v${version}</h1>`); fs.writeFileSync(path.join(dir, "s.css"), `h1{--v:v${version}}`); did.push(`save ${version}`); }; save();
+      for (let step = 0; step < 9; step++) {
+        if (rng() < 0.4) { save(); await post("/invalidate", { path: file, on: "box" }); continue; }
+        const { url, error } = await post("/browse", { path: file, on: "box" }); assert.ok(url, `seed ${seed}: ${error}`); looks++;
+        const page = await fetch(url), text = await page.text(); assert.equal(page.status, 200, `seed ${seed}: ${file} is not shown, after ${did.join(", ")}`); const css = await (await fetch(new URL("s.css", url), { headers: { cookie: page.headers.get("set-cookie").split(";")[0] } })).text(); did.push("look");
+        assert.ok(text.includes(`<h1>v${version}</h1>`) && css.includes(`v${version}}`), `seed ${seed}: ${text} ${css}, after ${did.join(", ")}`);
+      }
+      assert.ok(looks > 1);
+    }));
+  } finally { daemon.close(); if (was === undefined) delete process.env.HERDR_HC_BIN; else process.env.HERDR_HC_BIN = was; fs.rmSync(tmp, { recursive: true, force: true }); }
+});

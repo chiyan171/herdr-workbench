@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__filesRestart = {};
 const at = W.at = (path, on) => `${on ?? ""}\n${path}`;
@@ -25,7 +26,13 @@ W.Text = class {
   value() { return this.text; }
   selected_range() { return this.sel; }
   set_selected_range(range) { this.sel = range; }
-  type(text) { this.text = this.text.slice(0, this.sel.start) + text + this.text.slice(this.sel.end); this.heard.change({}, cx); }
+  type(text) { this.back.push(this.text); this.ahead = []; this.text = this.text.slice(0, this.sel.start) + text + this.text.slice(this.sel.end); this.heard.change({}, cx); }
+  // Herdr's own: the text set as a whole empties the history, a change of a part is one step of it.
+  back = []; ahead = [];
+  replace(text) { this.type(text); }
+  set_value(text) { this.text = text; this.back = []; this.ahead = []; }
+  undo() { if (this.back.length) { this.ahead.push(this.text); this.text = this.back.pop(); this.heard.change({}, cx); } }
+  redo() { if (this.ahead.length) { this.back.push(this.text); this.text = this.ahead.pop(); this.heard.change({}, cx); } }
   focus() {} release() {} set_tab_size() {} set_soft_wrap() {}
 };
 W.exec = async (cmd, args, { on } = {}) => {
@@ -54,7 +61,7 @@ const herdr = `${head}
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
   export const focused = () => ({ space: "s1", tab: "t1" }), layout = () => ({}), settings = layout, keys = () => [], terminals = keys, machines = keys;
   export const theme = () => W.theme, checking = () => false, home = () => "/home/me", appHome = () => "/no/such/folder", window = () => ({ active: true, visible: true, platform: "macos" });
-  export const readTextFile = async (path, o) => { await W.disk; return W.files.get(W.at(path, o?.on)) ?? null; }, writeTextFile = async (path, text) => { W.files.set(W.at(path), text); };
+  export const readTextFile = async (path, o) => { await W.disk; return W.files.get(W.at(path, o?.on)) ?? null; }, writeTextFile = async (path, text, was) => { if (was !== undefined && (W.files.get(W.at(path)) ?? null) !== was) throw new Error("The file changed"); W.files.set(W.at(path), text); };
   export const nextCommand = () => new Promise(() => {}), watchFolder = nextCommand, openOverlay = no, closeOverlay = no, notify = no, hc = no;`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
@@ -333,4 +340,70 @@ test("FR10: unsaved text that cannot be kept is said to be, until there is room;
   e = await restart(e);
   assert.ok((await open("2")).value() === `mine 2${text}`, "what was kept of it before is still there");
   await e.close();
+});
+
+// The person, other programs and restarts in any order. The model knows for each file only what the person has typed and what is on disk.
+test("FR11: whoever opened the file and whatever is typed, saved, undone, changed by others and restarted, no text of the person is lost or written over another's", async () => {
+  const size = (v) => Buffer.byteLength(v);
+  let restarts = 0, loaded = 0, large = 0;
+  // One press of a link opens it once: the next seed's is a second later.
+  const clock = Date.now; Date.now = () => clock() + W.later; W.later = 0;
+  for (let seed = 1; seed <= 12; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], did = [], say = () => `seed ${seed}: ${did.join("; ")}`; W.later += 1000;
+    const some = () => Array.from({ length: 1 + int(6) }, () => pick(["one", "två", "中文", "😀", "", "\t}", "\\"]) + pick(["\n", "\r\n", " "])).join("");
+    const on = pick([null, null, "box"]), big = seed % 3 === 0; if (big) large++;
+    space(on);
+    // Up to the 400,000 characters that can be changed here.
+    for (const n of ["a.js", "b.js"]) { const line = big ? pick(["这是一行很长很长的中文文字\n", "这是一行很长很长的中文文字\n", "😀\n"]) : ""; W.files.set(at(`/w/${n}`, on), big ? line.repeat((395000 - int(9000)) / line.length) : TEXT + some()); }
+    const who = pick(Object.keys(openers)); did.push(who);
+    openers[who].go(on); await settle();
+    const { props, name } = made(); let e = await start(props, name);
+    shows(e, "/w/a.js", on);
+    for (let step = 0; step < 14; step++) {
+      const d = e.doc(), key = at(d.path, on), text = d.state, disk = W.files.get(key);
+      const type = (what, from, to) => { text.set_selected_range({ start: from, end: to }); text.type(what); };
+      const cut = (n) => { let i = int(n + 1); if (/[\udc00-\udfff]/.test(text.value()[i] ?? "")) i--; return i; };
+      const before = text.value();
+      const [what, check] = await pick([
+        () => { const p = cut(before.length), q = big && int(3) === 0 ? before.length : Math.min(before.length, p); type(some(), p, Math.max(p, q)); return ["type"]; },
+        () => { const all = some(); type(all, 0, before.length); return ["replace all", () => assert.ok(text.value() === all, say())]; },
+        async () => {
+          if (on) return ["nothing"];
+          const asked = d.notice === "changed", stale = !asked && d.dirty && disk !== d.base; e.save(d, cx); await settle();
+          return ["save", () => { const now = W.files.get(key); if (asked && now !== disk) assert.ok(now === before, say()); if (stale) assert.ok(now === disk, `written over what another program wrote, ${say()}`); assert.ok(text.value() === before, say()); }];
+        },
+        // Another program writes the file, and the editor looks: with something unsaved it asks, and the person takes the file's text.
+        async () => {
+          if (on || d.notice === "changed") return ["nothing"];
+          const theirs = some(); W.files.set(key, theirs); e.look(d, cx); await settle();
+          const asked = d.notice === "changed";
+          if (asked) { assert.ok(text.value() === before, say()); e.take(d, d.disk, cx); await settle(); }
+          loaded++;
+          return [`another program writes ${asked ? "over unsaved text" : ""}`, () => {
+            assert.ok(text.value() === theirs && !d.dirty, `the file's text, ${say()}`);
+            if (before === theirs) return;
+            text.undo(); assert.ok(text.value() === before && d.dirty, `undo brings the person's text back, ${say()}`);
+            e.save(d, cx); assert.ok(W.files.get(key) === theirs, `a save after it asks, ${say()}`);
+            if (int(2)) { text.redo(); assert.ok(text.value() === theirs && !d.dirty, say()); }
+          }];
+        },
+        () => { const was = text.value(); if (text.back.length) { text.undo(); text.redo(); } return ["undo and redo", () => assert.ok(text.value() === was, say())]; },
+        async () => { const other = pick(["a.js", "b.js"]); openWorkspaceFile({ path: `/w/${other}`, on }); e.render(cx); await settle(); return [`open ${other}`, () => shows(e, `/w/${other}`, on)]; },
+        async () => {
+          await settle(); const was = e.docs.map((x) => [x.path, x.on, x.state?.value() ?? null, x.dirty]), front = who === "a link in a document" ? "/w/a.js" : e.doc().path; // that tab is of the one file it is named after
+          e = await restart(e, name); restarts++;
+          return ["restart", () => {
+            assert.equal(e.doc()?.path, front, say());
+            assert.deepEqual(e.docs.map((x) => [x.path, x.on, x.dirty]), was.map(([p, o, , dirty]) => [p, o, dirty]), say());
+            // A file behind the one shown is read when it is shown.
+            for (const [i, x] of e.docs.entries()) if (was[i][3] || x.path === front) assert.ok((x.state?.value() ?? x.text ?? x.draft) === was[i][2], `${x.path} has ${size(x.state?.value() ?? "")} of ${size(was[i][2] ?? "")} bytes, ${say()}`);
+          }];
+        },
+      ])();
+      did.push(what); await settle(); check?.(); await settle();
+    }
+    await e.close();
+  }
+  Date.now = clock;
+  assert.ok(restarts > 3 && loaded > 3 && large > 0, `${restarts} restarts, ${loaded} changes of others, ${large} large`);
 });

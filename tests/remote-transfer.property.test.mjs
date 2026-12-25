@@ -7,9 +7,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 import {
   downloadRemoteFile,
@@ -302,6 +304,41 @@ test("RT9: a transfer too slow for one exec says so and removes its temp file", 
       }
     }
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// RT10: sizes on both sides of what one call carries, any names, a line lost at any call, and files of the person beside it.
+test("RT10: a transfer of any size and name brings the whole file or none, and touches no other file", { skip: process.platform === "win32" && "POSIX fake hc", timeout: 120000 }, async () => {
+  // Herdr lets a mod write with `fs/promises` only in its own data folder.
+  const refuse = async (p) => { throw new Error(`'${p}' is outside every granted write root`); }, real = { ...fs.promises };
+  for (const k of ["mkdir", "writeFile", "appendFile", "rename", "copyFile", "open"]) fs.promises[k] = refuse;
+  syncBuiltinESMExports();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rt10-")), limit = 8 * 1024 * 1024, noise = randomBytes(limit + 3e6);
+  try {
+    let lost = 0, whole = 0;
+    for (let seed = 1; seed <= 16; seed++) {
+      const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], opts = platforms(tmp)[(seed >> 3) & 1];
+      const up = seed % 2 === 0, size = [() => int(4000), () => limit + 1 + int(3e6 - 1), () => limit - int(3), () => limit + 1 + int(3e6 - 1)][(seed >> 1) % 4](), bytes = noise.subarray(0, size);
+      const name = `${pick(["a", "-n", "报告", "it's $(x)", "b c", ...(opts.platform === "macos" ? ["p\\q"] : [])])}${seed}${pick(["", ".tar.gz", ".log"])}`, cut = seed % 5 ? 999 : 1 + int(6);
+      const say = `seed ${seed}, ${opts.platform}, ${up ? "to" : "from"} the machine, ${size} bytes, ${JSON.stringify(name)}, cut at call ${cut}`;
+      const there = path.join(tmp, `remote-mirror/remote/${seed}`), home = path.join(tmp, "home"), here = path.join(home, "Downloads"), out = path.join(tmp, "mine", String(seed));
+      for (const d of [there, out]) fs.mkdirSync(d, { recursive: true });
+      // A folder that is not there yet is made; what lies in it already is the person's.
+      fs.rmSync(home, { recursive: true, force: true }); fs.mkdirSync(home);
+      const [from, to] = up ? [out, there] : [there, here], beside = {};
+      if (up || seed % 7 !== 3) { fs.mkdirSync(to, { recursive: true }); for (const end of [".tmp", ".herdr-up", ".herdr-dl", ".part", ...(up || seed % 3 ? [] : [""])]) { beside[name + end] = `mine ${end}`; fs.writeFileSync(path.join(to, name + end), beside[name + end]); } }
+      fs.writeFileSync(path.join(from, name), bytes);
+      const { localExec } = makeFakeHc(tmp, { FAKE_HC_CUT: String(cut) }); let got = null, error = null;
+      try { got = up ? path.join(to, (await uploadLocalFile(path.join(from, name), "box", `/remote/${seed}`, localExec, opts)).name) : await downloadRemoteToDownloads("box", `/remote/${seed}/${name}`, localExec, home, opts); } catch (e) { error = e.message; }
+      const now = Object.fromEntries((fs.existsSync(to) ? fs.readdirSync(to) : []).map((n) => [n, n in beside ? fs.readFileSync(path.join(to, n), "utf8") : "new"]));
+      if (got) { whole++; assert.ok(fs.readFileSync(got).equals(bytes), `whole, ${say}`); assert.deepEqual(now, { ...beside, [path.basename(got)]: "new" }, say); if (up || !(name in beside)) assert.equal(path.basename(got), name, say); }
+      else { lost++; assert.match(error, /lost the line/, say); assert.ok(cut < 999, say); for (const [n, text] of Object.entries(beside)) assert.equal(now[n], text, say); assert.ok(!(name in now) || name in beside, `a cut file, ${say}`); if (!up) assert.deepEqual(now, beside, say); }
+      assert.ok(fs.readFileSync(path.join(from, name)).equals(bytes), say);
+    }
+    assert.ok(lost > 0 && whole > 7, `${whole} whole, ${lost} lost`);
+  } finally {
+    Object.assign(fs.promises, real); syncBuiltinESMExports();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

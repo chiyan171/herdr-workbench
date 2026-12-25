@@ -6,6 +6,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 import { relativeToRoots } from "../overlay/mods/file-editor/edit.js";
 import {
   DOC_CATEGORIES,
@@ -39,6 +40,7 @@ import {
   rowMeta,
   shouldRefreshIndex,
 } from "../overlay/mods/file-explorer/docs.js";
+import { indexDirectoryAsync } from "../overlay/mods/file-explorer/doc-index.mjs";
 import { DOCVIEW_EXT as CORE_DOCVIEW_EXT } from "../overlay/mods/file-editor/link-target.js";
 import { FAST_SHEETS, LEGACY_SHEETS, DELIMITED, FAST_DOCS, LEGACY_OFFICE, IMAGES } from "../overlay/mods/docview/core.js";
 
@@ -552,5 +554,81 @@ test("D14 [I-SEARCH-CLEAR-BEHAVIOR]: typing any query then clearing to empty str
     forgeCore.filterForgeItems(forgeItems, { query: q, filter: "all" });
     const cleared = forgeCore.filterForgeItems(forgeItems, { query: "", filter: "all" });
     assert.deepEqual(cleared.map((x) => x.key), forgeBase.map((x) => x.key), `Forge clear after "${q}" must restore exact items`);
+  }
+});
+
+// ---- Over generated folders and lists
+const rnd = (seed) => { const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)]; return { r, int, pick, some: (n, f) => Array.from({ length: n }, (_, i) => f(i)) }; };
+const by = (...keys) => (a, b) => { for (const k of keys) { const x = k(a), y = k(b); if (x !== y) return x < y ? -1 : 1; } return 0; };
+const lowName = (d) => path.posix.basename(d.path).toLowerCase(), lowPath = (d) => d.path.toLowerCase();
+
+test("D15: the list is in the order asked for, ties by name and then by folder, also for what was opened last", () => {
+  for (let seed = 1; seed <= 150; seed++) {
+    const g = rnd(seed), paths = [...new Set(g.some(5 + g.int(70), () => `${g.pick(["", "a/", "b/", "a/c/", "Z/"])}${g.pick(["report", "README", "notes", "说明", "ß"])}${g.pick(["", "1", "2"])}.${g.pick(["md", "pdf", "xlsx", "png"])}`))];
+    const items = paths.map((p) => ({ path: p, m: 1700000000 + g.int(4) * 60, z: g.int(4) * 512 }));
+    const index = buildIndexFromItems(parseDocList(items.map((d) => `${d.m}\t${d.z}\t${d.path}\0`).join("")).items);
+    const favList = g.some(g.int(9), () => g.pick([...paths, "gone.md"])), recentList = g.some(g.int(9), () => ({ path: g.pick([...paths, "gone.md"]), at: 1 + g.int(4) }));
+    for (const category of ["fav", "recent", "md", "image"]) for (const sortBy of ["mtime", "name", "size"]) for (const sortDir of ["asc", "desc"]) {
+      const sign = sortDir === "asc" ? 1 : -1, key = { mtime: (d) => sign * d.m, size: (d) => sign * d.z }[sortBy];
+      const order = key ? by(key, lowName, lowPath) : (a, b) => sign * by(lowName)(a, b) || by(lowPath)(a, b);
+      const opened = items.filter((d) => recentList.some((r) => r.path === d.path)), at = (d) => -recentList.find((r) => r.path === d.path).at;
+      const want = category === "fav" ? items.filter((d) => favList.includes(d.path)).sort(order)
+        : category === "md" || category === "image" ? items.filter((d) => d.path.endsWith(category === "md" ? ".md" : ".png")).sort(order)
+        : opened.length ? opened.sort((a, b) => at(a) - at(b) || order(a, b))
+        // Nothing opened yet: the newest ones.
+        : [...items].sort(by((d) => -d.m, lowName, lowPath)).slice(0, RECENT_FALLBACK_LIMIT).sort(order);
+      const got = Array.from(buildDocRowPlan(index, { category, sortBy, sortDir, favList, recentList }).codes, (c) => rowMeta(index, c).path);
+      assert.deepEqual(got, want.map((d) => d.path), `seed ${seed}, ${category} by ${sortBy} ${sortDir}`);
+    }
+  }
+});
+
+test("D16: of any folder the newest documents are listed, however many other files lie beside them, with rg and without it", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-docs-")), bin = path.join(tmp, "bin");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const posix = process.platform !== "win32", keep = process.env.PATH;
+  // An rg that lists what the rules let through is not needed to know what the list makes of the names: this one lists all.
+  if (posix) { fs.mkdirSync(bin); fs.writeFileSync(path.join(bin, "rg"), "#!/bin/sh\nfind . -type f -print0\n", { mode: 0o755 }); }
+  t.after(() => { process.env.PATH = keep; });
+  for (let seed = 1; seed <= 8; seed++) {
+    const g = rnd(seed), root = path.join(tmp, `t${seed}`), all = [], NAME = ["a", "中 文", "it's", "x.y", ...(posix ? ["b\\c", "n\nl", "q\"", "t\tb"] : [])];
+    const dirs = ["", ...g.some(4, () => `${g.pick(NAME)}/`), ...g.some(3, () => `${g.pick(NAME)}/${g.pick(NAME)}/`)];
+    const add = (rel, doc) => { const f = path.join(root, rel), at = 1700000000 + g.int(9) * 100; fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, "x".repeat(g.int(5))); fs.utimesSync(f, at, at); if (doc && !all.some((d) => d.path === rel)) all.push({ path: rel, m: at, z: fs.statSync(f).size }); };
+    for (let i = 0; i < 25; i++) add(`${g.pick(dirs)}${g.pick(NAME)}${i}.${g.pick(["md", "PDF", "xlsx", "Html"])}`, true);
+    for (let i = 0; i < 40; i++) add(`${g.pick(dirs)}${i}${g.pick([".js", ".md.bak", "", ".o"])}`, false);
+    add(`${g.pick(dirs)}~$lock.docx`, false);
+    const max = 3 + g.int(30), want = [...all].sort(by((d) => -d.m, lowName, lowPath)).slice(0, max).map((d) => [d.path, d.m, d.z]);
+    // rg leaves these out by itself.
+    if (posix) { process.env.PATH = `${bin}:${keep}`; const got = await indexDirectoryAsync(root, max); assert.deepEqual([got.items.map(([p, , m, z]) => [p, m, z]), got.truncated], [want, all.length > max], `seed ${seed}, with rg, ${max} at most`); process.env.PATH = keep; }
+    add("node_modules/p/README.md", false); add(`${g.pick(dirs)}build/out.html`, false);
+    const got = await indexDirectoryAsync(root, max, { forceFallback: true });
+    assert.deepEqual([got.items.map(([p, , m, z]) => [p, m, z]), got.truncated], [want, all.length > max], `seed ${seed}, without rg, ${max} at most`);
+  }
+});
+
+test("D17: a machine's documents are looked for at most some folders down, not in what programs keep, and no more than asked for", { skip: process.platform === "win32" && "POSIX shell" }, async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-docs-far-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  // Two machines: one with python3, one with nothing but the plain tools.
+  const plain = path.join(tmp, "plain"), py = path.join(tmp, "py"), where = (n) => (process.env.PATH ?? "").split(":").map((d) => path.join(d, n)).find((f) => fs.existsSync(f));
+  for (const dir of [plain, py]) { fs.mkdirSync(dir); for (const n of ["sh", "find", "head", "perl"]) if (where(n)) fs.symlinkSync(where(n), path.join(dir, n)); }
+  const python = where("python3"); if (python) fs.writeFileSync(path.join(py, "python3"), `#!/bin/sh\nexec '${python}' "$@"\n`, { mode: 0o755 });
+  for (let seed = 1; seed <= 3; seed++) {
+    const g = rnd(seed), root = path.join(tmp, `t ${seed}`), want = [];
+    for (let i = 0; i < 30; i++) {
+      // python3 looks one folder further than find: five folders deep is left open here.
+      const dirs = g.some(g.pick([0, 1, 2, 3, 4, 6, 7]), () => g.pick(["a", "b c", "文", "it's", "d"])), noise = i % 5 === 0 && dirs.length ? g.pick(["node_modules", "Library", "vendor", "dist"]) : null;
+      if (noise) dirs[g.int(dirs.length)] = noise;
+      const rel = [...dirs, `${g.pick(["n", "说 明", "q'"])}${i}.${g.pick(["md", "pdf", "CSV", "bin"])}`].join("/"), f = path.join(root, rel);
+      fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, "x".repeat(i));
+      if (!noise && dirs.length < 5 && !rel.endsWith(".bin")) want.push([rel, i]);
+    }
+    const max = seed % 2 ? 200 : 5;
+    for (const [name, dir] of [["plain", plain], ...(python ? [["python", py]] : [])]) {
+      const run = async (_cmd, args) => { try { const r = await execFileAsync("/bin/sh", [args[0], args[1].replace(/^PATH=.*$/m, `PATH='${dir}'`), ...args.slice(2)], { env: { PATH: dir } }); return { code: 0, ...r }; } catch (e) { return { code: e.code, stdout: e.stdout, stderr: e.stderr }; } };
+      const { items, truncated } = await scanDocuments(root, "box", run, max), got = items.map((d) => [d.path, d.size]).sort(), sorted = [...want].sort(), say = `seed ${seed}, ${name}, ${max} at most`;
+      if (want.length <= max) assert.deepEqual([got, truncated], [sorted, false], say);
+      else { assert.deepEqual([got.length, truncated], [max, true], say); assert.ok(got.every((d) => sorted.some((w) => String(w) === String(d))), say); }
+    }
   }
 });

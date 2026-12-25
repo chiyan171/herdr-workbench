@@ -84,7 +84,8 @@ function collectCandidatePaths(rootDir, statCap, { forceFallback = false } = {})
   for (let i = 0; i < rawPaths.length; i++) {
     let p = rawPaths[i];
     if (!p) continue;
-    if (p.includes("\\")) p = p.replace(/\\/g, "/");
+    // Elsewhere a backslash is part of a name.
+    if (process.platform === "win32") p = p.replace(/\\/g, "/");
     while (p.startsWith("./")) p = p.slice(2);
     if (!p || seen.has(p)) continue;
     const slash = p.lastIndexOf("/");
