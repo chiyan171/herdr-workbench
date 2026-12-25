@@ -18,7 +18,7 @@ import { createHash } from "crypto";
 import { mkdir, readdir, readFile, writeFile } from "fs/promises";
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, TextareaState, Textarea, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { appHome, spaces, panes, focused, exec, home, machines, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, window as app } from "herdr";
+import { appHome, spaces, panes, focused, exec, machines, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, window as app } from "herdr";
 import Menu, { any, height } from "./menu.js";
 import Naming from "./naming.js";
 import BranchPicker, { missingUpstreamBadge } from "./review-base.js";
@@ -31,16 +31,18 @@ import * as hub from "./hub.js";
 import * as git from "./git.js";
 import * as write from "./write.js";
 import * as checkout from "./checkout.js";
-import { layout as lanes, TOP, MID } from "./lanes.js";
+import { layout as lanes } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
 import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
-import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
+import { detectSessionAgent } from "./models.js";
+import { resolveDefaultWriter } from "./writer.js";
 import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, hostTint, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveLogicalWidth, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk, shouldNotifySizeChange } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek, extractSampledTips, readShallowSig, runPinnedGitLog } from "./remote-batch.js";
-import { openBuiltinWebOrHtml, resolveRevealInFinderCommand } from "./link-router.js";
-import { normSlash, openExternalTarget, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
+import { resolveRevealInFinderCommand } from "./open-command.js";
+import { normSlash, pathBase, pathParent, pathUnder } from "./paths.js";
+import { openExternalTarget } from "./open-external.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -82,7 +84,6 @@ const DIFF = "git-diff", EDITOR = "file-editor";
 const DRAFTS = "git-panel.commitDrafts";
 const ICON = (name) => `mods/${MOD}/${name}.svg`;
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
-const CLAUDE = "#d97757";
 
 // The graph: a row's height, a column's width, the room left of the first column, and the
 // most columns drawn (a wider history is drawn with its last columns on top of each other).

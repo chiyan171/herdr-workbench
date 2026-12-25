@@ -2,7 +2,8 @@
 
 import { appHome, exec, home, shared, setShared, window as app } from "herdr";
 import * as match from "./match.js";
-import { findNodeBin, isWinPlatform, pathUnder } from "./platform-runtime.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { pathUnder } from "./paths.js";
 
 // How long a listing may take, and the most it may say, in bytes.
 const TIMEOUT = 10000, BYTES = 4000000;
@@ -39,7 +40,6 @@ else
 fi
 { printf '%s\\n%s\\n' "$top" "$pre"; list_all | narrow "$@" | head -n "$n" | LC_ALL=C sort; echo; } | head -c "$c"`;
 
-export { LIST as LIST_SCRIPT };
 
 const listCache = globalThis[Symbol.for("go-to-file.listCache.v1")] instanceof Map
   ? globalThis[Symbol.for("go-to-file.listCache.v1")]

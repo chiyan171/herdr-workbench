@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { env, files, kept, offered, plan, posix, press, repo, run, takeBack, tell, tmp, turn } from "./turns-repo.mjs";
+import { computer, env, files, kept, offered, plan, posix, press, repo, run, takeBack, tell, tmp, turn } from "./turns-repo.mjs";
 
 const lines = (edit = {}, n = 30) => Array.from({ length: n }, (_, i) => edit[i] ?? `line ${i}`).join("\n") + "\n";
 const all = process.env.TURN_STEPS === "all";
@@ -89,6 +89,22 @@ test("TS1: killed at any step, the list says what was done, no file is half or m
       fs.rmSync(c.root, { recursive: true });
     });
   }
+});
+
+// The holder of the lock stood still at a step, in a computer that slept. Another computer took the lock over, finished its record, and then the first goes on.
+test("TS1c: one that wakes up after another computer went on in its place changes nothing more, but for the one step it stood at", { ...posix, timeout: 900000 }, async (t) => {
+  const s = await scene(), engine = new URL("../overlay/mods/git-diff/turns.mjs", import.meta.url).pathname;
+  const other = `const old = new Date(Date.now() - 300000), git = root + "/.git/herdr-turns/busy"; if (fs.existsSync(git)) fs.utimesSync(git, old, old);
+    process.getBuiltinModule("child_process").execFileSync(process.execPath, ["--import", ${JSON.stringify(computer("other"))}, ${JSON.stringify(engine)}, "list", JSON.stringify({ cwd: root })], { env: { ...process.env, STEP: "", DO: "" } });`;
+  let n = 0;
+  await lanes(steps(s).filter((i) => all || i % 8 === 2), async (step) => {
+    const c = s.copy();
+    await s.back(c, { STEP: String(step), DO: other });
+    await consistent(s, c);
+    n++;
+    fs.rmSync(c.root, { recursive: true });
+  });
+  t.diagnostic(`stopped at ${n} of ${s.steps} steps`);
 });
 
 test("TS2: with a full disk or no time left from any step on, it says what it did not do, and the rest can be put back or gone on with", { ...posix, timeout: 900000 }, async () => {

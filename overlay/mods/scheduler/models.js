@@ -253,43 +253,9 @@ export function buildModelCatalog({ installedTools = [], sessionAgent = null, co
   };
 }
 
-export function resolveDefaultWriter(writers, savedId, sessionAgent) {
-  const list = Array.isArray(writers) ? writers : [];
-  if (savedId) {
-    const exact = list.find((w) => w.id === savedId);
-    if (exact) return exact;
-  }
-  if (sessionAgent) {
-    const match = list.find((w) => w.tool === sessionAgent);
-    if (match) return match;
-  }
-  return list[0] ?? { id: "claude:haiku", tool: "claude", model: "haiku", label: "Claude · Haiku" };
-}
-
-export function buildWriterArgv(who, text) {
-  const tool = who?.tool || "claude";
-  const model = String(who?.model || "").trim();
-  if (tool === "codex") {
-    return ["codex", ["exec", ...(model ? ["--model", model] : []), "-c", 'model_reasoning_effort="low"', "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", text]];
-  }
-  if (tool === "agy") {
-    return ["agy", ["-p", text, ...(model ? ["--model", model] : []), "--output-format", "text"]];
-  }
-  if (tool === "pi") {
-    return ["pi", ["-p", "--no-mcp", ...(model ? ["--model", model] : []), text]];
-  }
-  if (tool === "opencode") {
-    return ["opencode", ["run", ...(model ? ["--model", model] : []), text]];
-  }
-  if (tool === "gemini") {
-    return ["gemini", ["-p", text, ...(model ? ["--model", model] : [])]];
-  }
-  return ["claude", ["-p", text, ...(model ? ["--model", model] : []), "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--output-format", "text"]];
-}
-
 // Discovery and execution must see the same inherited PATH (including active NVM bins).
 // Finder launches lack shell initialization. Read pinned NVM versions without sourcing profiles.
-const MODEL_PATH = `
+export const MODEL_PATH = `
 nvm_root="\${NVM_DIR:-$HOME/.nvm}"
 if [ -f "$nvm_root/alias/default" ]; then
   IFS= read -r version < "$nvm_root/alias/default"
@@ -302,20 +268,6 @@ if [ -f "$nvm_root/alias/default" ]; then
 fi
 export PATH="\${PATH:+$PATH:}$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"`;
 export const PROBE_TOOLS_CMD = `${MODEL_PATH}; for c in claude codex agy pi opencode gemini; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done; true`;
-export const RUN_WRITER_CMD = `${MODEL_PATH}; exec "$@"`;
-
-export function schedulerAgentToTool(agent) {
-  const s = String(agent ?? "").trim().toLowerCase();
-  if (s === "antigravity") return "agy";
-  if (s === "claude-code") return "claude";
-  return s;
-}
-
-export function toolToSchedulerAgent(tool) {
-  const s = String(tool ?? "").trim().toLowerCase();
-  if (s === "agy") return "antigravity";
-  return s;
-}
 
 let cachedLocalEnv = { homeDir: "", at: 0, installedTools: null, configs: null };
 
@@ -380,47 +332,4 @@ export async function probeLocalModelEnv({
   };
   cachedLocalEnv = { homeDir, at: now, installedTools, configs };
   return { installedTools, configs };
-}
-
-export function findMatchingWriter(writers, { tool = "", model = "", id = "" } = {}) {
-  const list = Array.isArray(writers) ? writers : [];
-  const normTool = schedulerAgentToTool(tool);
-  const normModel = String(model ?? "").trim();
-  const normId = String(id ?? "").trim();
-  if (normId) {
-    const byId = list.find((w) => w && w.id === normId && (!normTool || w.tool === normTool));
-    if (byId) return byId;
-  }
-  if (!normTool) return null;
-  return list.find((w) => w && w.tool === normTool && String(w.model ?? "").trim() === normModel) ?? null;
-}
-
-export function buildModelMenuRows({
-  currentWriters = [],
-  otherWriters = [],
-  writers = [],
-  sectionTitle = null,
-  sessionLabel = null,
-  selectedId = null,
-} = {}) {
-  const out = [];
-  const toRow = (w) => ({
-    id: w.id,
-    tool: w.tool,
-    model: String(w.model ?? ""),
-    label: w.label,
-    selected: Boolean(selectedId && w.id === selectedId),
-  });
-  if (Array.isArray(currentWriters) && currentWriters.length) {
-    out.push({ section: sectionTitle || `当前会话支持 (${sessionLabel || "当前 CLI"})` });
-    for (const w of currentWriters) out.push(toRow(w));
-    if (Array.isArray(otherWriters) && otherWriters.length) {
-      out.push({ section: "其他本机可用 CLI 模型", rule: true });
-      for (const w of otherWriters) out.push(toRow(w));
-    }
-  } else {
-    out.push({ section: "本机可用 AI 模型" });
-    for (const w of writers ?? []) out.push(toRow(w));
-  }
-  return out;
 }

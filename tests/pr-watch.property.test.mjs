@@ -562,9 +562,9 @@ test("PW25: whatever comes between, each comment made while it is watched is tol
     let on = true, n = 0;
     await b.watch();
     // Asked for and stopped in one breath: the last word counts.
-    const words = async () => {
+    const words = async (end) => {
       const last = [];
-      for (let i = 1 + int(4); i; i--) { on = rnd() < 0.5; last.push(on ? b.watch() : b.req("/watches/stop", { id })); log.push(on ? "start" : "stop"); await b.req("/health"); }
+      for (let i = 1 + int(4) + (end === undefined ? 0 : 1); i; i--) { on = i > 1 || end === undefined ? rnd() < 0.5 || i === 2 && end === false : end; last.push(on ? b.watch() : b.req("/watches/stop", { id })); log.push(on ? "start" : "stop"); await b.req("/health"); }
       await Promise.all(last);
       assert.deepEqual([Boolean(await b.one()), fs.readdirSync(path.join(b.dataRoot, "watches")).length], [on, on ? 1 : 0], `seed ${SEED}, round ${round}, ${log}: watched`);
     };
@@ -604,6 +604,7 @@ test("PW25: whatever comes between, each comment made while it is watched is tol
     // Stopped and asked for again, it begins with what is new then.
     if (!log.includes("stop")) assert.deepEqual(times, want, `seed ${SEED}, round ${round}, ${log}: how often each was told\n${told}`);
     else assert.ok(times.every((x, i) => x <= want[i]), `seed ${SEED}, round ${round}, ${log}: told ${times}, made while it was watched ${want}`);
+    for (const last of [false, true, false]) await words(last);
     await b.daemon.close();
   }
 });

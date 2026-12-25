@@ -14,7 +14,8 @@ import { props, closeOverlay, run, theme, shared, spaces, machines, panes, termi
 // names: made-up names while shared `names.hidden` is on.
 import * as alias from "./alias.js";
 import * as names from "./names.js";
-import { MUTED_AGENTS_KEY, normalizeMutedStore, shouldSuppressToast } from "./machine-isolation-core.js";
+import { MUTED_AGENTS_KEY, normalizeMutedStore } from "./muted-agents.js";
+import { shouldSuppressToast } from "./toast-mute.js";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 

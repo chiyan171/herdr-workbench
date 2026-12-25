@@ -13,7 +13,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createFastHcRunner, sanitizeHcEnv } from "./hc-rpc.mjs";
+import { buildSafeEnv, createFastHcRunner, sanitizeHcEnv } from "./hc-rpc.mjs";
 import {
   acquireRestartLock,
   releaseRestartLock,
@@ -23,7 +23,6 @@ import {
   runShellWrappedRestart,
 } from "./session-restart.mjs";
 import {
-  buildSafeEnv,
   runSaveStateAction,
   runSendBatchAction,
   runSuspendAction,

@@ -5,7 +5,8 @@ import { registerHooks } from "node:module";
 import { mulberry32 } from "./fuzz-rng.mjs";
 import { presetIds, defaultEnabledIds } from "../overlay/mods/powertools-settings/apps.js";
 import { presets } from "../overlay/mods/powertools-settings/app-config.js";
-import { activeOverlayIds, OPEN_OVERLAYS_KEY } from "../overlay/mods/web-viewer/overlay-guard.js";
+import { OPEN_OVERLAYS_KEY } from "../overlay/mods/web-viewer/overlay-guard.js";
+import { activeOverlayIds } from "../overlay/mods/web-viewer/web-panel-guard.js";
 import { prepare, rangeView, RANGES } from "../overlay/mods/agent-usage/reduce.js";
 
 const S = globalThis.__su = {};

@@ -113,16 +113,6 @@ export function helperAddresses(terminals) {
   return out;
 }
 
-// The pane to resume a closed session in: its own terminal, else its pane, else the only terminal of its
-// tab, and only when that is back at its shell.
-export function shellPaneFor(item, tabs, panes, terminals, isShell) {
-  if (!item?.tab || !(tabs ?? []).some((tab) => tab.id === item.tab)) return null;
-  const termOf = new Map((terminals ?? []).map((t) => [String(t.address ?? ""), t]));
-  const mine = (panes ?? []).filter((p) => p.tab === item.tab && p.terminal);
-  const pane = mine.find((p) => p.terminal === item.terminal) ?? mine.find((p) => p.pane === item.pane) ?? (mine.length === 1 ? mine[0] : null);
-  return pane && isShell(termOf.get(String(pane.terminal))) ? pane : null;
-}
-
 // Session ids named in the live terminals' commands, per machine: a session just resumed is open before
 // the next catalog says so. Inspects foreground.argv first, then t.argv (e.g. while a slow shell is still
 // starting it, while an agent runs a child tool, or when an agent like Pi scrubs foreground.argv).

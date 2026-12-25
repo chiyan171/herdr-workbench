@@ -11,18 +11,19 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { setTimeout as wait } from "node:timers/promises";
 
-import { windowsDocumentPath } from "../overlay/mods/file-explorer/docs.js";
 import { mulberry32 } from "./fuzz-rng.mjs";
 import { adaptKeysForPlatform, mergeKeys } from "../scripts/install-lib.mjs";
 import { runDoctor } from "../scripts/doctor.mjs";
+import { daemonBaseUrl, daemonFetch } from "../overlay/mods/file-editor/daemon-fetch.js";
+import { findToolBin } from "../overlay/mods/file-editor/tool-bin.js";
+import { findNodeBin, isWinPlatform, psQuote, readRuntimeEnv } from "../overlay/mods/file-editor/platform-runtime.js";
 import {
-  daemonBaseUrl, daemonFetch, findNodeBin, findToolBin, isAbsPath, isWinPlatform, normSlash,
-  pathBase, pathParent, pathUnder, psQuote, readRuntimeEnv,
-} from "../overlay/mods/file-editor/platform-runtime.js";
+  normSlash, pathBase, pathParent, pathUnder,
+} from "../overlay/mods/file-editor/paths.js";
 import * as search from "../overlay/mods/project-search/search.js";
-import {
-  classifyTarget, isLocalOrLanUrl, resolveExternalOpenCommand, revealInFinderLabel,
-} from "../overlay/mods/file-editor/link-router.js";
+import { classifyTarget } from "../overlay/mods/file-editor/link-target.js";
+import { isLocalOrLanUrl } from "../overlay/mods/file-editor/link-router.js";
+import { resolveExternalOpenCommand, revealInFinderLabel } from "../overlay/mods/file-editor/open-command.js";
 import { parseWorktrees } from "../overlay/mods/git-panel/git.js";
 import { readShallowSig, runPinnedGitLog } from "../overlay/mods/git-panel/remote-batch.js";
 import { computeWorktreePath } from "../overlay/mods/agent-orchestrator/worktree-core.js";
@@ -72,18 +73,6 @@ async function loopbackJson(st, method, ep, headers = {}, body = null) {
     }
   }
 }
-
-test("WR1: Windows routes local documents with literal paths, excluding commands and remote files", () => {
-  for (const ext of ["ppt", "PPTX", "pdf", "HTML", "docx", "xlsx"]) {
-    const file = `C:/Demo & 示例/Report.${ext}`;
-    assert.equal(windowsDocumentPath(file, "windows"), path.win32.normalize(file));
-    assert.equal(windowsDocumentPath(file, "windows", "remote"), null);
-    assert.equal(windowsDocumentPath(file, "macos"), null);
-  }
-  for (const file of ["C:/Doc.pdf.exe", "https://example.org/a.pdf", "/tmp/a.pdf"]) {
-    assert.equal(windowsDocumentPath(file, "windows"), null);
-  }
-});
 
 test("WR2: Native Node launches prompt store, session index and detached scheduler in a clean profile", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "workbench 示例 "));
@@ -150,9 +139,6 @@ test("WR4: platform-runtime.js SSOT handles Windows paths, IPv6 daemonBaseUrl, p
   assert.equal(isWinPlatform("macos"), false);
 
   assert.equal(normSlash("C:\\work\\project\\中文目录\\测试.md"), "C:/work/project/中文目录/测试.md");
-  assert.equal(isAbsPath("C:\\work\\project"), true);
-  assert.equal(isAbsPath("D:/work/repo"), true);
-  assert.equal(isAbsPath("relative/path.md"), false);
   assert.equal(pathBase("C:\\work\\win-test-workspace\\"), "win-test-workspace");
   assert.equal(pathParent("C:\\work\\file.txt"), "C:/work");
   assert.equal(pathParent("C:\\file.txt"), "C:/");
@@ -407,9 +393,8 @@ test("WR8: link-router Windows paths/labels and zero Finder toolbar leaks on Win
   assert.equal(revealInFinderLabel("windows"), "Show in File Explorer");
   assert.equal(revealInFinderLabel("macos"), "Reveal in Finder");
 
-  // Structural guard: none of the 4 UI toolbars hardcode "Finder" unconditionally
+  // Structural guard: none of the 3 UI toolbars hardcode "Finder" unconditionally
   for (const rel of [
-    "overlay/mods/docview/main.js",
     "overlay/mods/file-editor/main.js",
     "overlay/mods/git-diff/main.js",
     "overlay/mods/pane-names/main.js",
@@ -852,16 +837,7 @@ test("WR18: real installed hc exec --stdin forwards exact binary bytes while omi
   assert.ok(withoutStdin.stdout.trim().startsWith("0:"), "proves why --stdin is mandatory on hc exec (without it, stdin is 0 bytes)");
 });
 
-test("WR19: DocView and file-editor thumbnail loaders keep owning cx.spawn alive until cx.notify (no orphaned nested cx.spawn)", () => {
-  const dvMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/docview/main.js"), "utf8");
-  assert.doesNotMatch(
-    dvMain,
-    /cx\.spawn\([^)]*\)\s*=>\s*this\.loadThumbs\(/,
-    "docview/main.js must await loadThumbs on the active async cx instead of spawning an orphaned nested cx.spawn",
-  );
-  const dvAwaits = dvMain.match(/await\s+this\.loadThumbs\(/g) ?? [];
-  assert.ok(dvAwaits.length >= 3, `expected >=3 awaited loadThumbs sites in docview/main.js, got ${dvAwaits.length}`);
-
+test("WR19: file-editor thumbnail loaders keep owning cx.spawn alive until cx.notify (no orphaned nested cx.spawn)", () => {
   const feMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
   const m = /async loadDocViewThumbs\(d, p, cx\)\s*\{[\s\S]*?\n  \}/.exec(feMain);
   assert.ok(m, "file-editor/main.js must define async loadDocViewThumbs(d, p, cx)");

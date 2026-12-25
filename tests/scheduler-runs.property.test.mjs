@@ -1731,7 +1731,7 @@ test("SR43: however daemons begin and end, one is at work, a task has one copy a
     if (end !== "SIGSTOP") await gone(first);
 
     // Its number, and that of a command, may be any program's by now.
-    const stranger = spawn("sleep", ["100"]), taken = end === "SIGKILL" ? pick(ids) : null;
+    const stranger = spawn("sleep", ["100"], { detached: true }), taken = end === "SIGKILL" ? pick(ids) : null;
     t.after(() => { stranger.kill("SIGKILL"); });
     if (end === "SIGKILL") {
       for (const p of pids(taken)) process.kill(p, "SIGKILL");
@@ -1810,7 +1810,7 @@ test("SR46: a turn that ended while the computer slept has ended, also when its 
   t.after(() => fs.rmSync(path.join(HC, "answers")));
   const before = { works: working, away, "not begun": turn("idle", 4) }, then = { done: ["ok", turn("done")], failed: ["error", turn("error")], asks: ["blocked", turn("blocked")], works: ["timeout", working], away: ["timeout", away] };
   const cases = Array.from({ length: 24 }, (_, i) => {
-    const addr = `slept${i}`, was = pick(["works", "works", "away", "not begun"]), is = i % 2 ? "done" : pick(Object.keys(then)), limit = 1 + int(20); // minutes
+    const addr = `slept${i}`, was = i % 4 < 2 ? "not begun" : pick(["works", "works", "away"]), is = i % 2 ? "done" : pick(Object.keys(then)), limit = 1 + int(20); // minutes
     terminal(addr, AGENT); waits(addr, before[was]);
     return { addr, id: `s${i}`, was, is, limit, what: `seed ${SEED}, case ${i}: ${was}, then ${is}, limit ${limit} min` };
   });
@@ -1881,9 +1881,8 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
     const change = async () => { const what = pick(Object.keys(changes)); log.push(what); seen[what] = (seen[what] ?? 0) + 1; return changes[what](); };
     for (let step = 0; step < 9; step++) {
       for (let i = int(2); i; i--) await change();
-      const end = pick(["well", "well", "well", "fail", "stop"]), agent = task.agent;
       if (max && task.turns >= max) { task.conv = null; task.turns = 0; }
-      const conv = task.conv;
+      const agent = task.agent, conv = task.conv, end = pick(conv ? ["well", "well", "well", "fail", "stop"] : ["well", "fail", "fail"]);
       fs.writeFileSync(at("how"), end); fs.writeFileSync(at("hold"), ""); for (const f of ["calls", "began"]) fs.rmSync(at(f), { force: true });
       let over = false;
       const run = b.req("/jobs/run", { id, wait: true }).finally(() => { over = true; });
@@ -1904,6 +1903,7 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
       const j = await b.job(id);
       assert.deepEqual([j.name, j.enabled, j.agent, j.lastStatus, j.runCount], [task.name, task.enabled, task.agent, status, task.runs], `${what}: what was changed, and how the run ended`);
       if (task.conv) assert.deepEqual([j.sessionId, j.sessionInitialized], [task.conv, true], `${what}: the conversation of the task`);
+      else if (rnd() < 0.7) { log.push("again"); await changes.again(); } // a made-up id that nothing came of is no conversation
     }
     // Deleted while it runs, it does not come back with the end of the run.
     fs.writeFileSync(at("hold"), ""); fs.rmSync(at("began"), { force: true });
@@ -2208,8 +2208,7 @@ test("SR58: whatever a look at the daemon runs into, there is one at a time and 
       return ep === "/jobs" ? { jobs: [{ id: "a", name: "task a", agent: "shell", schedule: daily("09:00") }] } : {};
     } finally { under--; }
   }, { sleep: (ms) => new Promise((r) => { setTimeout(r, ms / 100).unref(); }) });
-  ui.exec = async () => ({ code: 1, stdout: "", stderr: "" }); // it starts none
-  t.after(() => { ui.exec = (cmd, args) => new Promise((r) => execFile(cmd, args, (e, stdout, stderr) => r({ code: e ? 1 : 0, stdout, stderr }))); });
+  noPrograms(t); // it starts none
   await p.calm();
   for (let i = 0; i < 80; i++) {
     now = pick(["well", "slow", "lost", "never", "never", "nonsense", 400, 401, 403, 404, 409, 500, 503]);
@@ -2302,7 +2301,7 @@ test("SR61: a panel that is opened again shows the tasks at once, one that is cl
   }
 });
 
-const noPrograms = (t) => { const { exec } = ui; ui.exec = async () => ({ code: 1, stdout: "", stderr: "" }); t.after(() => { ui.exec = exec; }); };
+const noPrograms = (t) => { const { exec } = ui; delete globalThis[Symbol.for("herdr.nodeBin.v1")]; ui.exec = async () => ({ code: 1, stdout: "", stderr: "" }); t.after(() => { ui.exec = exec; }); };
 /** Any task as the form can make it. */
 function formJob(id, { rnd, int, pick, some }) {
   const two = (n) => String(n).padStart(2, "0"), at = () => `${two(int(24))}:${two(int(60))}`, list = (n, f) => [...new Set(Array.from({ length: n }, f))].sort(), days = some([0, 1, 2, 3, 4, 5, 6], 0.6), daysOfWeek = days.length ? days : [3];

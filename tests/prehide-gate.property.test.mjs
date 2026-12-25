@@ -4,20 +4,16 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { OPEN_OVERLAYS_KEY, RUN, enterOverlay } from "../overlay/mods/web-viewer/overlay-guard.js";
 import {
-  OPEN_OVERLAYS_KEY,
   OVERLAY_PREP_ACK_KEY,
   OVERLAY_PREP_KEY,
-  OVERLAY_PREP_TIMEOUT_MS,
-  RUN,
   WEB_PANEL_LIVE_KEY,
-  enterOverlay,
   hasActiveOverlay,
   isOverlayPrepPending,
-  isWebPanelLive,
-  openOverlayAfterWebViewHide,
   prepAckIdForHost,
-} from "../overlay/mods/web-viewer/overlay-guard.js";
+} from "../overlay/mods/web-viewer/web-panel-guard.js";
+import { OVERLAY_PREP_TIMEOUT_MS, isWebPanelLive, openOverlayAfterWebViewHide } from "../overlay/mods/tabs-names/overlay-gate.js";
 import { checkPreHideOverlayGateInvariants } from "../scripts/lint-invariants.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

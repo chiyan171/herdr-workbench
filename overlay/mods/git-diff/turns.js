@@ -6,7 +6,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { appHome, closeOverlay, exec, home, panes, run, setShared, shared, terminals, theme, window as app } from "herdr";
 import { askTurns, TURNS, TURNS_OFF } from "./turn-ask.js";
-import { findToolBin } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const LEFT = { repo: "是另一个仓库", special: "不是普通文件", big: "超过 10 MB", closed: "没有读取权限", ignored: "中途开始被忽略", before: "开始时没有记录到它", flag: "Git 被设成不看它的改动", hidden: "被忽略，这一轮里改过或删掉了", case: "只是名字换了大小写或写法" };

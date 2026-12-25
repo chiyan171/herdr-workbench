@@ -88,7 +88,8 @@ test("IN1: whatever a person has, does and undoes, and wherever an install, a wa
       return { ok: true };
     };
     for (let i = 0; i < 16; i++) {
-      const act = pick(["install", "install", "install", "install", "back", "back", "uninstall", "edit", "edit"]), before = state();
+      // In some rounds there are more installs than ways back are kept.
+      const act = round % 8 === 7 && i < 13 ? "install" : pick(["install", "install", "install", "install", "back", "back", "uninstall", "edit", "edit"]), before = state();
       if (act === "edit") {
         log.push("edit");
         const s = json(path.join(app, "settings.json")) ?? {}, k = json(path.join(app, "keys.json")) ?? {};
@@ -333,7 +334,7 @@ test("IN9: whatever private thing is in whatever file of the repository, the che
 
 test("IN10: each copy of a shared file is known, so that one that differs is found, in whatever mod", (t) => {
   const SEED = 0x1010, { int } = chance(SEED), dir = box(t, "mirrors"), mods = path.join(REPO, "overlay/mods"), names = new Map(SHARED_MIRRORS.map((g) => [path.basename(g.source), g]));
-  const copies = fs.readdirSync(mods).flatMap((m) => fs.readdirSync(path.join(mods, m)).filter((f) => names.has(f) && !/^(core|engine)\.js$/.test(f)).map((f) => `overlay/mods/${m}/${f}`)).concat("overlay/mods/file-editor/docview-core.js", "overlay/mods/file-editor/docview-engine.js");
+  const copies = fs.readdirSync(mods).flatMap((m) => fs.readdirSync(path.join(mods, m)).filter((f) => names.has(f) && !/^(core|engine)\.js$/.test(f)).map((f) => `overlay/mods/${m}/${f}`)).concat("overlay/mods/file-editor/docview-core.js");
   for (const rel of new Set([...copies, ...SHARED_MIRRORS.flatMap((g) => [g.source, ...g.mirrors])])) put(path.join(dir, rel), fs.readFileSync(path.join(REPO, rel), "utf8"));
   assert.deepEqual(checkSharedMirrors(dir), []);
   for (const rel of copies) {

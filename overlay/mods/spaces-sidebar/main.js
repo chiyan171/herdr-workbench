@@ -35,18 +35,20 @@ import {
   closedSelId, groupSelectionState, liveSelId, pruneSelection, selectRange, summarizeSelection,
   toggleGroupSelection, toggleSelectOne,
 } from "./space-batch.js";
-import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, layoutOptions, props, home, nextCommand, notify, checking } from "herdr";
+import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, props, home, nextCommand, notify, checking } from "herdr";
 import * as model from "./model.js";
 import * as opening from "./open.js";
 import * as external from "./external-apps.js";
 import * as stacks from "./stacks.js";
-import { endOf, openPort, openTunnels } from "./port-tunnel.js";
+import { endOf, openTunnels } from "./port-tunnel.js";
+import { openPort } from "./open-port.js";
 import Menu, { naming, openMenu } from "./menu.js";
 import Naming from "./naming.js";
 import Confirm from "./confirm.js";
 import TargetPicker, { openTargetDialog } from "./target.js";
 import * as names from "./names.js";
 import * as alias from "./alias.js";
+import { folder as aliasFolder } from "./alias-folder.js";
 import { PALETTE, DEFAULT_COLOR, lettersOn, markFill } from "./colors.js";
 import { computeGlobalNavMode, resolveGlobalNavItems, resolveGlobalNavCommand } from "./global-nav.js";
 import { resolveCreateRequest } from "./create-target-core.js";
@@ -56,12 +58,14 @@ import {
   resolveFocusSyncOnSpaceChange, setAllGroupFold, setFocusedMachine, stableMachineKey, toggleFoldGroup, togglePinMachine,
 } from "./machine-view-core.js";
 import {
-  MACHINE_META_KEY, MUTED_AGENTS_KEY, OPEN_ISOLATION_KEY, PEER_PROBE_RETRY_MS, PEER_PROBE_TTL_MS,
-  SHARED_DISMISSED_KEY, SWITCH_SESSION_KEY, buildRemoteCarryOverShellArgv, buildSwitchSessionPlan,
-  classifySharedDefaultRisk, collectCarryOverCandidates, defaultIsolatedSessionName,
-  groupCarryOverBySpace, isAgentMuted, isMachineMuted, isSharedDefaultSession,
-  normalizeMachineMetaMap, normalizeMutedStore, parseDefaultPeersJson,
+  MACHINE_META_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk, isSharedDefaultSession, normalizeMachineMetaMap,
+} from "./machine-meta.js";
+import { MUTED_AGENTS_KEY, isAgentMuted, isMachineMuted, normalizeMutedStore } from "./muted-agents.js";
+import {
+  PEER_PROBE_RETRY_MS, PEER_PROBE_TTL_MS, SHARED_DISMISSED_KEY, SWITCH_SESSION_KEY, buildRemoteCarryOverShellArgv,
+  buildSwitchSessionPlan, collectCarryOverCandidates, groupCarryOverBySpace, parseDefaultPeersJson,
 } from "./machine-isolation-core.js";
+import { defaultIsolatedSessionName } from "./session-name.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "spaces-sidebar";
@@ -2428,7 +2432,7 @@ export default class Spaces extends View {
     if (folded) return rows;
     const targets = (s) => inside.filter((w) => (w.machine ?? "") === s.machine);
     for (const s of visibleUnfiled) {
-      rows.push(this.closedRow(s, t, left + 27, names.hidden() ? alias.folder(f.name) : f.name, (cx) => {
+      rows.push(this.closedRow(s, t, left + 27, names.hidden() ? aliasFolder(f.name) : f.name, (cx) => {
         const to = targets(s);
         if (to.length === 1) this.sessions.open(s, to[0].id, cx);
         else this.chooseSpace(s, null, to.map((w) => w.id));

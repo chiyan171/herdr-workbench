@@ -12,7 +12,7 @@ import {
   isDarkThemeColor,
   isMermaidFenceInfo,
 } from "../overlay/mods/file-editor/mermaid-core.js";
-import { scanMarkdownBlocks, scanMarkdownImages } from "../overlay/mods/file-editor/markdown-images.mjs";
+import { scanMarkdownBlocks } from "../overlay/mods/file-editor/markdown-images.mjs";
 import { previewHighlights } from "../overlay/mods/file-editor/edit.js";
 import { createHtmlDaemon, findChrome } from "../overlay/mods/file-editor/html-daemon.mjs";
 import { pngSizeFromBytes } from "../overlay/mods/file-editor/preview-core.js";
@@ -107,7 +107,6 @@ test("MM2: scanMarkdownBlocks extracts Mermaid & raster images with exact offset
 
   const blocks = scanMarkdownBlocks(doc);
   assert.ok(Array.isArray(blocks), "blocks should be extracted");
-  assert.deepEqual(scanMarkdownImages(doc), blocks, "scanMarkdownImages remains compatible alias");
 
   const mermaids = blocks.filter((b) => b.type === "mermaid");
   const images = blocks.filter((b) => b.type === "image");

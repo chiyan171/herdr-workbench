@@ -13,7 +13,7 @@ import {
   pruneSelection, selectRange, summarizeSelection, toggleGroupSelection, toggleSelectOne,
 } from "../overlay/mods/spaces-sidebar/space-batch.js";
 import {
-  helperAddresses, resolveSpaceRowClick, runningTokens, setAgentFold, shellPaneFor, shortAge, spaceRowsView, unfiledId,
+  helperAddresses, resolveSpaceRowClick, runningTokens, setAgentFold, shortAge, spaceRowsView, unfiledId,
 } from "../overlay/mods/spaces-sidebar/space-agents.js";
 import { isConfirmedShell } from "../overlay/mods/spaces-sidebar/agent-state.js";
 
@@ -116,16 +116,7 @@ test("SL6: rows: agents first, 5 until Show more, then pages; a space with nothi
   assert.equal(spaceRowsView(setAgentFold({}, "s", { folded: false }), "s", [], closed).closed.length, 5);
 });
 
-test("SL7: resuming uses the old tab only at its shell; helpers and just-resumed sessions are recognized", () => {
-  const tabs = [{ id: "T" }], panes = [{ pane: "p1", tab: "T", terminal: "t1" }];
-  const item = { tab: "T", pane: "p1", terminal: "t1" };
-  assert.equal(shellPaneFor(item, tabs, panes, [shellTerm("t1")], isConfirmedShell)?.pane, "p1");
-  assert.equal(shellPaneFor(item, tabs, panes, [agentTerm("t1", "z")], isConfirmedShell), null);
-  // Resumed in another space: that one doesn't have the tab, so it gets a new one.
-  assert.equal(shellPaneFor(item, [{ id: "other" }], panes, [shellTerm("t1")], isConfirmedShell), null);
-  assert.equal(shellPaneFor(item, [], panes, [shellTerm("t1")], isConfirmedShell), null);
-  assert.equal(shellPaneFor({ ...item, pane: "old", terminal: "old" }, tabs, panes, [shellTerm("t1")], isConfirmedShell)?.pane, "p1");
-  assert.equal(shellPaneFor({ ...item, pane: "old", terminal: "old" }, tabs, [...panes, { pane: "p2", tab: "T", terminal: "t2" }], [shellTerm("t1"), shellTerm("t2")], isConfirmedShell), null);
+test("SL7: helpers and just-resumed sessions are recognized", () => {
   assert.deepEqual([...helperAddresses([agentTerm("t1", "a"), agentTerm("t2", "b", { parent: "t1" }), shellTerm("t3"), agentTerm("t4", "c", { parent: "t3" })])], ["t2"]);
   const running = runningTokens([agentTerm("devbox/t1", "abc"), shellTerm("t2")], isConfirmedShell);
   assert.ok(running.has("devbox\0abc") && !running.has("\0abc"));

@@ -8,7 +8,7 @@ import { h_flex, v_flex, Textarea, TextareaState } from "gpui-base";
 import { appHome, closeOverlay, exec, home, props, setShared, shared, theme, window as app } from "herdr";
 import { agentsFor, sendItemToAgent } from "./pr-agent.js";
 import { askReview, prId, READ_AGAIN, reviewKey, savedReview, withoutSent } from "./pr-store.js";
-import { pathBase } from "./platform-runtime.js";
+import { pathBase } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const STEP = 30, MOST_TO_AGENT = 40;

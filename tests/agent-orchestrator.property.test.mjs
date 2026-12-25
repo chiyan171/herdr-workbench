@@ -24,16 +24,7 @@ import {
   branchEnds, buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
   evaluateWorktreeCleanup, parseWorktreeInspectOutput, slugifyBranch, remoteIsRepo,
 } from "../overlay/mods/agent-orchestrator/worktree-core.js";
-
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 test("AO1: 150-round Launch Profile CRUD, splitArgs, env & argv invariants", () => {
   const rng = mulberry32(1001);
@@ -259,14 +250,14 @@ test("AO2d: a queue that was stopped stays stopped, and says why, whatever comes
   clearQueue(store, "t1", [item.id]);
   assert.deepEqual(entry.items, [later]);
   setPaused(store, "t1", false);
-  putBackItems(store, "t1", [item], 0, was);
-  putBackItems(store, "t1", [item], 0, was);
+  putBackItems(store, "t1", [item], [], was);
+  putBackItems(store, "t1", [item], [], was);
   assert.deepEqual([entry.items.map((x) => x.id), entry.paused, entry.lastError], [[item.id, later.id], true, "nobody knows"]);
   ({ store, entry, item } = queue());
   const old = beforeRemoval(entry);
   clearQueue(store, "t1");
   trackGoneTerminals(store, live(8), here, 2000);
-  putBackItems(store, "t1", [item], 0, old);
+  putBackItems(store, "t1", [item], [], old);
   assert.equal(entry.paused, true, "a prompt that was taken back goes to another terminal");
 
   // The pause of an empty queue: a machine that is away for a while, a terminal that is out of the list for a moment.

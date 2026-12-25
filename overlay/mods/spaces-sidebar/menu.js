@@ -31,10 +31,8 @@ import {
   PREFS_KEY, UNGROUPED_SENTINEL, normalizePrefs, resolveCreationMachine,
   setFocusedMachine, setMachineCustomGroup, togglePinMachine,
 } from "./machine-view-core.js";
-import {
-  MACHINE_META_KEY, MUTED_AGENTS_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk,
-  isMachineMuted, normalizeMachineMetaMap, normalizeMutedStore, toggleMutedMachine,
-} from "./machine-isolation-core.js";
+import { MACHINE_META_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk, normalizeMachineMetaMap } from "./machine-meta.js";
+import { MUTED_AGENTS_KEY, isMachineMuted, normalizeMutedStore, toggleMutedMachine } from "./muted-agents.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const FOLD_CMD_KEY = "spaces-sidebar.foldCmd";
@@ -118,7 +116,6 @@ function rows(p, apps, adminer, ports) {
   const openOrchestrator = (mode, extra = {}) => () => setShared("agent-orchestrator.open", {
     mode, space: tg.id, folder: tg.folder || tg.open?.path || null, on: tg.on ?? null, branch: tg.branch || "", ...extra, at: Date.now(),
   });
-  const small = { width: 440, height: 260 };
   // Hide names: what the rows say; their acts use the real ones.
   const fake = names.hidden() ? names.folderNames(model.folders(m)) : null;
   if (p.menu === "space") {
