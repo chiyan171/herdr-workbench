@@ -9,7 +9,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 11
+let DAEMON_VERSION = 12
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -2051,18 +2051,31 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   /// Has Herdr a dialog, a menu or the palette open? The page is a window over Herdr's and would lie on top of it. Only Herdr knows of all of them:
   /// its own and those of other people's mods tell nobody else.
   private var covered = false
+  /// The mods with a small window beside the page, as the tab says: Herdr names the mod only, not where its window lies.
+  private var beside: [String] = []
   private var asking = false
-  private func askHerdr() {
+  private var waiting: [() -> Void] = []
+  private var heard = Date.distantPast
+  private func askHerdr(_ then: (() -> Void)? = nil) {
+    if let then = then { waiting.append(then) }
     if asking { return }
     asking = true
-    let socket = "\(herdrAppHome)/herdr-app.sock"
+    let socket = "\(herdrAppHome)/herdr-app.sock", served = waiting, beside = self.beside
+    waiting = []
     DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+      var names = overlays(of: socket)
+      for name in beside { if let at = names?.firstIndex(of: name) { names?.remove(at: at) } }
       // Not for a notice, nor for a terminal in a window of its own ("layout"): that can stay open for hours.
-      let open = overlays(of: socket).contains { !$0.hasPrefix("toast") && $0 != "layout" }
+      let open = names?.contains { !$0.hasPrefix("toast") && $0 != "layout" }
       DispatchQueue.main.async {
         guard let self = self else { return }
         self.asking = false
-        if open != self.covered { self.covered = open; self.reconcileVisibilityAndFrame(forceOrder: !open) }
+        if open != nil { self.heard = Date() }
+        // One that is busy has not closed its dialog. One that says nothing for ten seconds counts no more.
+        let covers = open ?? (self.covered && Date().timeIntervalSince(self.heard) < 10)
+        if covers != self.covered { self.covered = covers; self.reconcileVisibilityAndFrame(forceOrder: !covers) }
+        for done in served { done() }
+        if !self.waiting.isEmpty { self.askHerdr() }
       }
     }
   }
@@ -2534,12 +2547,14 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       }
       try? fm.removeItem(atPath: path)
       guard let ep = ask["ep"] as? String, let body = ask["body"] as? [String: Any], let tab = body["tabId"] as? String, name.hasPrefix("\(tab)."), !tab.contains("/") else { continue }
+      // A picture takes longer than what is asked meanwhile, and its answer has a place of its own.
+      let place = ep == "/backdrop" ? "\(tab).picture" : tab
       let answer = { [filesRoot] (_: Int, data: Data) in
         let whole = Data("{\"n\":\"\(when(name).dropFirst())\",\"a\":".utf8) + data + Data("}".utf8)
-        try? whole.write(to: URL(fileURLWithPath: "\(filesRoot)/answer/\(tab)"), options: .atomic)
+        try? whole.write(to: URL(fileURLWithPath: "\(filesRoot)/answer/\(place)"), options: .atomic)
       }
       lastActivity = Date()
-      if ep == "/state" { state(of: tab, reply: answer) } else if ep == "/sync" { act(ep, body, reply: answer) }
+      if ep == "/state" { state(of: tab, reply: answer) } else if ep == "/sync" || ep == "/backdrop" { act(ep, body, reply: answer) }
     }
     if unread { DispatchQueue.main.asyncAfter(deadline: .now() + 0.003) { [weak self] in self?.takeFileAsks(again: again + 1) } }
   }
@@ -2645,6 +2660,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     if (body["visible"] as? Bool) != false {
       parseRect(body["rect"] as? [String: Any])
     }
+    if let mods = body["beside"] as? [String] { beside = mods }
 
     switch path {
     case "/preload":
@@ -2757,15 +2773,19 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
           if vis { lastActiveHeartbeat = Date() }
         }
       }
-      reconcileVisibilityAndFrame(forceOrder: desiredVisible && (!panel.isVisible || !panel.isOnActiveSpace))
-      let st = slots[activeTabId].map(slotStateDict) ?? [
-        "ok": true,
-        "exists": false,
-        "activeTabId": activeTabId,
-        "desiredVisible": desiredVisible,
-        "panelVisible": panel.isVisible,
-      ]
-      reply(200, jsonData(st))
+      let settle = { [weak self] in
+        guard let self = self else { return }
+        self.reconcileVisibilityAndFrame(forceOrder: self.desiredVisible && (!self.panel.isVisible || !self.panel.isOnActiveSpace))
+        reply(200, jsonData(self.slots[self.activeTabId].map(self.slotStateDict) ?? [
+          "ok": true,
+          "exists": false,
+          "activeTabId": self.activeTabId,
+          "desiredVisible": self.desiredVisible,
+          "panelVisible": self.panel.isVisible,
+        ]))
+      }
+      // A page that comes back, as after a menu, asks now and not at the next look: the picture in its place goes with this answer.
+      if desiredVisible && !panel.isVisible { askHerdr(settle) } else { settle() }
 
     case "/action":
       let tid = (body["tabId"] as? String) ?? activeTabId
@@ -2840,13 +2860,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         reply(400, jsonData(["error": "Invalid backdrop action: \(action)"]))
         return
       }
-      guard let slot = slots[tid], !tid.isEmpty, activeTabId == tid, panel.isVisible else {
+      guard let slot = slots[tid], !tid.isEmpty, activeTabId == tid else { // a page that has just left can still be drawn
         reply(200, jsonData(["ok": false, "tabId": tid, "reason": "not-visible"]))
         return
       }
       let reqFmt = ((body["format"] as? String) ?? "png").lowercased()
       let useJpg = reqFmt == "jpg" || reqFmt == "jpeg"
-      let ext = useJpg ? "jpg" : "png"
+      let ext = useJpg ? "jpg" : reqFmt == "tiff" ? "tiff" : "png"
       let tStart = CFAbsoluteTimeGetCurrent()
       backdropSeq += 1
       let seq = backdropSeq
@@ -2869,7 +2889,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
           let rep = NSBitmapImageRep(cgImage: cg)
           let encoded: Data? = useJpg
             ? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82])
-            : rep.representation(using: .png, properties: [:])
+            : rep.representation(using: ext == "tiff" ? .tiff : .png, properties: [:])
           guard let payload = encoded else {
             DispatchQueue.main.async {
               self?.lastErrorText = "Backdrop encode failed"
@@ -2925,7 +2945,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       let tid = (body["tabId"] as? String) ?? ""
       clearBackdropFile(for: tid)
       if let slot = slots.removeValue(forKey: tid) {
-        try? FileManager.default.removeItem(atPath: "\(filesRoot)/answer/\((tid as NSString).lastPathComponent)") // it has the page's address
+        for name in ["", ".picture"] { try? FileManager.default.removeItem(atPath: "\(filesRoot)/answer/\((tid as NSString).lastPathComponent)\(name)") } // it has the page's address
         for (tab, done) in agentAsks.values where tab == tid { done(no(AGENT_CLOSED)) }
         // One that would not stop asking may still be busy: it is not used again.
         if spareSlot == nil && !slot.refused {
@@ -3140,23 +3160,31 @@ let AGENT_REFUSED = "The user did not allow agents on this site. Do not ask for 
 typealias No = [String: Any]
 func no(_ error: String, _ page: String = "") -> No { ["error": error, "page": page] }
 
-/// What Herdr has open over its window, by the names of the mods. None when it does not answer.
-func overlays(of socket: String) -> [String] {
-  var at = sockaddr_un(), wait = timeval(tv_sec: 0, tv_usec: 500_000), on: Int32 = 1
+/// What Herdr has open over its window, by the names of the mods. Nothing when it does not run; nil when it gives no whole answer in half a second.
+func overlays(of socket: String) -> [String]? {
+  var at = sockaddr_un(), on: Int32 = 1
+  let end = DispatchTime.now() + 0.5
   at.sun_family = sa_family_t(AF_UNIX)
   guard socket.utf8.count < MemoryLayout.size(ofValue: at.sun_path) else { return [] }
   withUnsafeMutableBytes(of: &at.sun_path) { $0.copyBytes(from: socket.utf8) }
   let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-  guard fd >= 0 else { return [] }
+  guard fd >= 0 else { return nil }
   defer { close(fd) }
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-  for side in [SO_RCVTIMEO, SO_SNDTIMEO] { setsockopt(fd, SOL_SOCKET, side, &wait, socklen_t(MemoryLayout<timeval>.size)) }
   let there = withUnsafePointer(to: &at) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+  if there != 0 { return errno == ECONNREFUSED || errno == ENOENT ? [] : nil }
   let ask = Array("{\"status\":true}\n".utf8)
-  guard there == 0, write(fd, ask, ask.count) == ask.count else { return [] }
+  guard write(fd, ask, ask.count) == ask.count else { return nil }
   var answer = Data(), part = [UInt8](repeating: 0, count: 65536)
-  while answer.last != 10, answer.count < 1 << 20 { let n = read(fd, &part, part.count); if n <= 0 { break }; answer.append(contentsOf: part[0..<n]) }
-  return (try? JSONSerialization.jsonObject(with: answer) as? [String: Any])?["overlays"] as? [String] ?? []
+  while answer.last != 10, answer.count < 1 << 20 {
+    let now = DispatchTime.now()
+    var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+    guard now < end, poll(&ready, 1, Int32((end.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000) + 1) == 1 else { return nil }
+    let n = read(fd, &part, part.count)
+    if n <= 0 { break }
+    answer.append(contentsOf: part[0..<n])
+  }
+  return (try? JSONSerialization.jsonObject(with: answer) as? [String: Any])?["overlays"] as? [String]
 }
 
 /// The host's name, empty for a local file, nil for what is no page of its own.

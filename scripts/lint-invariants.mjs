@@ -1319,7 +1319,7 @@ export function checkOverlayBackdropInvariants(repoRoot, swiftSrc = "", wvMainSr
       found.push({ file: rel, line: 1, rule: "LINT-OV-1", msg: "Replace unaligned image(backdropRel).size_full() with computeAlignedBackdropBox() absolute box so backdrop matches NSPanel pixel-for-pixel" });
     }
     if (/(?:cx\.)?sleep\(\s*28\s*\)|sleepFn\(\s*28\s*\)/.test(src)) {
-      found.push({ file: rel, line: 1, rule: "LINT-OV-1", msg: "Remove hardcoded sleep(28); use shared commitBackdropFrame() from backdrop-core.js" });
+      found.push({ file: rel, line: 1, rule: "LINT-OV-1", msg: "Remove hardcoded sleep(28); the page leaves at once and its picture follows (takePicture)" });
     }
   }
   const modsDir = path.join(repoRoot, "overlay/mods");

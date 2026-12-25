@@ -378,8 +378,8 @@ test("with two Herdr windows a page goes to its own, and to none it can't tell a
 
 test("the page gives way to whatever Herdr has open over it, and comes back", { skip, timeout: 60000 }, async (t) => {
   // Herdr answers at the socket in its folder, one line for one line.
-  let over = [], silent = false, cut = false;
-  const herdr = net.createServer((c) => { c.on("error", () => {}); c.on("data", () => { if (silent) return; const said = `${JSON.stringify({ overlays: over, errors: [] })}\n`; if (!cut) return c.write(said); c.write(said.slice(0, 9)); setTimeout(() => c.write(said.slice(9)), 20); }); });
+  let over = [], silent = false, cut = false, drip = false, drips = 0;
+  const herdr = net.createServer((c) => { c.on("error", () => {}); c.on("data", () => { if (drip) { const t = setInterval(() => { drips++; c.write(" "); }, 100); return c.on("close", () => clearInterval(t)); } if (silent) return; const said = `${JSON.stringify({ overlays: over, errors: [] })}\n`; if (!cut) return c.write(said); c.write(said.slice(0, 9)); setTimeout(() => c.write(said.slice(9)), 20); }); });
   await new Promise((r) => herdr.listen(path.join(tmp, "herdr-app.sock"), r));
   t.after(async () => { silent = true; herdr.close(); await probe({ herdrs: [] }); });
   const p = spawn(process.execPath, ["-e", "console.log(1); setInterval(() => {}, 1000)"], { env: { HOME: "/opt/ana", HERDR_APP_HOME: tmp }, stdio: ["ignore", "pipe", "ignore"] });
@@ -401,10 +401,80 @@ test("the page gives way to whatever Herdr has open over it, and comes back", { 
   over = ["toast-names", "layout"];
   await sleep(300);
   assert.equal(await shown(), true, "a notice and a terminal in a window of its own can stay for long");
-  over = ["help"];
+  // A window of ours beside the page, which its tab knows of. Herdr gives only the name.
+  over = ["git-panel"];
   await until("the page to go", async () => !await shown());
+  const sees = (beside) => host("/sync", { tabId: "a", activeTabId: "a", visible: true, beside });
+  assert.equal((await sees(["git-panel"])).panelVisible, true, "the answer is about the page as it is then");
+  over = ["git-panel", "git-panel"];
+  await until("the page to go for a second one", async () => !await shown());
+  over = ["git-panel"];
+  assert.equal((await sees(["git-panel"])).panelVisible, true);
+  await sees([]);
+  await until("the page to go when it lies over it", async () => !await shown());
+  over = [];
+  assert.equal((await sync()).panelVisible, true, "at once when the menu has closed, not at the next look");
+
   silent = true;
-  await until("the page to come back when Herdr does not answer", shown);
+  await sleep(1200);
+  assert.equal(await shown(), true, "a Herdr that is slow has opened nothing");
+  silent = false; over = ["help"];
+  await until("the page to go", async () => !await shown());
+  drip = true;
+  await sleep(1500);
+  assert.ok(drips > 5);
+  assert.equal(await shown(), false, "nor closed anything, also when it says a little now and then");
+  const from = Date.now();
+  await until("the page to come back when Herdr says nothing for long", async () => { await sync(); return shown(); }, 14000);
+  assert.ok(Date.now() - from > 5000);
+  drip = false;
+  await until("the page to go again", async () => !await shown());
+  await sync();
+  herdr.close();
+  await until("the page to come back without a Herdr", shown);
+});
+
+// The whole way, as it runs in Herdr: the click in the tab bar, the tab of the page, the host. There a fetch costs a mod 0.4 s.
+test("a menu opens within 60 ms over a page that has left, and the picture of the page follows", { skip, timeout: 60000 }, async (t) => {
+  const gate = await import("../overlay/mods/tabs-names/overlay-guard.js");
+  const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js?menu");
+  let over = [];
+  const herdr = net.createServer((c) => { c.on("error", () => {}); c.on("data", () => c.write(`${JSON.stringify({ overlays: over })}\n`)); });
+  fs.rmSync(path.join(tmp, "herdr-app.sock"), { force: true });
+  await new Promise((r) => herdr.listen(path.join(tmp, "herdr-app.sock"), r));
+  const p = spawn(process.execPath, ["-e", "console.log(1); setInterval(() => {}, 1000)"], { env: { HOME: "/opt/ana", HERDR_APP_HOME: tmp }, stdio: ["ignore", "pipe", "ignore"] });
+  await new Promise((r) => p.stdout.once("data", r));
+  await probe({ herdrs: [{ pid: p.pid, number: 900005, bounds: { X: -9000, Y: 0, Width: 1280, Height: 820 } }] });
+  await open(`${base}/plain`);
+  const was = { home: W.home, platform: W.platform }, real = globalThis.fetch, real_set = W.shared.set;
+  W.home = tmp; W.platform = "macos";
+  for (const key of ["web.daemon", "web.starts"]) W.shared.delete(key);
+  globalThis.fetch = async (url, how) => { if (how?.headers?.["x-webview-token"] && !how.mine) await sleep(400); return real(url, how); };
+  const visible = async () => (await (await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token }, mine: true })).json()).visible;
+  const cx = { sleep, notify() {}, spawn(fn) { fn(cx).catch((e) => { cx.failed = e; }); } };
+  const v = Object.assign(new WebViewer(), { tabId: "a", targetUrl: `${base}/plain`, lastSyncSig: "", urlInput: {}, opened: true, findOwnTab: () => ({ inActiveSpace: true, isActiveTab: true }), computeCurrentRect: () => ({ x: 300, y: 100, w: 900, h: 600, vpW: 1280, vpH: 820 }) });
+  // Every change of a shared value draws all mods again.
+  W.shared.set = function (key, value) { real_set.call(this, key, value); setImmediate(() => v.scheduleSync(cx)); return this; };
+  t.after(async () => { v.disposed = true; W.shared.set = real_set; globalThis.fetch = real; Object.assign(W, was); for (const key of ["web.daemon", "web.panelLive", "herdr.openOverlays", "herdr.overlayPrep"]) W.shared.delete(key); herdr.close(); p.kill(); await probe({ herdrs: [] }); });
+  const shared = (k) => W.shared.get(k), setShared = (k, x) => { W.shared.set(k, x); };
+  await v.daemonReady?.();
+  v.sendAction("focus", cx); // finds the host
+  await until("the page and its tab", async () => { v.scheduleSync(cx); return W.shared.get("web.panelLive") && await visible(); });
+  for (let i = 0; i < 5; i++) {
+    const from = Date.now();
+    let after, there;
+    gate.openOverlayAfterWebViewHide({ mod: "menu", kind: "popup" }, { cx, shared, setShared, openOverlay: () => { after = Date.now() - from; there = visible(); over = ["menu"]; gate.enterOverlay("o1", shared, setShared); } });
+    await until("the menu", () => after);
+    assert.equal(await there, false, "not over the page");
+    assert.ok(after < 60, `${after} ms`);
+    await until("the picture", () => v.backdropRel, 2000);
+    assert.equal(fs.readFileSync(path.join(tmp, v.backdropRel)).subarray(0, 2).toString("latin1"), "MM", "a picture that is not packed");
+    over = []; gate.leaveOverlay("o1", shared, setShared);
+    await until("the picture to go", () => !v.backdropRel);
+    assert.equal(await visible(), true, "only once the page is back");
+    await sleep(50);
+  }
+  assert.equal(cx.failed, undefined);
 });
 
 const LONG = "<p style='height:3000px'>tall</p>";
@@ -2330,7 +2400,7 @@ test("files 2: half a file is waited for, and a name that is not a tab's reaches
   fs.writeFileSync(path.join(dir, "ask/a.5"), "never JSON");
   await until("them to be cleared away", () => fs.readdirSync(path.join(dir, "ask")).length === 0);
   assert.equal(fs.readFileSync(path.join(root, "daemon.json"), "utf8"), was);
-  assert.equal(answer("a").n, "half", "only /state and /sync go this way");
+  assert.equal(answer("a").n, "half", "only /state, /sync and /backdrop go this way");
 });
 
 test("files 3: a tab asks over HTTP when nobody answers, and leaves nothing behind; the next host starts with an empty folder", { skip, timeout: 60000 }, async () => {
@@ -2349,7 +2419,7 @@ test("files 3: a tab asks over HTTP when nobody answers, and leaves nothing behi
 });
 
 test("files 4: a page that just stands there costs its tab no fetch, in the browser and in the preview", { skip, timeout: 60000 }, async (t) => {
-  const { wvState, wvSync } = await import("../overlay/mods/file-editor/webview-bridge.js?files");
+  const { wvBackdrop, wvState, wvSync } = await import("../overlay/mods/file-editor/webview-bridge.js?files");
   const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js?files");
   const was = { home: W.home, platform: W.platform }, real = globalThis.fetch, asked = [];
   W.home = tmp; W.platform = "macos";
@@ -2358,16 +2428,18 @@ test("files 4: a page that just stands there costs its tab no fetch, in the brow
   globalThis.fetch = (url, how) => { if (String(url).includes(`:${st.port}/`)) asked.push(new URL(url).pathname); return real(url, how); };
   const rect = { x: 5, y: 6, w: 700, h: 500, vpW: 1280, vpH: 820 };
   const v = Object.assign(new WebViewer(), { tabId: "a", targetUrl: `${base}/plain`, lastSyncSig: "", urlInput: {}, opened: true, findOwnTab: () => ({ inActiveSpace: true, isActiveTab: true }), computeCurrentRect: () => rect });
-  t.after(() => { v.disposed = true; globalThis.fetch = real; Object.assign(W, was); for (const key of ["web.daemon", "herdr.modalOpen"]) W.shared.delete(key); });
+  t.after(() => { v.disposed = true; globalThis.fetch = real; Object.assign(W, was); for (const key of ["web.daemon", "herdr.openOverlays"]) W.shared.delete(key); });
   await wvState("a", sleep); // finds the host
   asked.length = 0;
   assert.equal((await wvState("a", sleep)).exists, true);
   assert.equal((await wvSync("a", rect, true, "light", sleep)).exists, true);
   assert.deepEqual((await host("/health")).stageRect.slice(0, 4), [5, 6, 700, 500]);
   assert.deepEqual(asked, ["/health"], "only what this test asked itself");
+  assert.match((await wvBackdrop("a", "capture", sleep)).backdropRel, /\.png$/);
+  assert.deepEqual(asked, ["/health"]);
   asked.length = 0;
   let job; const cx = { sleep, notify() {}, spawn(fn) { job = fn(cx); } };
-  W.shared.set("herdr.modalOpen", true); // no Herdr window here: a tab that expects its page on screen would sync again
+  W.shared.set("herdr.openOverlays", { o1: performance.timeOrigin }); // no Herdr window here: a tab that expects its page on screen would sync again
   v.syncStateTick(cx); await job;
   assert.equal(v.title, "plain");
   assert.deepEqual(asked, []);

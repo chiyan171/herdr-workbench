@@ -9,6 +9,8 @@ import {
   enterOverlay,
   hasActiveOverlay,
   leaveOverlay,
+  modsBeside,
+  placeOverlay,
   withOverlayClosed,
   withOverlayOpen,
 } from "../overlay/mods/web-viewer/overlay-guard.js";
@@ -43,20 +45,20 @@ test("OG1: overlay-to-overlay handoff (+ menu -> Open URL dialog) stays hidden w
   const s = makeSharedStore();
   // User clicks + (workbench-new-menu opens)
   enterOverlay("ov-new-menu", s.shared, s.setShared);
-  assert.equal(hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY), s.shared("herdr.modalOpen")), true);
-  assert.equal(shouldShowLiveWebView({ isActiveSpace: true, isActiveTab: true, windowVisible: true, hasBlockingOverlay: hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY), s.shared("herdr.modalOpen")), hasValidRect: true }), false);
-  assert.equal(shouldShowEmbeddedWebView({ isHostTabActive: true, hasActiveHtmlDoc: true, appVisible: true, modalOpen: false, hasOverlay: hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY), false), hasValidRect: true }), false);
+  assert.equal(hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY)), true);
+  assert.equal(shouldShowLiveWebView({ isActiveSpace: true, isActiveTab: true, windowVisible: true, hasBlockingOverlay: hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY)), hasValidRect: true }), false);
+  assert.equal(shouldShowEmbeddedWebView({ isHostTabActive: true, hasActiveHtmlDoc: true, appVisible: true, modalOpen: false, hasOverlay: hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY)), hasValidRect: true }), false);
 
   // User clicks "打开网页 / URL…": dialog opens BEFORE popup unmount finishes
   enterOverlay("ov-open-url", s.shared, s.setShared);
   leaveOverlay("ov-new-menu", s.shared, s.setShared);
   assert.deepEqual(activeOverlayIds(s.shared(OPEN_OVERLAYS_KEY)), ["ov-open-url"]);
-  assert.equal(hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY), s.shared("herdr.modalOpen")), true);
+  assert.equal(hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY)), true);
 
   // Dialog closes -> native WebView may show again immediately
   leaveOverlay("ov-open-url", s.shared, s.setShared);
   assert.equal(s.shared(OPEN_OVERLAYS_KEY), null);
-  assert.equal(hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY), s.shared("herdr.modalOpen")), false);
+  assert.equal(hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY)), false);
   assert.equal(shouldShowEmbeddedWebView({ isHostTabActive: true, hasActiveHtmlDoc: true, appVisible: true, modalOpen: false, hasOverlay: false, hasValidRect: true }), true);
 });
 
@@ -77,7 +79,7 @@ test("OG2: 400-step randomized multi-overlay sequence matches exact active Set a
     }
     const got = new Set(activeOverlayIds(s.shared(OPEN_OVERLAYS_KEY)));
     assert.deepEqual(got, truth, `step ${i}: active overlay set mismatch`);
-    assert.equal(hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY), false), truth.size > 0);
+    assert.equal(hasActiveOverlay(s.shared(OPEN_OVERLAYS_KEY)), truth.size > 0);
     if (truth.size === 0) assert.equal(s.shared(OPEN_OVERLAYS_KEY), null);
   }
 
@@ -85,11 +87,10 @@ test("OG2: 400-step randomized multi-overlay sequence matches exact active Set a
   assert.equal(s.shared(OPEN_OVERLAYS_KEY), null);
 });
 
-test("OG3: guards malformed persisted values & honors legacy herdr.modalOpen", () => {
+test("OG3: guards malformed persisted values", () => {
   for (const bad of [null, undefined, false, true, 0, 123, "ov-1", []]) {
     assert.deepEqual(activeOverlayIds(bad), []);
-    assert.equal(hasActiveOverlay(bad, false), false);
-    assert.equal(hasActiveOverlay(bad, true), true);
+    assert.equal(hasActiveOverlay(bad), false);
     assert.equal(withOverlayClosed(bad, "ov-1"), null);
     const opened = withOverlayOpen(bad, "ov-1", 42);
     assert.deepEqual(opened, { "ov-1": 42 });
@@ -103,12 +104,12 @@ test("OG4: hosts read OPEN_OVERLAYS_KEY and delegated popup/dialog owners regist
   const read = (rel) => fs.readFileSync(path.join(REPO, rel), "utf8");
 
   const wvMain = read("overlay/mods/web-viewer/main.js");
-  assert.match(wvMain, /hasActiveOverlay\(shared\(OPEN_OVERLAYS_KEY\),\s*shared\("herdr\.modalOpen"\)\)/);
+  assert.match(wvMain, /hasActiveOverlay\(shared\(OPEN_OVERLAYS_KEY\), rect\)/);
   assert.match(wvMain, /_lastBlockingOverlay !== blockingOverlay/);
 
   const feMain = read("overlay/mods/file-editor/main.js");
   assert.doesNotMatch(feMain, /hasOverlay:\s*false\b/);
-  assert.match(feMain, /const hasOverlay = hasActiveOverlay\(shared\(OPEN_OVERLAYS_KEY\),\s*false\)/);
+  assert.match(feMain, /const hasOverlay = hasActiveOverlay\(shared\(OPEN_OVERLAYS_KEY\), rect\)/);
   assert.match(feMain, /enterOverlay\(this\.overlay,\s*shared,\s*setShared\)/);
   assert.match(feMain, /leaveOverlay\(this\.overlay,\s*shared,\s*setShared\)/);
 
@@ -165,16 +166,31 @@ test("OG5: shouldCaptureOverlayBackdrop keeps live webpage visible behind popups
   assert.match(swift, /panel\.animationBehavior = \.none/);
   assert.match(read("overlay/mods/file-editor/main.js"), /computeAlignedBackdropBox\(d\.wvBackdropRect/);
   assert.match(read("overlay/mods/web-viewer/main.js"), /computeAlignedBackdropBox\(this\.backdropRect/);
-  // Regression guard: redundant !visible syncs triggered by cx.notify() during backdrop capture MUST NOT
-  // cancel and clear the backdrop in an infinite loop leaving the NSPanel stuck visible over the popup.
-  assert.match(read("overlay/mods/file-editor/main.js"), /if \(this\.disposed \|\| this\.wvPendingSync\?\.visible\)/);
-  assert.match(read("overlay/mods/web-viewer/main.js"), /if \(this\.disposed \|\| this\.pendingSync\?\.visible\)/);
-  assert.doesNotMatch(read("overlay/mods/file-editor/main.js"), /if \(job\.captureBackdrop\)[\s\S]{0,260}if \(this\.disposed \|\| this\.wvPendingSync\)\s*\{/);
-  assert.doesNotMatch(read("overlay/mods/web-viewer/main.js"), /if \(job\.captureBackdrop\)[\s\S]{0,260}if \(this\.disposed \|\| this\.pendingSync\)\s*\{/);
   assert.match(swift, /private func isOurs\(_ pid: Int32\) -> Bool\?/);
   assert.match(swift, /guard let mine = isOurs\(pid\) else/);
   assert.match(swift, /isOurs\(front\.processIdentifier\) == true/);
   // Regression guard: never call cx.notify() synchronously before the first await inside render-triggered sync spawns.
   assert.doesNotMatch(read("overlay/mods/file-editor/main.js"), /else if \(!job\.keepBackdrop\)[\s\S]{0,360}cx\.notify\(\);\s*\n\s*\}/);
   assert.doesNotMatch(read("overlay/mods/web-viewer/main.js"), /else if \(!job\.keepBackdrop && this\.backdropRel\)[\s\S]{0,220}cx\.notify\(\);/);
+});
+
+test("OG6: a window of ours beside the page leaves it there, over it or in an unknown place it does not", () => {
+  const s = makeSharedStore(), stage = { x: 600, y: 100, w: 400, h: 500 }, raw = () => s.shared(OPEN_OVERLAYS_KEY), put = (x, width = 300) => placeOverlay("o1", "git-panel", { x, y: 120, width, height: 200 }, s.shared, s.setShared);
+  enterOverlay("o1", s.shared, s.setShared);
+  assert.deepEqual([hasActiveOverlay(raw(), stage), modsBeside(raw(), stage)], [true, []], "nobody knows yet where it is");
+  put(200);
+  assert.deepEqual([hasActiveOverlay(raw(), stage), hasActiveOverlay(raw()), modsBeside(raw(), stage)], [false, true, ["git-panel"]]);
+  const before = raw();
+  put(200.2);
+  assert.equal(raw(), before, "a pointer that moves over it writes nothing");
+  put(300);
+  assert.equal(hasActiveOverlay(raw(), stage), false, "side by side");
+  put(301);
+  assert.deepEqual([hasActiveOverlay(raw(), stage), modsBeside(raw(), stage)], [true, []]);
+  put(200);
+  enterOverlay("o2", s.shared, s.setShared);
+  assert.equal(hasActiveOverlay(raw(), stage), true, "a menu too");
+  leaveOverlay("o2", s.shared, s.setShared);
+  leaveOverlay("o1", s.shared, s.setShared);
+  assert.equal(raw(), null);
 });
