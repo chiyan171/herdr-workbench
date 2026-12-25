@@ -14,6 +14,7 @@ import {
 } from "../overlay/mods/browser-annotator/annotator-core.js";
 import { createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
 import { CHILD_FRAME_PICKER_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "../overlay/mods/browser-annotator/annotator-overlay.js";
+import { normalizeWebInput } from "../overlay/mods/web-viewer/core.js";
 import { extractWebMatchHint, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";
 import { mulberry32 } from "./fuzz-rng.mjs";
 import { create, does, inlineStyles, makePage } from "./page-stand-in.mjs";
@@ -713,5 +714,54 @@ test("BA13: what the person clicks is what the note names, in frames of any dept
     const { el } = pick(leaves);
     does(el, "keydown", { key: "Escape" });
     assert.equal(isOpen(top), false, `seed ${seed}: Esc in ${el.outerHTML} closes the panel`);
+  }
+});
+
+test("BA14: an address of this computer or the local network goes over http, any other over https, and none that runs code or breaks the line gets through", () => {
+  const rnd = mulberry32(14), pick = (all) => all[Math.floor(rnd() * all.length)], byte = () => Math.floor(rnd() * 256), anyCase = (s) => [...s].map((c) => (rnd() < 0.5 ? c.toUpperCase() : c)).join("");
+  for (let i = 0; i < 3000; i++) {
+    const near = pick([() => anyCase("localhost"), () => "127.0.0.1", () => "0.0.0.0", () => "[::1]", () => `192.168.${byte()}.${byte()}`, () => `10.${byte()}.${byte()}.${byte()}`, () => `172.${16 + Math.floor(rnd() * 16)}.${byte()}.${byte()}`, () => `${anyCase("devbox")}.local`]);
+    const far = pick([() => "example.com", () => "10.example.com", () => "localhost.example.com", () => `172.${pick([15, 32])}.${byte()}.1`, () => "a-b.co.uk"]);
+    const tail = pick(["", ":3000", ":80"]) + pick(["", "/", "/a/b?c=d#e", "?tab=1", "#top"]), file = `/tmp/${pick(["a", "页 面", "x.HTML"])}`;
+    const [raw, expected] = pick([
+      () => { const a = near() + tail; return [a, { kind: "url", at: `http://${a}` }]; },
+      () => { const a = far() + tail; return [a, { kind: "url", at: `https://${a}` }]; },
+      () => { const a = `${anyCase(pick(["http", "https"]))}://${pick([near, far])()}${tail}`; return [a, { kind: "url", at: a }]; },
+      () => { const a = `${anyCase("file")}://${file}`; return [a, { kind: "file", at: a }]; },
+      () => [file, { kind: "file", at: file }],
+      () => [`${anyCase(pick(["javascript", "data", "vbscript"]))}:${pick(["alert(1)", "//x", "text/html,<b>"])}`, null],
+      () => { const a = pick([file, near() + tail, `https://${far()}`]), at = 1 + Math.floor(rnd() * (a.length - 1)); return [a.slice(0, at) + pick(["\0", "\r", "\n"]) + a.slice(at), null]; },
+    ])();
+    const typed = pick(["", " ", "\t"]) + raw + pick(["", "  "]), about = `case ${i}: ${JSON.stringify(typed)}`;
+    const mine = normalizeTargetUrl(typed), tab = normalizeWebInput(typed);
+    assert.deepEqual(mine && { kind: mine.kind, at: mine.target }, expected, `${about} in the browser list`);
+    assert.deepEqual(tab && { kind: tab.kind, at: tab.url || tab.file }, expected, `${about} in the browser tab`);
+  }
+});
+
+test("BA15: every agent in Herdr's list is offered, a shell never, whatever is missing in it", () => {
+  const SHELLS = ["zsh", "bash", "sh", "fish", "nu", "pwsh", "powershell", "cmd", "shell"], AGENTS = ["claude", "claude-code", "codex", "pi", "opencode"];
+  for (let seed = 1; seed <= 300; seed++) {
+    const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], some = (make) => Array.from({ length: Math.floor(rnd() * 4) }, make), agents = [], shells = [];
+    const holes = [null, undefined, 0, "x"], maybe = (make) => (rnd() < 0.25 ? pick(holes) : make());
+    const terminal = () => {
+      const agent = rnd() < 0.5, app = agent ? pick(AGENTS) : pick([...SHELLS, ...SHELLS.map((s) => s.toUpperCase()), null, undefined]), id = `t${agents.length + shells.length}`;
+      (agent ? agents : shells).push(id);
+      return { terminal: id, app };
+    };
+    const list = { spaces: some(() => maybe(() => ({ id: pick(["s1", undefined]), name: pick(["A", null]), active: rnd() < 0.3, tabs: rnd() < 0.1 ? null : some(() => maybe(() => ({ id: "t", active: rnd() < 0.5, terminals: rnd() < 0.1 ? undefined : some(() => maybe(terminal)) }))) }))) };
+    let got;
+    assert.doesNotThrow(() => { got = parseAgentTerminals(list); }, `seed ${seed}: ${JSON.stringify(list)}`);
+    assert.deepEqual([got.filter((a) => a.isAgent), got.filter((a) => !a.isAgent)].map((all) => all.map((a) => a.terminal).sort()), [agents.sort(), shells.sort()], `seed ${seed}: ${JSON.stringify(got.map((a) => [a.app, a.isAgent]))}`);
+  }
+});
+
+test("BA16: nothing of a page can end the paste of a note", () => {
+  const rnd = mulberry32(16), text = () => Array.from({ length: Math.floor(rnd() * 12) }, () => (rnd() < 0.4 ? String.fromCharCode(Math.floor(rnd() * 0xa0)) : rnd() < 0.2 ? "\x1b[201~" : "中a "[Math.floor(rnd() * 3)])).join("");
+  for (let i = 0; i < 1500; i++) {
+    const [title, url, globalNote, comment, tag, selector, component, inside, outerHtml, shape, color] = Array.from({ length: 11 }, text);
+    const prompt = buildFixPrompt({ title, url, localPath: url, globalNote, screenshotPath: `/tmp/${title}`, annotations: [{ comment, tag, selector, component, text: inside, outerHtml, styles: { color } }, { kind: "drawing", shape, comment }] });
+    assert.equal(prompt.match(/[\0-\x08\x0b-\x1f\x7f-\x9f]/)?.[0], undefined, `case ${i}: ${JSON.stringify(prompt)}`);
+    for (const said of [globalNote, comment]) assert.ok(prompt.includes(said.trim().replace(/[\0-\x08\x0b-\x1f\x7f-\x9f]/g, "")), `case ${i}: the note itself is whole: ${JSON.stringify(said)}`);
   }
 });
