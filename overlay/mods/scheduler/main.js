@@ -394,6 +394,7 @@ export default class SchedulerView extends View {
         const res = await daemonReq("GET", "/jobs", null, true, (ms) => cx.sleep(ms));
         const nextJobs = Array.isArray(res?.jobs) ? res.jobs : [];
         const nextLa = res?.launchAgent ?? this.launchAgent;
+        if (this.saveError !== res?.saveError) { this.saveError = res?.saveError; changed = true; }
         const fp = JSON.stringify([nextJobs, nextLa]);
         if (fp !== this.lastJobsFp) {
           this.lastJobsFp = fp;
@@ -537,16 +538,18 @@ export default class SchedulerView extends View {
   }
 
   applyScheduleToInputs(sched) {
-    const s = sched || SCHEDULE_PRESETS[0].schedule;
-    this.draft.mode = s.mode || "windows";
-    this.draft.daysOfWeek = Array.isArray(s.daysOfWeek) ? [...s.daysOfWeek] : [1, 2, 3, 4, 5];
-    this.edWindows.set_value((s.windows || []).map((w) => `${w.start}-${w.end}`).join(", "));
-    this.edStep.set_value(String(s.everyMinutes || 30));
-    this.edExtra.set_value((s.extraTimes || []).join(", "));
-    this.edTimes.set_value((s.times || ["09:00"]).join(", "));
-    this.edDom.set_value((s.daysOfMonth || []).join(", "));
-    this.edOnce.set_value(s.at || defaultOnceString());
-    this.edCron.set_value(s.expr || "0,30 9-11,14-18 * * 1,3,5");
+    const s = sched && typeof sched === "object" ? sched : SCHEDULE_PRESETS[0].schedule;
+    const plain = (v) => v == null || typeof v === "object" ? "" : String(v);
+    const listed = (v) => [].concat(v ?? []).map(plain).filter(Boolean); // an agent may once have saved "18:00" or ["1"]: the form shows it, and saves it right
+    this.draft.mode = SCHEDULE_PRESETS.some((p) => p.schedule.mode === s.mode) ? s.mode : "windows";
+    this.draft.daysOfWeek = listed(s.daysOfWeek ?? [1, 2, 3, 4, 5]).map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 7).map((d) => d % 7);
+    this.edWindows.set_value([].concat(s.windows ?? []).filter((w) => plain(w?.start) && plain(w.end)).map((w) => `${w.start}-${w.end}`).join(", "));
+    this.edStep.set_value(plain(s.everyMinutes) || "30");
+    this.edExtra.set_value(listed(s.extraTimes).join(", "));
+    this.edTimes.set_value(listed(s.times ?? "09:00").join(", "));
+    this.edDom.set_value(listed(s.daysOfMonth).join(", "));
+    this.edOnce.set_value(plain(s.at) || defaultOnceString());
+    this.edCron.set_value(plain(s.expr) || "0,30 9-11,14-18 * * 1,3,5");
   }
 
   setCustomModelInput(val) {
@@ -734,10 +737,16 @@ export default class SchedulerView extends View {
     this.edTimeout.set_value(String((job.timeoutSec || 600) / 60));
     this.edGrace.set_value(String(job.missedRunGraceMinutes ?? 15));
     this.applyScheduleToInputs(job.schedule);
+    this.draft.bound = this.draftSession();
     this.draft.opened = this.formText();
     this.view = "edit";
     this.loadEditorLookups(cx);
     cx.notify();
+  }
+
+  draftSession() {
+    const { agent, sessionMode, sessionBindMode, sessionId } = this.draft;
+    return JSON.stringify([agent, sessionMode, sessionBindMode, sessionId]);
   }
 
   buildDraftSchedule() {
@@ -807,7 +816,7 @@ export default class SchedulerView extends View {
     }
     this.saving = true;
     cx.notify();
-    const draft = this.draft, sent = this.formText();
+    const draft = this.draft, sent = this.formText(), session = this.draftSession();
     const payload = {
       id: this.draft.id || this.draft.newId,
       name: this.edName.value().trim() || "未命名定时任务",
@@ -816,10 +825,11 @@ export default class SchedulerView extends View {
       model: this.draft.agent === "shell" ? "" : (this.edModelCustom.value().trim() || this.draft.model || ""),
       reasoningEffort: this.draft.agent === "shell" ? "" : (this.draft.reasoningEffort || ""),
       sessionMode: this.draft.sessionMode,
-      sessionBindMode: this.draft.sessionBindMode || "new",
-      sessionId: this.draft.sessionMode === "single-session"
-        ? (this.draft.sessionBindMode === "existing" ? (this.draft.sessionId || null) : null)
-        : null,
+      // Left as it was, it is not sent: a run may have begun or changed the conversation since the form was opened.
+      ...(session !== this.draft.bound && {
+        sessionBindMode: this.draft.sessionBindMode || "new",
+        sessionId: this.draft.sessionMode === "single-session" && this.draft.sessionBindMode === "existing" ? this.draft.sessionId || null : null,
+      }),
       yolo: this.draft.yolo,
       overlapPolicy: this.draft.overlapPolicy,
       timeoutSec: Math.round(timeout * 60),
@@ -835,7 +845,7 @@ export default class SchedulerView extends View {
         if (this.draft === draft) {
           this.selectedId = res?.job?.id ?? this.selectedId;
           if (this.formText() === sent) { this.endForm(); formSaved(this, cx); }
-          else { draft.id = res?.job?.id ?? draft.id; draft.opened = sent; } // typed on while it was being saved
+          else { draft.id = res?.job?.id ?? draft.id; draft.opened = sent; draft.bound = session; } // typed on while it was being saved
         }
         notify({ title: "已保存定时任务", body: payload.name, level: "info", timeout: 2200 });
         this.refresh(cx);
@@ -992,7 +1002,7 @@ export default class SchedulerView extends View {
         this.lastJobsFp = JSON.stringify([this.jobs, this.launchAgent]);
         notify({
           title: next ? "已开启后台常驻自启" : "已关闭后台常驻自启",
-          body: next ? "重启 Mac 后，不打开 Herdr 也会执行定时任务。" : "电脑重启后，要先打开 Herdr，任务才会执行。",
+          body: next ? "重启 Mac 后，不打开 Herdr 也会执行定时任务。" : "电脑重启后，要先打开 Herdr，任务才会执行。正在运行的任务不受影响。",
           level: "info",
           timeout: 3000,
         });
@@ -1102,7 +1112,7 @@ export default class SchedulerView extends View {
         .child(div().flex_none().text_size(10).text_color(t.muted).child(job.enabled ? formatCountdown(job.nextRunAt) : job.needsOk ? "等你开启" : "已暂停")))
       // Row 2: schedule + project + bound session
       .child(h_flex().w_full().min_w(0).gap(6).items_center()
-        .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(describeSchedule(job.schedule)))
+        .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(job.scheduleError ? t.ansi1 : t.muted).child(describeSchedule(job.schedule)))
         .child(div().flex_none().px(5).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(baseName(job.cwd)))
         .child(div().flex_none().text_size(9.5).text_color(sidShort ? t.accent : t.dim).child(sessLabel)))
       // Row 3: last summary
@@ -1338,6 +1348,8 @@ export default class SchedulerView extends View {
       .child(v_flex().flex_none().m(8).p(10).gap(4).rounded(8).border_1().border_color(t.border).bg(t.raised).shadow_xs()
         .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.muted).child(`调度: ${describeSchedule(job.schedule)}  ·  目录: ${job.cwd || "~"}${job.model ? `  ·  模型: ${job.model}` : ""}${job.reasoningEffort ? `  ·  推理: ${job.reasoningEffort}` : ""}`))
         .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.dim).child(`绑定会话: ${job.sessionId || job.liveTerminal || "尚未创建"}  ·  轮数: ${job.turnsInSession || 0}  ·  累计: ${job.runCount || 0} 次`))
+        .when(Boolean(job.scheduleError), (e) => e.child(div().w_full().min_w(0).text_size(11).text_color(t.ansi1)
+          .child(`时间写得不对：${job.scheduleError}。点「编辑」改好再保存。`)))
         .when(job.needsOk, (e) => e.child(div().w_full().min_w(0).text_size(11).text_color(t.blocked)
           .child("Agent 建或改的任务，会不经询问直接执行。点「编辑」看过内容，再点「已暂停」开启。")))
         .when((job.nextRuns || []).length > 0, (e) => e.child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.accent)
@@ -1446,6 +1458,7 @@ export default class SchedulerView extends View {
           .child(Input.new(this.edJobSearch).flex_1().min_w(0).text_size(11).text_color(t.foreground))
           .when(Boolean(this.jobQuery || this.edJobSearch.value()), (x) => x.child(div().id("sc-jq-clear").flex_none().px(3).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空任务筛选")
             .on_click((_e, cx) => { cx.stop_propagation(); this.jobQuery = ""; this.edJobSearch.set_value(""); this.edJobSearch.focus(); cx.notify(); }).child("✕")))))
+      .when(Boolean(this.saveError), (e) => e.child(div().flex_none().px(10).py(5).border_b(1).border_color(t.border).text_size(11).text_color(t.ansi1).child(this.saveError)))
       .child(this.error && !this.jobs.length
         ? v_flex().flex_1().p(14).gap(8)
           .child(div().text_size(12).text_color(t.ansi1).child(this.error))

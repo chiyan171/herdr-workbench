@@ -15,8 +15,8 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  RUN_STATUS, buildRunSpec, computeNextRuns, extractSessionIdFromOutput, matchesSchedule,
-  normalizeJob, parseOnceTimestamp, readVerdict, validateSchedule,
+  AGENT_OPTIONS, RUN_STATUS, buildRunSpec, computeNextRuns, extractSessionIdFromOutput, matchesSchedule,
+  normalizeJob, parseOnceTimestamp, readVerdict, taskError, validateSchedule,
 } from "./schedule-engine.js";
 import { psQuote } from "./platform-runtime.js";
 import { createPrWatch } from "./pr-watch.mjs";
@@ -24,6 +24,7 @@ import { createPrWatch } from "./pr-watch.mjs";
 const HOME = os.homedir();
 const LOCAL_APP = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
 const EXTRA_PATH = (process.platform === "win32" ? [
+  path.join(process.env.APPDATA || path.join(HOME, "AppData", "Roaming"), "npm"),
   path.join(LOCAL_APP, "Programs", "herdr-core"),
   path.join(LOCAL_APP, "Programs", "herdr-app"),
   path.join(LOCAL_APP, "Programs", "nodejs"),
@@ -54,12 +55,32 @@ const MAX_OUTPUTS_PER_JOB = 30;
 const MAX_OUTPUT_BYTES = 1024 * 1024; // what the editor still opens whole
 const UNDO_MS = 60000; // how long the outputs of a deleted task can come back; the panel offers it for 8 s
 
+/**
+ * What to start for a program. On Windows npm installs a CLI as a .cmd file, which only cmd.exe can run, and that would read
+ * "&" or "%" in an argument as its own. So what the file starts is started itself.
+ */
+export function directCommand(bin, args, { platform = process.platform, PATH = CHILD_ENV.PATH } = {}) {
+  if (platform !== "win32" || path.extname(bin)) return [bin, args];
+  for (const dir of PATH.split(path.delimiter).filter(Boolean)) {
+    const exe = path.join(dir, `${bin}.exe`), shim = path.join(dir, `${bin}.cmd`);
+    if (fs.existsSync(exe)) return [exe, args];
+    if (!fs.existsSync(shim)) continue;
+    const inner = /"%(?:~dp0|dp0%)\\?([^"%]+)"\s+%\*/.exec(fs.readFileSync(shim, "utf8"))?.[1];
+    if (!inner) throw new Error(`不知道怎么启动 ${shim}。请用 npm 或官方安装程序重新安装 ${bin}`);
+    const file = path.join(dir, ...inner.split("\\"));
+    return /\.exe$/i.test(file) ? [file, args] : [process.execPath, [file, ...args]];
+  }
+  return [bin, args];
+}
+
 function atomicWriteJson(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-  // Without the flush a power cut can leave the new name on an empty file. Node skips it for a string.
-  fs.writeFileSync(tmp, Buffer.from(JSON.stringify(obj, null, 2) + "\n"), { flush: true });
-  fs.renameSync(tmp, file);
+  try {
+    // Without the flush a power cut can leave the new name on an empty file. Node skips it for a string.
+    fs.writeFileSync(tmp, Buffer.from(JSON.stringify(obj, null, 2) + "\n"), { flush: true });
+    fs.renameSync(tmp, file);
+  } catch (e) { fs.rmSync(tmp, { force: true }); throw e; } // a full disk is tried again and again
 }
 
 function readJsonSafe(file, fallback) {
@@ -154,20 +175,14 @@ export function getLaunchAgentStatus({ force = false } = {}) {
   return val;
 }
 
-export function setLaunchAgentEnabled(enabled, { stateFile, dataRoot, daemonScript, deferBootout = false }) {
+export function setLaunchAgentEnabled(enabled, { stateFile, dataRoot, daemonScript }) {
   if (process.platform !== "darwin") throw new Error("LaunchAgent is only supported on macOS");
   const uid = process.getuid?.() ?? 501;
   const domain = `gui/${uid}`;
   laCache = { at: 0, val: null };
   if (!enabled) {
-    try { fs.unlinkSync(LAUNCHAGENT_PLIST); } catch {}
-    if (deferBootout) {
-      setTimeout(() => {
-        spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 });
-      }, 80);
-      return { supported: true, installed: false, loaded: false, plist: LAUNCHAGENT_PLIST };
-    }
-    spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 });
+    // Only the next login is changed. To take it out of launchd now would end the daemon, and the tasks it runs.
+    fs.rmSync(LAUNCHAGENT_PLIST, { force: true });
     return getLaunchAgentStatus({ force: true });
   }
   fs.mkdirSync(path.dirname(LAUNCHAGENT_PLIST), { recursive: true });
@@ -175,6 +190,8 @@ export function setLaunchAgentEnabled(enabled, { stateFile, dataRoot, daemonScri
   const tmp = `${LAUNCHAGENT_PLIST}.tmp.${process.pid}`;
   fs.writeFileSync(tmp, xml, "utf8");
   fs.renameSync(tmp, LAUNCHAGENT_PLIST);
+  // Switched off and on again since the login, launchd still has it, and this daemon may be the one it runs.
+  if (spawnSync("launchctl", ["print", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 }).stdout?.includes(daemonScript)) return getLaunchAgentStatus({ force: true });
   spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 });
   const r = spawnSync("launchctl", ["bootstrap", domain, LAUNCHAGENT_PLIST], { encoding: "utf8", timeout: 5000 });
   if (r.status !== 0) {
@@ -234,15 +251,6 @@ function processStart(pid) {
   return r.error ? NaN : Date.parse(win ? r.stdout.trim() : `${r.stdout.trim()} UTC`) || 0;
 }
 
-/** A live terminal, if the agent is still in it. A restart of the core, or a crash, can leave a shell there: it would run the prompt. */
-function agentTerminal(addr, bin) {
-  try {
-    const term = JSON.parse(spawnSync("hc", ["get", addr, "--json"], { encoding: "utf8", env: CHILD_ENV, timeout: 4000 }).stdout);
-    // A shell says no status. Not every agent does, but one the terminal was started with can't have become a shell.
-    return term.state === "live" && (term.status || path.basename(term.argv?.[0] ?? "").replace(/\.exe$/i, "") === bin) ? term : null;
-  } catch { return null; }
-}
-
 /** What hc or agent-send.mjs says went wrong. */
 function parseError(stderr) {
   try { return JSON.parse(stderr).error ?? {}; } catch { return { message: String(stderr ?? "").trim().slice(0, 200) }; }
@@ -268,6 +276,25 @@ function signalGroup(proc, sig) {
   // The pid of a command that is gone stays taken while its group has members. Someone who has it now is not ours.
   if (exited) try { process.kill(proc.pid, 0); return false; } catch (e) { if (e.code === "EPERM") return false; }
   try { process.kill(-proc.pid, sig); return true; } catch { return false; }
+}
+
+const APP_NAMES = { "claude-code": "claude", agy: "antigravity", "antigravity-cli": "antigravity" };
+/**
+ * The terminal of a task: { term } while its agent is in it, {} when it is gone, { away: why } when nobody can tell now. A restart
+ * of the core, or a crash, can leave a shell there, which would run the prompt, and a person can start another agent in it.
+ */
+async function agentTerminal(addr, agent, bin) {
+  const r = await runSpawnCapture("hc", ["get", addr, "--json"], { timeoutMs: 15000 });
+  let term;
+  try { term = JSON.parse(r.stdout); } catch {
+    const { kind, message } = parseError(r.stderr);
+    return kind === "not_found" ? {} : { away: message || "hc 没有回应" };
+  }
+  const said = String(term.status?.app ?? "").trim().toLowerCase(), app = APP_NAMES[said] ?? said;
+  // A shell says no status. Not every agent does, but one the terminal was started with can't have become a shell.
+  const its = AGENT_OPTIONS.some((a) => a.id === app) ? app === agent
+    : path.basename(term.argv?.[0] ?? "").replace(/\.(exe|cmd)$/i, "") === bin || (!app && Boolean(term.status));
+  return term.state === "live" && its ? { term } : {};
 }
 
 /** Ends a command and what it started: asked first, made to after 2 s. */
@@ -305,7 +332,7 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc, input }) {
     let killed = false, done = false;
     let proc;
     try {
-      proc = spawn(bin, args, {
+      proc = spawn(...directCommand(bin, args), {
         cwd: cwd || HOME,
         env: CHILD_ENV,
         detached: process.platform !== "win32",
@@ -368,6 +395,8 @@ export function systemNotice(title, body, platform = process.platform) {
 
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const hideSession = ({ agent, sessionId }) => runSpawnCapture("hb", ["hide", `${agent}:${sessionId}`], { timeoutMs: 4000 });
+
 export async function createSchedulerDaemon({
   stateFile,
   dataRoot,
@@ -398,12 +427,18 @@ export async function createSchedulerDaemon({
     } catch {}
   };
 
-  let setAside = null;
+  let setAside = null, saveError = ""; // what to tell the person while nothing can be saved: a full disk
   const saveJobs = () => {
-    // Something else damaged the file after it was read. The tasks are all here, so its text is kept beside them.
-    try { readJobsFile(jobsFile); }
-    catch { setAside = `${jobsFile}.damaged-${Date.now()}`; fs.renameSync(jobsFile, setAside); }
-    atomicWriteJson(jobsFile, { v: 1, updatedAt: Date.now(), jobs });
+    try {
+      // Something else damaged the file after it was read. The tasks are all here, so its text is kept beside them.
+      try { readJobsFile(jobsFile); }
+      catch { const aside = `${jobsFile}.damaged-${Date.now()}`; fs.renameSync(jobsFile, aside); setAside = aside; }
+      atomicWriteJson(jobsFile, { v: 1, updatedAt: Date.now(), jobs });
+      saveError = "";
+    } catch (e) {
+      saveError = `任务存不了盘（${e?.code ?? e?.message ?? e}），到点的任务先不执行。请清出磁盘空间，或检查 ${dataRoot} 能不能写；好了会自动恢复。`;
+      throw e;
+    }
   };
 
   function runLogFile(jobId) {
@@ -490,12 +525,12 @@ export async function createSchedulerDaemon({
     if (job) {
       // One that goes on failing says so again after 6 h, one that fails now and then after 30 min.
       const wait = RUN_STATUS[job.lastStatus]?.bad ? 6 * 3600000 : 1800000;
-      if (!quiet && RUN_STATUS[rec.status].bad && (rec.manual || !(Math.abs(rec.ts - job.noticedAt) < wait))) {
+      if (!quiet && RUN_STATUS[rec.status].bad && (rec.manual || job.schedule.mode === "once" || !(Math.abs(rec.ts - job.noticedAt) < wait))) {
         if (!rec.manual) job.noticedAt = rec.ts;
         try { tell(job, rec); } catch {}
       }
       job.lastRunAt = rec.ts; job.lastStatus = rec.status; job.lastSummary = rec.summary; job.lastDurationMs = rec.durationMs;
-      saveJobs();
+      try { saveJobs(); } catch {} // the next tick tries again
     }
     if (job || damaged) appendRun(jobId, rec);
   }
@@ -504,7 +539,8 @@ export async function createSchedulerDaemon({
     const { queued } = running.get(jobId);
     running.delete(jobId);
     saveRunning();
-    if (queued) setImmediate(() => { executeJob(jobId, { manual: false }).catch(() => {}); });
+    // An agent may have changed it meanwhile to something the person has not seen.
+    if (queued && !jobs.find((j) => j.id === jobId)?.needsOk) setImmediate(() => { executeJob(jobId, { manual: false }).catch(() => {}); });
   }
 
   /** A run an earlier daemon started and did not see the end of: it was killed or it crashed. */
@@ -547,17 +583,23 @@ export async function createSchedulerDaemon({
     const bin = job.agent === "antigravity" ? "agy" : job.agent, cwd = job.cwd || HOME;
     const hc = (...args) => runCommand("hc", args, { cwd, timeoutMs: 90000 });
     const ended = (status, summary, screen = "") => ({ status, summary, code: status === "ok" || status === "sent" ? 0 : 1, screen: Boolean(screen), stdout: screen, stderr: "", timedOut: false, durationMs: Date.now() - started });
-    let addr = job.liveTerminal, sent = null;
+    let addr = job.liveTerminal, sent = null, missed = 0;
 
     while (!sent) {
       if (runState.cut) return ended("interrupted", "");
       const lock = addr ? readActiveRestartLock(dataRoot, addr) : null;
-      let term = addr && !lock ? agentTerminal(addr, bin) : null;
+      let { term, away } = addr && !lock ? await agentTerminal(addr, job.agent, bin) : {};
+      // The core may be restarting. A second agent beside the first is worse than a late prompt or none.
+      if (away) {
+        if (queue ? Date.now() - started > limit : ++missed >= 5) return ended("error", `没有发送。连不上终端 ${addr}：${away}`);
+        await pause(1000);
+        continue;
+      }
       if (term?.status?.state === "blocked") return ended("blocked", `没有发送。终端 ${addr} 里的 Agent 在等你确认，请先去处理`);
       let busy = lock ? "正在重启" : term?.status?.state === "working" ? "还在忙" : "";
       if (!busy) {
         if (!term) {
-          ({ addr, term } = await startAgent(job, bin, runState));
+          ({ addr, term, away } = await startAgent(job, bin, runState));
           if (!addr) return ended("error", `没能打开终端运行 ${bin}。请确认 hc 和 ${bin} 能用`);
         }
         if (runState.cut) return ended("interrupted", "");
@@ -565,12 +607,14 @@ export async function createSchedulerDaemon({
         const res = term && await runCommand(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "15000", "idle,done,error,none", addr, job.prompt], { cwd, timeoutMs: 25000 });
         if (res?.code === 0) { try { sent = JSON.parse(res.stdout); } catch { sent = {}; } break; }
         if (runState.cut) return ended("interrupted", "");
-        const { kind, message } = parseError(res?.stderr);
+        const { kind, message, said } = parseError(res?.stderr);
         if (kind === "status_mismatch" && / is working$/.test(message)) busy = "还在忙";
         else {
-          return ended("error", kind === "agent_left" ? `终端 ${addr} 里的 Agent 在发送时退出了，请先看它有没有收到`
-            : !term || kind === "status_mismatch" ? `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`
-              : `没能发到终端 ${addr}，请先看它有没有收到：${message}`);
+          return ended("error", away ? `没有发送。连不上终端 ${addr}：${away}`
+            : kind === "agent_left" ? `终端 ${addr} 里的 Agent 在发送时退出了，请先看它有没有收到`
+              : !term || (kind === "status_mismatch" && !said) ? `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`
+                : !kind || kind === "timeout" ? `没能发到终端 ${addr}，请先看它有没有收到：${said ?? message}`
+                  : `没有发送。终端 ${addr}：${said ?? message}`);
         }
       }
       if (!queue) return ended("skipped_overlap", `终端 ${addr} 里的 Agent ${busy}，这次没有发送`);
@@ -602,7 +646,7 @@ export async function createSchedulerDaemon({
     const after = (...args) => runSpawnCapture("hc", args, { cwd, timeoutMs: 15000 });
     if (!end) {
       if (closing) runState.cut = `定时后台退出，没等到结果。终端 ${addr} 里的 Agent 可能还在继续`;
-      else if (agentTerminal(addr, bin)?.status?.state === "working" && !(await after("interrupt", "--json", "--timeout", "5", addr)).stdout.includes('"stopped"')) {
+      else if ((await agentTerminal(addr, job.agent, bin)).term?.status?.state === "working" && !(await after("interrupt", "--json", "--timeout", "5", addr)).stdout.includes('"stopped"')) {
         runState.cut = `不再等待。终端 ${addr} 里的 Agent 没停下来，请到那里停止`;
       }
     }
@@ -613,28 +657,29 @@ export async function createSchedulerDaemon({
   /** The agent of a task in a new terminal, once it is ready. */
   async function startAgent(job, bin, runState) {
     const safeName = `sched-${job.id.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "task"}`;
-    let st, addr = null, term = null;
+    let st, addr = null, at = {};
     for (const name of [["--name", safeName], []]) { // a shell left in the old terminal still has the name
-      st = spawnSync("hc", ["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", job.cwd || HOME, ...name, "--", bin], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
+      // Not one that can be stopped: the address of what it opened would be lost.
+      st = await runSpawnCapture("hc", ["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", job.cwd || HOME, ...name, "--", bin], { timeoutMs: 30000 });
       if (!`${st.stdout}${st.stderr}`.includes("name_taken")) break;
     }
-    if (st.status === 0) {
+    if (st.code === 0) {
       try { const o = JSON.parse(st.stdout); addr = o?.address || o?.id || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
-      const liveJob = jobs.find((j) => j.id === job.id);
-      if (liveJob) liveJob.liveTerminal = addr || null;
+      runState.learn({ liveTerminal: addr || null });
       // Up to 10 s for it to be ready. One that never says so gets the prompt then.
-      for (let i = 0; addr && !runState.cut && (i < 3 || (term && !term.status && i < 20)); i++) {
+      for (let i = 0; addr && !runState.cut && (i < 3 || (at.term && !at.term.status && i < 20)); i++) {
         await pause(500);
-        term = agentTerminal(addr, bin);
+        at = await agentTerminal(addr, job.agent, bin);
       }
     }
-    return { addr, term };
+    return { addr, ...at };
   }
 
   async function executeJob(jobId, { manual = false } = {}) {
-    const job = jobs.find((j) => j.id === jobId);
-    if (!job) return { ok: false, error: "Job not found" };
+    const saved = jobs.find((j) => j.id === jobId);
+    if (!saved) return { ok: false, error: "Job not found" };
     if (closing) return { ok: false, error: "定时后台正在退出" };
+    const job = { ...saved }; // the run goes on with this, whatever is changed meanwhile
 
     if (running.has(jobId)) {
       if (job.overlapPolicy === "queue" && !running.get(jobId).queued) {
@@ -646,7 +691,15 @@ export async function createSchedulerDaemon({
       return { ok: true, status: "skipped_overlap" };
     }
 
-    const runState = { proc: null, startedAt: Date.now(), until: 0, manual, queued: false, cut: "" };
+    const runState = {
+      proc: null, startedAt: Date.now(), until: 0, manual, queued: false, cut: "",
+      rebound: false, // the task was given another agent or conversation: what this run learns of its own is not for it
+      learn(what) {
+        Object.assign(job, what);
+        const now = jobs.find((j) => j.id === jobId);
+        if (now && !runState.rebound) Object.assign(now, what);
+      },
+    };
     running.set(jobId, runState);
     saveRunning();
     const runCommand = async (bin, args, opts) => runState.cut
@@ -673,19 +726,19 @@ export async function createSchedulerDaemon({
         }
       }
 
-      // Optional auto-rollover after maxTurnsPerSession (auto-hides old session in hb so list stays clean)
-      if (job.sessionMode === "single-session" && job.maxTurnsPerSession > 0 && job.turnsInSession >= job.maxTurnsPerSession && job.sessionId) {
-        try { spawnSync("hb", ["hide", `${job.agent}:${job.sessionId}`], { env: CHILD_ENV, timeout: 4000 }); } catch {}
-        job.sessionId = null;
-        job.sessionInitialized = false;
-        job.turnsInSession = 0;
-      }
-
-      // Pre-allocate deterministic UUID for Claude / Pi first run
-      if (job.sessionMode === "single-session" && !job.sessionId && (job.agent === "claude" || job.agent === "pi")) {
-        job.sessionId = crypto.randomUUID();
-        job.sessionInitialized = false;
-        saveJobs();
+      if (job.sessionMode === "single-session") {
+        const full = job.maxTurnsPerSession > 0 && job.turnsInSession >= job.maxTurnsPerSession;
+        // Claude takes a new id only once, also when nothing came of that run. This one failed, or was cut off.
+        const used = job.agent === "claude" && !job.sessionInitialized;
+        if (job.sessionId && (full || used)) {
+          await hideSession(job); // so the list stays clean
+          runState.learn({ sessionId: null, sessionInitialized: false, turnsInSession: 0 });
+        }
+        // Pre-allocate deterministic UUID for Claude / Pi first run
+        if (!job.sessionId && (job.agent === "claude" || job.agent === "pi")) {
+          runState.learn({ sessionId: crypto.randomUUID(), sessionInitialized: false });
+          try { saveJobs(); } catch {}
+        }
       }
 
       let res;
@@ -697,16 +750,10 @@ export async function createSchedulerDaemon({
         }
       } else {
         const spec = buildRunSpec(job);
-        res = await runCommand(spec.bin, spec.args, { cwd: job.cwd || HOME, timeoutMs: (job.timeoutSec || 600) * 1000 });
-        // Re-fetch current job from jobs array so concurrent edits are never lost and deleted jobs are skipped!
-        const curJob = jobs.find((j) => j.id === jobId);
-        if (curJob && spec.captureSession && res.code === 0) {
-          const captured = extractSessionIdFromOutput(curJob.agent, res.stdout, res.stderr);
-          if (captured) curJob.sessionId = captured;
-          if (curJob.sessionId) {
-            curJob.sessionInitialized = true;
-            curJob.turnsInSession = (curJob.turnsInSession || 0) + 1;
-          }
+        res = await runCommand(spec.bin, spec.args, { cwd: job.cwd || HOME, timeoutMs: (job.timeoutSec || 600) * 1000, input: spec.input });
+        if (spec.captureSession && res.code === 0) {
+          const sessionId = extractSessionIdFromOutput(job.agent, res.stdout, res.stderr) ?? job.sessionId;
+          if (sessionId) runState.learn({ sessionId, sessionInitialized: true, turnsInSession: job.turnsInSession + 1 });
         }
       }
 
@@ -725,7 +772,7 @@ export async function createSchedulerDaemon({
         code: res.code,
         durationMs: res.durationMs,
         manual,
-        sessionId: latestJob.sessionId,
+        sessionId: job.sessionId,
         summary,
       };
       latestJob.runCount = (latestJob.runCount || 0) + 1;
@@ -738,33 +785,51 @@ export async function createSchedulerDaemon({
     }
   }
 
+  const held = new Set(); // one-time tasks whose time came while they ran by hand
+
+  /** What the clock asks of a task now: "run", "missed" (a one-time task that will not run any more) or "". */
+  function dueNow(job, now, curSlot) {
+    const oldest = Math.max(job.lastTriggeredSlot + 1, Math.floor((job.updatedAt || job.createdAt || now) / 60000), curSlot - job.missedRunGraceMinutes);
+    if (job.schedule?.mode === "once") {
+      const at = Math.floor(parseOnceTimestamp(job.schedule.at) / 60000);
+      if (!(at <= curSlot) || at <= job.lastTriggeredSlot) { held.delete(job.id); return ""; }
+      if (running.has(job.id)) { held.add(job.id); return ""; } // right after that
+      return held.delete(job.id) || at === curSlot || at >= oldest ? "run" : "missed";
+    }
+    if (matchesSchedule(job.schedule, new Date(curSlot * 60000))) return "run";
+    // Missed-run grace window after Mac sleep/wake or a daemon restart (armed floor prevents misfire after pause/edit while supporting first/once runs)
+    for (let s = curSlot - 1; s >= oldest; s--) if (matchesSchedule(job.schedule, new Date(s * 60000))) return "run";
+    return "";
+  }
+
   function tick() {
-    prWatch.tick();
+    try { prWatch.tick(); } catch {}
     if (damaged) loadJobs();
     const now = Date.now();
     const curSlot = Math.floor(now / 60000);
-    const start = [];
+    const due = [];
     for (const job of jobs) {
-      if (!job.enabled) continue;
-      if (job.lastTriggeredSlot >= curSlot) continue;
-      const curDate = new Date(curSlot * 60000);
-      let due = matchesSchedule(job.schedule, curDate);
-      // Missed-run grace window after Mac sleep/wake or a daemon restart (armed floor prevents misfire after pause/edit while supporting first/once runs)
-      if (!due && job.missedRunGraceMinutes > 0) {
-        const armedSlot = Math.floor((job.updatedAt || job.createdAt || now) / 60000);
-        const floorSlot = Math.max((job.lastTriggeredSlot || 0) + 1, armedSlot, curSlot - job.missedRunGraceMinutes);
-        for (let s = curSlot - 1; s >= floorSlot; s--) {
-          if (matchesSchedule(job.schedule, new Date(s * 60000))) { due = true; break; }
-        }
-      }
-      if (due) {
-        job.lastTriggeredSlot = curSlot;
-        start.push(job.id);
-      }
+      // Left by a clock that was ahead: the task would wait until then. A few minutes are one that was set right, and no reason to run twice.
+      if (job.lastTriggeredSlot > curSlot + 5) job.lastTriggeredSlot = curSlot - 1;
+      job.updatedAt = Math.min(job.updatedAt, now);
+      if (!job.enabled || job.lastTriggeredSlot >= curSlot) continue;
+      let what = "";
+      try { what = dueNow(job, now, curSlot); } catch {} // the panel says what is wrong with its times
+      if (what) due.push({ job, what, before: job.lastTriggeredSlot });
     }
-    if (!start.length) return;
-    saveJobs(); // before they start: a crash in between must not run them again
-    for (const id of start) executeJob(id, { manual: false }).catch(() => {});
+    if (!due.length && !saveError) return;
+    for (const { job } of due) job.lastTriggeredSlot = curSlot;
+    // Noted before they start: a crash in between must not run them again.
+    try { saveJobs(); } catch {
+      for (const { job, before } of due) job.lastTriggeredSlot = before;
+      return;
+    }
+    for (const { job, what } of due) {
+      if (what === "run") executeJob(job.id, { manual: false }).catch(() => {});
+      else try {
+        recordRun(job.id, { ts: now, status: "missed", durationMs: 0, manual: false, sessionId: job.sessionId, summary: `${String(job.schedule.at).replace("T", " ")} 已经过了，没有执行：那时电脑睡着、后台没开，或任务没开启。要执行就点「立即运行」，或改一个新时间` });
+      } catch {}
+    }
   }
 
   const readJsonBody = (req) => new Promise((resolve, reject) => {
@@ -791,8 +856,8 @@ export async function createSchedulerDaemon({
   });
 
   const enrichJob = (j) => {
-    const nextRuns = j.enabled ? computeNextRuns(j.schedule, Date.now(), 5) : [];
-    return { ...j, running: running.has(j.id), nextRuns, nextRunAt: nextRuns[0] ?? null };
+    const scheduleError = validateSchedule(j.schedule), nextRuns = j.enabled ? computeNextRuns(j.schedule, Date.now(), 5) : [];
+    return { ...j, running: running.has(j.id), nextRuns, nextRunAt: nextRuns[0] ?? null, ...(scheduleError && { scheduleError }) };
   };
 
   const server = http.createServer(async (req, res) => {
@@ -813,7 +878,7 @@ export async function createSchedulerDaemon({
       if (req.method === "GET" && u.pathname === "/watches") return send(200, { ok: true, watches: prWatch.list(), damaged: prWatch.damaged() });
       if (damaged && /^\/jobs(\/|$)/.test(u.pathname)) return send(409, { error: damaged });
       if (req.method === "GET" && u.pathname === "/jobs") {
-        return send(200, { ok: true, jobs: jobs.map(enrichJob), launchAgent: getLaunchAgentStatus(), ...(setAside && { setAside }) });
+        return send(200, { ok: true, jobs: jobs.map(enrichJob), launchAgent: getLaunchAgentStatus(), ...(setAside && { setAside }), ...(saveError && { saveError }) });
       }
       if (req.method === "GET" && u.pathname === "/launchagent") {
         return send(200, { ok: true, launchAgent: getLaunchAgentStatus() });
@@ -825,7 +890,7 @@ export async function createSchedulerDaemon({
         return;
       }
       if (req.method === "POST" && u.pathname === "/launchagent") {
-        const status = setLaunchAgentEnabled(Boolean(body.enabled), { stateFile, dataRoot, daemonScript, deferBootout: !body.enabled });
+        const status = setLaunchAgentEnabled(Boolean(body.enabled), { stateFile, dataRoot, daemonScript });
         return send(200, { ok: true, launchAgent: status });
       }
       if (req.method === "POST" && u.pathname === "/watches/save") return send(200, { ok: true, watch: await prWatch.save(body) });
@@ -835,19 +900,19 @@ export async function createSchedulerDaemon({
         return send(200, { ok: true });
       }
       if (req.method === "POST" && u.pathname === "/jobs/save") {
-        const err = validateSchedule(body.schedule);
+        const { by, ...patch } = body;
+        // shortcut: whoever reads the token can leave `by` out, and every program of this user can; go when the panel can prove that it is the panel.
+        const err = (by === "cli" && taskError(patch)) || validateSchedule(patch.schedule);
         if (err) return send(400, { error: err });
-        if (!String(body.prompt ?? "").trim()) return send(400, { error: "Prompt 不能为空" });
+        if (!String(patch.prompt ?? "").trim()) return send(400, { error: "Prompt 不能为空" });
         const idx = jobs.findIndex((j) => j.id === body.id);
         const existing = idx >= 0 ? jobs[idx] : null;
-        const { by, ...patch } = body;
-        if (by === "cli" && patch.yolo) return send(400, { error: "自动放行权限只能由用户在「定时任务」面板里打开，请去掉 yolo" });
         if (!existing) patch.yolo ??= false; // a stored task without the field is from when it was always on
         if (patch.sessionBindMode === "existing" && typeof patch.sessionId === "string" && patch.sessionId.trim()) {
           const trimmedSid = patch.sessionId.trim();
           patch.sessionId = trimmedSid;
-          // Preserve sessionInitialized=false if keeping an uninitialized pre-allocated UUID!
-          patch.sessionInitialized = (existing && existing.sessionId === trimmedSid)
+          // Preserve sessionInitialized=false if keeping an uninitialized pre-allocated UUID! Picked in the list, it is there.
+          patch.sessionInitialized = existing?.sessionBindMode === "existing" && existing.sessionId === trimmedSid
             ? Boolean(existing.sessionInitialized)
             : true;
         } else if (patch.sessionBindMode === "new" && patch.sessionId === null) {
@@ -855,6 +920,10 @@ export async function createSchedulerDaemon({
           patch.sessionInitialized = false;
           patch.turnsInSession = 0;
         }
+        // A conversation is with one agent.
+        const otherAgent = Boolean(existing && patch.agent && patch.agent !== existing.agent);
+        if (otherAgent && !("sessionId" in patch)) Object.assign(patch, { sessionBindMode: "new", sessionId: null, sessionInitialized: false, turnsInSession: 0 });
+        if (otherAgent) patch.liveTerminal ??= null;
         // Its run switched it off, not the person, so a new time switches it on again.
         if (existing && !existing.enabled && ["ok", "sent"].includes(existing.lastStatus) && onceDue(existing, existing.lastRunAt)
           && JSON.stringify(patch.schedule) !== JSON.stringify(existing.schedule)) patch.enabled ??= true;
@@ -864,6 +933,7 @@ export async function createSchedulerDaemon({
           merged.needsOk = runsUnasked(merged) && (!existing || existing.needsOk || whatRuns(existing) !== whatRuns(merged));
           if (merged.needsOk) merged.enabled = false;
         } else if (merged.enabled) merged.needsOk = false;
+        if (running.has(merged.id) && (otherAgent || merged.sessionId !== existing?.sessionId)) running.get(merged.id).rebound = true;
         if (idx >= 0) jobs[idx] = merged;
         else jobs.unshift(merged);
         saveJobs();
@@ -912,6 +982,7 @@ export async function createSchedulerDaemon({
         return send(200, { ok: true, deletedJob: removed, trashedLog });
       }
       if (req.method === "POST" && u.pathname === "/jobs/restore") {
+        if (body.by === "cli") return send(403, { error: "只有用户能在「定时任务」面板里撤销删除" });
         const job = body?.job ? normalizeJob({ ...body.job, updatedAt: Date.now() }) : null;
         if (!job) return send(400, { error: "Missing job payload" });
         if (!jobs.some((j) => j.id === job.id)) {
@@ -932,9 +1003,8 @@ export async function createSchedulerDaemon({
       if (req.method === "POST" && u.pathname === "/jobs/reset-session") {
         const job = jobs.find((j) => j.id === body.id);
         if (!job) return send(404, { error: "Job not found" });
-        if (job.sessionId && body.hideOld !== false) {
-          try { spawnSync("hb", ["hide", `${job.agent}:${job.sessionId}`], { env: CHILD_ENV, timeout: 4000 }); } catch {}
-        }
+        if (job.sessionId && body.hideOld !== false) hideSession(job);
+        if (running.has(job.id)) running.get(job.id).rebound = true;
         job.sessionId = null;
         job.sessionInitialized = false;
         job.liveTerminal = null;
@@ -1037,17 +1107,17 @@ export async function createSchedulerDaemon({
   return { port, token, host: `${bindHost}:${port}`, executeJob, tick, watchesIdle: prWatch.idle, close };
 }
 
-async function probeSchedHealth(st) {
+async function probeSchedHealth(st, ms = 900) {
   const hostStr = String(st.host || "127.0.0.1").replace(/^\[|\]$/g, "");
   if (process.platform !== "win32") {
-    const r = await fetch(`http://${st.host || "127.0.0.1"}:${st.port}/health`, { headers: { "x-sched-token": st.token }, signal: AbortSignal.timeout(900) });
+    const r = await fetch(`http://${st.host || "127.0.0.1"}:${st.port}/health`, { headers: { "x-sched-token": st.token }, signal: AbortSignal.timeout(ms) });
     return r.ok;
   }
   for (let i = 0; i < 4; i++) {
     const localPort = 18000 + Math.floor(Math.random() * 9000);
     try {
       const ok = await new Promise((resolve, reject) => {
-        const req = http.request({ host: hostStr, port: st.port, path: "/health", method: "GET", localPort, headers: { "x-sched-token": st.token }, timeout: 900 }, (res) => {
+        const req = http.request({ host: hostStr, port: st.port, path: "/health", method: "GET", localPort, headers: { "x-sched-token": st.token }, timeout: ms }, (res) => {
           res.resume(); resolve(res.statusCode >= 200 && res.statusCode < 300);
         });
         req.on("error", reject);
@@ -1071,26 +1141,28 @@ function isDaemon(pid, stateFile, dataRoot) {
   return String(r.stdout || "").replaceAll('"', "").includes(`scheduler-daemon.mjs ${stateFile} ${dataRoot}`);
 }
 
-async function hasLiveSibling(stateFile, dataRoot) {
-  let pid = 0;
-  try {
-    const st = JSON.parse(await fsp.readFile(stateFile, "utf8"));
-    if (st?.v !== 1 || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
-    process.kill(st.pid, 0);
-    pid = Number(st.pid) || 0;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (await probeSchedHealth(st).catch(() => false)) return true;
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 150));
-    }
-  } catch { return false; }
-  // It hangs, or is ending its tasks on its way out. Two at work would run each task twice, so wait until it is gone.
+async function hasLiveSibling(stateFile, dataRoot, patience = 8000) {
+  let st;
+  try { st = JSON.parse(await fsp.readFile(stateFile, "utf8")); } catch { return false; }
+  if (st?.v !== 1 || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
+  const pid = Number(st.pid) || 0, there = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const holdLock = () => { try { fs.utimesSync(`${stateFile}.boot.lock`, new Date(), new Date()); } catch {} }; // after 8 s another daemon would take it
+  if (!pid || !there()) return false;
+  if (await probeSchedHealth(st).catch(() => false)) return true;
+  if (!isDaemon(pid, stateFile, dataRoot)) return false;
+  // It is busy, ends its tasks on its way out, or hangs. Two at work would run each task twice, and to end one ends its tasks.
+  for (const end = Date.now() + patience; Date.now() < end; await pause(150)) {
+    holdLock();
+    if (!there()) return false;
+    if (await probeSchedHealth(st, 3000).catch(() => false)) return true;
+  }
   for (const sig of ["SIGTERM", "SIGKILL"]) {
-    if (!pid || !isDaemon(pid, stateFile, dataRoot)) return false;
+    if (!isDaemon(pid, stateFile, dataRoot)) return false;
     try { process.kill(pid, sig); } catch { return false; }
-    try { fs.utimesSync(`${stateFile}.boot.lock`, new Date(), new Date()); } catch {} // after 8 s another daemon would take the lock
+    holdLock();
     for (let i = 0; i < 40; i++) {
-      await new Promise((r) => setTimeout(r, 100));
-      try { process.kill(pid, 0); } catch { return false; }
+      await pause(100);
+      if (!there()) return false;
     }
   }
   return false;

@@ -586,6 +586,38 @@ test("SC21: a schedule of a wrong shape is refused with a reason, and none, what
   assert.match(validateSchedule({ mode: "times", times: ["09:00"], daysOfWeek: [7] }), /无效星期：7.*0 是周日/);
 });
 
+test("SC22: a prompt reaches each CLI as the prompt, however it begins, and nothing in a task is taken for another option", () => {
+  // How each CLI reads its command line, as its installed version did it: claude 2.1.358, codex 0.174.0, opencode 2.4.5, agy 1.6.1. Pi is not installed here, so that it takes `-…` for an option and `@…` for a file is assumed.
+  const takes = ["--model", "--effort", "--output-format", "--session-id", "--resume", "--conversation", "--session", "--title", "--format", "--thinking", "--name", "-c"];
+  const flags = ["--no-session-persistence", "--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "--ephemeral", "--auto", "--archived", "--no-session"];
+  function understood({ bin, args, input }) {
+    const words = [], had = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (takes.includes(a)) { had.push(a); i++; assert.ok(i < args.length, `${a} has no value`); } else if (flags.includes(a)) had.push(a);
+      else if (bin === "agy" && /^-p(=|$)/.test(a)) { if (a === "-p") i++; words.push(a === "-p" ? args[i] : a.slice(3)); } else if (a === "-p") continue;
+      else if (a.startsWith("-") && a !== "-") throw new Error(`${bin}: unknown option ${a}`);
+      else if (bin === "agy") break; // the rest is ignored
+      else words.push(a);
+    }
+    if (bin === "codex") { assert.equal(words.shift(), "exec"); if (words[0] === "resume") words.splice(0, 2); else assert.ok(!["review", "help", "resume"].includes(words[0]), "a command of codex"); }
+    if (bin === "claude") assert.ok(!["mcp", "update", "doctor"].includes(words[0]), "a command of claude");
+    if (bin === "opencode") assert.equal(words.shift(), "run");
+    if (bin === "pi" && words[0]?.startsWith("@")) throw new Error("pi: a file to attach");
+    const typed = words.filter((w) => w !== "-");
+    assert.ok(typed.length + (input == null ? 0 : 1) === 1, `one prompt: ${JSON.stringify({ args, input })}`);
+    return { prompt: (typed[0] ?? input).trim(), had };
+  }
+  for (const agent of ["claude", "codex", "opencode", "pi", "antigravity"]) for (const prompt of ["check the PRs", "- check the PRs\n- then rest", "--help", "-p", "review", "update", "@notes.txt look", 'say "hi" & del %PATH%'])
+    for (const sessionMode of ["single-session", "ephemeral"]) for (const sessionId of [null, "ses_12345678"]) for (const [model, reasoningEffort, yolo] of [["", "", false], ["m-1", "high", true]]) {
+      const job = { agent, prompt, sessionMode, sessionId, sessionInitialized: Boolean(sessionId), model, reasoningEffort, yolo, name: "--nightly" };
+      const { prompt: got, had } = understood(buildRunSpec(job));
+      assert.equal(got, prompt, JSON.stringify(job));
+      if (model) assert.ok(had.includes("--model"), agent);
+      if (agent === "antigravity") assert.ok(had.includes("--output-format"), "it answers in JSON only when asked before the prompt");
+    }
+});
+
 test("SC23: what has a time of day runs once a day, also when the clock is put forward over it or back before it; a beat goes on", (t) => {
   const all = [0, 1, 2, 3, 4, 5, 6], MIN = 60000;
   const dayOf = (ms) => { const d = new Date(ms); return `${d.getMonth() + 1}-${d.getDate()}`; };

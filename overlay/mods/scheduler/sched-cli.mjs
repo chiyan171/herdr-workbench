@@ -9,7 +9,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
-import { AGENT_OPTIONS, SESSION_MODES } from "./schedule-engine.js";
+import { taskError } from "./schedule-engine.js";
 import { getLaunchAgentStatus, setLaunchAgentEnabled } from "./scheduler-daemon.mjs";
 
 const APP_HOME = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config/herdr-app");
@@ -55,21 +55,14 @@ async function api(method, ep, body = null) {
   return d;
 }
 
-const FIELDS = ["id", "name", "prompt", "agent", "model", "reasoningEffort", "cwd", "schedule", "sessionMode", "maxTurnsPerSession", "precheck", "timeoutSec", "overlapPolicy", "missedRunGraceMinutes", "enabled", "yolo"];
-const ONE_OF = { agent: AGENT_OPTIONS.map((a) => a.id), sessionMode: SESSION_MODES.map((m) => m.id), overlapPolicy: ["skip", "queue"] };
-/** A task as an agent wrote it. The daemon puts something usual in the place of what it does not know; here that is an error. */
+/** A task as an agent wrote it. */
 function readTask(json) {
   let task;
   try { task = JSON.parse(json); } catch (e) { throw new Error(`任务不是有效的 JSON：${e.message}`); }
-  if (!task || typeof task !== "object" || Array.isArray(task)) throw new Error("任务要写成一个 JSON 对象");
-  const unknown = Object.keys(task).filter((k) => !FIELDS.includes(k));
-  if (unknown.length) throw new Error(`不认识的字段：${unknown.join(", ")}。可用：${FIELDS.join(", ")}`);
-  for (const [k, allowed] of Object.entries(ONE_OF)) if (k in task && !allowed.includes(task[k])) throw new Error(`${k} 只能是 ${allowed.join(", ")}`);
-  for (const [k, min, max] of [["timeoutSec", 30, 86400], ["missedRunGraceMinutes", 0, 1440]]) {
-    if (k in task && !(typeof task[k] === "number" && task[k] >= min && task[k] <= max)) throw new Error(`${k} 要在 ${min} 到 ${max} 之间`);
-  }
+  const wrong = taskError(task);
+  if (wrong) throw new Error(wrong);
   if (!task.id) task.cwd ??= process.cwd();
-  if ("cwd" in task && !(typeof task.cwd === "string" && path.isAbsolute(task.cwd) && fs.statSync(task.cwd, { throwIfNoEntry: false })?.isDirectory())) throw new Error(`cwd 要写成已有文件夹的绝对路径：${task.cwd}`);
+  if ("cwd" in task && !(path.isAbsolute(task.cwd) && fs.statSync(task.cwd, { throwIfNoEntry: false })?.isDirectory())) throw new Error(`cwd 要写成已有文件夹的绝对路径：${task.cwd}`);
   return task;
 }
 

@@ -496,6 +496,7 @@ export function shellQuote(a) {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/** The command of a run. `input`: the prompt where the CLI reads it from there. As an argument it may be taken for an option ("- check …") or a command ("review"). */
 export function buildRunSpec(job) {
   const agent = String(job.agent || "claude").toLowerCase();
   const mode = job.sessionMode || "single-session";
@@ -522,16 +523,15 @@ export function buildRunSpec(job) {
     else if (reuse && job.sessionInitialized) args.push("--resume", sid);
     else if (sid) args.push("--session-id", sid);
     if (yolo) args.push("--dangerously-skip-permissions");
-    args.push(prompt);
-    return { bin: "claude", args, captureSession: mode === "single-session" };
+    return { bin: "claude", args, input: prompt, captureSession: mode === "single-session" };
   }
   if (agent === "antigravity") {
-    const args = ["-p", "--output-format", "json"];
+    const args = ["--output-format", "json"];
     if (model) args.push("--model", model);
     if (effort) args.push("--effort", effort);
     if (yolo) args.push("--dangerously-skip-permissions");
     if (reuse) args.push("--conversation", sid);
-    args.push(prompt);
+    args.push(`-p=${prompt}`); // it reads no input, and a word after "-p" is the prompt, whatever it looks like
     return { bin: "agy", args, captureSession: mode === "single-session" };
   }
   if (agent === "codex") {
@@ -543,14 +543,14 @@ export function buildRunSpec(job) {
     if (reuse) {
       const args = ["exec", ...modelFlags, "resume", "--json", "--skip-git-repo-check"];
       if (yolo) args.push("--dangerously-bypass-approvals-and-sandbox");
-      args.push(sid, prompt);
-      return { bin: "codex", args, captureSession: true };
+      args.push(sid, "-");
+      return { bin: "codex", args, input: prompt, captureSession: true };
     }
     const args = ["exec", ...modelFlags, "--json", "--skip-git-repo-check"];
     if (mode === "ephemeral") args.push("--ephemeral");
     if (yolo) args.push("--dangerously-bypass-approvals-and-sandbox");
-    args.push(prompt);
-    return { bin: "codex", args, captureSession: mode === "single-session" };
+    args.push("-");
+    return { bin: "codex", args, input: prompt, captureSession: mode === "single-session" };
   }
   if (agent === "opencode") {
     const args = ["run", "--format", "json"];
@@ -559,8 +559,7 @@ export function buildRunSpec(job) {
     if (mode === "ephemeral") args.push("--archived");
     if (reuse) args.push("--session", sid);
     else args.push("--title", tagName);
-    args.push(prompt);
-    return { bin: "opencode", args, captureSession: mode === "single-session" };
+    return { bin: "opencode", args, input: prompt, captureSession: mode === "single-session" };
   }
   if (agent === "pi") {
     const args = ["-p"];
@@ -568,7 +567,7 @@ export function buildRunSpec(job) {
     if (effort) args.push("--thinking", effort);
     if (mode === "ephemeral") args.push("--no-session");
     else if (sid) args.push("--session-id", sid, "--name", tagName);
-    args.push(prompt);
+    args.push(/^[-@]/.test(prompt) ? ` ${prompt}` : prompt); // no option and no file to attach
     return { bin: "pi", args, captureSession: mode === "single-session" };
   }
   return { bin: agent, args: ["-p", prompt], captureSession: false };
@@ -663,6 +662,26 @@ export function buildInteractiveResumeArgv(job, { platform = "" } = {}) {
   return ["/bin/zsh", "-ilc", `${line}; exec /bin/zsh -il`];
 }
 
+const oneOf = (options) => [(v) => options.includes(v), `只能是 ${options.filter(Boolean).join(", ")}`];
+const between = (min, max) => [(v) => typeof v === "number" && v >= min && v <= max, `要在 ${min} 到 ${max} 之间`];
+const TEXT = [(v) => typeof v === "string", "要写成文字"];
+const TASK_FIELDS = {
+  id: TEXT, name: TEXT, prompt: TEXT, agent: oneOf(AGENT_OPTIONS.map((a) => a.id)),
+  model: [(v) => typeof v === "string" && !v.trim().startsWith("-"), "要写成模型名"], // the CLI could take it for an option
+  reasoningEffort: oneOf(REASONING_LEVELS.map((l) => l.id)), cwd: TEXT, schedule: [(v) => !validateSchedule(v), ""],
+  sessionMode: oneOf(SESSION_MODES.map((m) => m.id)), maxTurnsPerSession: between(0, 100000), precheck: TEXT, timeoutSec: between(30, 86400),
+  overlapPolicy: oneOf(["skip", "queue"]), missedRunGraceMinutes: between(0, 1440), enabled: [(v) => typeof v === "boolean", "要写成 true 或 false"],
+  yolo: [(v) => v === false, "只能是 false：自动放行权限只能由用户在「定时任务」面板里打开"],
+};
+/** What is wrong with a task an agent wrote, or null. normalizeJob puts something usual in the place of what it does not know; that may be more than the user agreed to. */
+export function taskError(task) {
+  if (!task || typeof task !== "object" || Array.isArray(task)) return "任务要写成一个 JSON 对象";
+  const unknown = Object.keys(task).filter((k) => !Object.hasOwn(TASK_FIELDS, k));
+  if (unknown.length) return `不认识的字段：${unknown.join(", ")}。可用：${Object.keys(TASK_FIELDS).join(", ")}`;
+  const bad = Object.keys(task).find((k) => !TASK_FIELDS[k][0](task[k]));
+  return !bad ? null : bad === "schedule" ? validateSchedule(task.schedule) : `${bad} ${TASK_FIELDS[bad][1]}`;
+}
+
 export function normalizeJob(raw) {
   const r = raw && typeof raw === "object" ? raw : {};
   const rawEffort = String(r.reasoningEffort || "").trim().toLowerCase();
@@ -683,7 +702,7 @@ export function normalizeJob(raw) {
     liveTerminal: typeof r.liveTerminal === "string" && r.liveTerminal ? r.liveTerminal : null,
     turnsInSession: Number(r.turnsInSession) || 0,
     maxTurnsPerSession: Math.max(0, Number(r.maxTurnsPerSession) || 0),
-    yolo: r.yolo !== false,
+    yolo: r.yolo === undefined || r.yolo === true, // a stored task without it is from when it was always on
     precheck: String(r.precheck || "").trim(),
     needsOk: Boolean(r.needsOk), // an agent made it, and it runs things without asking: the person switches it on
     timeoutSec: Math.max(30, Math.min(86400, Number(r.timeoutSec) || 600)),

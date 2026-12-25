@@ -138,7 +138,7 @@ test("HI-3 [I-HC-NO-CALLER-LEAK]: sanitizeHcEnv strips all caller env keys acros
 
   // Every background `hc run --bg` in overlay/mods must pass --no-parent and --no-notify
   const schedSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/scheduler/scheduler-daemon.mjs"), "utf8");
-  const runBgMatch = schedSrc.match(/spawnSync\("hc",\s*\[([^\]]*"run"[^\]]*"--bg"[^\]]*)\]/);
+  const runBgMatch = schedSrc.match(/runSpawnCapture\("hc",\s*\[([^\]]*"run"[^\]]*"--bg"[^\]]*)\]/);
   assert.ok(runBgMatch, "scheduler-daemon.mjs must spawn hc run --bg");
   assert.ok(runBgMatch[1].includes('"--no-parent"') && runBgMatch[1].includes('"--no-notify"'), "scheduler-daemon.mjs hc run --bg must pass --no-parent and --no-notify");
 });
