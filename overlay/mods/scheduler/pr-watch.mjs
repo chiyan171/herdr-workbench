@@ -3,6 +3,7 @@
 // from that, so nothing is told twice, also over a restart, and what is over by the time the agent is free is not told at all.
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolveLiveSessionId } from "./session-ref.js";
 
@@ -45,6 +46,17 @@ const programOf = (term) => path.basename(term.foreground?.name || term.argv?.[0
  * `run(bin, args, { timeoutMs, input })`: a command, as { code, stdout, stderr }. `write(file, value)`: safely to the disk.
  * `notice(title, body)`: for the person. `restarting(address)`: is the agent there being restarted?
  */
+/** Gives a text to the agent in a terminal. It goes by a file: a command line has an end, on Windows after 32,767 characters. */
+export async function sendText(run, dir, states, address, text) {
+  const file = path.join(dir, `send-${randomUUID()}.txt`);
+  try {
+    try { fs.writeFileSync(file, text, { mode: 0o600 }); } catch (e) {
+      return { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "unavailable", message: e.message, said: `没有发出：写不了 ${file}（${e.code}）` } }) };
+    }
+    return await run(process.execPath, [here("agent-send.mjs"), "hc", "15000", states, address, "--file", file], { timeoutMs: SETTLE });
+  } finally { fs.rmSync(file, { force: true }); }
+}
+
 export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
   const dir = path.join(dataRoot, "watches"), appHome = path.resolve(dataRoot, "../..");
   const watches = new Map(), looks = new Map(), busy = new Map(), pausedUntil = new Map(), logins = new Map(), starting = new Map(), searched = new Map(), damaged = [];
@@ -205,11 +217,11 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
     // Written before the text leaves: whoever finds this later knows that it may have arrived.
     w.sending = { at: Date.now(), terminal: address, turn, told: knowing(seen, w.told), what, end: news.end, byTalk: !news.end && !news.failing.length && !news.conflict && !news.passed };
     try { put(w); } catch (e) { w.sending = null; throw e; }
-    const r = await run(process.execPath, [here("agent-send.mjs"), "hc", "15000", w.agent.app ? "idle,done,error" : "idle,done,error,none", address, text], { timeoutMs: SETTLE });
+    const r = await sendText(run, dataRoot, w.agent.app ? "idle,done,error" : "idle,done,error,none", address, text);
     if (r.code === 0) sent(w);
-    // Certainly not sent. Anything else is for settle().
-    else if (/"kind":"(status_mismatch|unread|unavailable)"/.test(r.stderr)) w.sending = null;
-    if (r.code !== 0) try { const { said, message } = JSON.parse(r.stderr).error; w.note = `${w.sending ? "还不确定它收到没有" : "没有告诉它"}：${said ?? message}`; } catch {}
+    // Certainly not sent: UNSENT in agent-send.mjs. Anything else is for settle().
+    else if (/"kind":"(unread|status_mismatch|held_up|not_found|unavailable)"/.test(r.stderr)) w.sending = null;
+    if (r.code !== 0) try { w.note = JSON.parse(r.stderr).error.said; } catch {}
     if (r.code === 0) w.agent.session = await terminal(address).then(({ term }) => term && sessionOf(term)) || w.agent.session;
   }
 

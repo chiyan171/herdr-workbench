@@ -49,9 +49,21 @@ wait)
   [ "$(wc -l < "$3.waits" 2>/dev/null || echo 0)" -lt 2 ] || { tail -n +2 "$3.waits" > "$3.rest"; mv "$3.rest" "$3.waits"; }
   case $line in "") echo '{"ended":true,"reason":"status","status":"done","turn":5}' ;; !*) echo "\${line#!}" >&2; exit 5 ;; *) echo "$line" ;; esac ;;
 read) shift 2; echo "the screen of $1" ;;
+connect) exec '${process.execPath}' '${path.join(HOME, "connect.mjs")}' ;;
 interrupt) shift 2; echo x >> "$1.interrupted"; echo '{"outcome":"stopped"}' ;;
 esac
 `, { mode: 0o755 });
+// `hc connect`: the same send, asked for on one line of its input, which has no longest length.
+fs.writeFileSync(path.join(HOME, "connect.mjs"), `import fs from "node:fs";
+let line = "";
+process.stdin.setEncoding("utf8").on("data", (d) => {
+  if (!(line += d).includes("\\n")) return;
+  const { terminal, text } = JSON.parse(line).params;
+  fs.appendFileSync(terminal + ".typed", text + "\\n");
+  console.log(JSON.stringify({ result: { started: true, status: "idle", turn: 4 } }));
+  process.exit(0);
+});
+`);
 // Stands in for what shows a notice of the system's own: its title and its text, a line each time.
 const NOTICES = path.join(HOME, "notices");
 for (const bin of ["osascript", "notify-send"]) fs.writeFileSync(path.join(HOME, "bin", bin), `#!/bin/sh
@@ -418,7 +430,7 @@ test("SR11: a prompt goes to an agent only, never into a shell that has taken it
     fs.writeFileSync(path.join(HC, `${addr}.now`), JSON.stringify(left));
     res = await run(addr, at("idle"));
     assert.equal(typed(addr), "");
-    assert.deepEqual([res.status, res.summary], ["error", `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`]);
+    assert.deepEqual([res.status, res.summary], ["error", `终端 ${addr}：没有发出：Agent 已退出，现在是 zsh，请先启动它`]);
   }
 
   res = await run("t4", at("blocked"));
@@ -1334,7 +1346,10 @@ test("SR35: a prompt goes to the agent it is for, and a core that does not answe
   fs.writeFileSync(path.join(HC, "refuses"), '{"error":{"kind":"some_new_reason","message":"python is in front"}}');
   res = await run("g10", AGENT);
   assert.equal(res.status, "error");
-  assert.match(res.summary, /^没有发送。.*python is in front/);
+  assert.equal(res.summary, "终端 g10：发送出错：python is in front");
+  fs.writeFileSync(path.join(HC, "refuses"), '{"error":{"kind":"held_up","message":"the user is typing"}}');
+  res = await run("g11", AGENT);
+  assert.equal(res.summary, "终端 g11：没有发出：等了 15 秒，你可能正在那里打字");
 });
 
 test("SR36: while nothing can be saved no task runs, the daemon stays and the panel says why; then all goes on", { skip: NO_SH || (process.getuid() === 0 && "root may write anywhere") }, async (t) => {
@@ -1421,4 +1436,28 @@ case $1 in print) [ -e '${b.dir}/loaded' ] || exit 113; echo "arguments = { ${DA
   if (process.getuid() === 0) return;
   fs.chmodSync(path.dirname(plist), 0o500);
   try { assert.throws(() => setLaunchAgentEnabled(false, { stateFile: b.stateFile, dataRoot: b.dir, daemonScript: DAEMON }), /EACCES/); } finally { fs.chmodSync(path.dirname(plist), 0o700); }
+});
+
+test("SR39: a prompt longer than a command line reaches the agent whole, or the person reads that it is too long", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const prompt = `${"读这一段 & %PATH% \"quoted\" $HOME\n".repeat(3000)}END`, left = () => fs.readdirSync(b.dir).filter((f) => f.startsWith("send-"));
+  assert.ok(prompt.length > 32767);
+  terminal("long", AGENT);
+  const { id } = await live(b, prompt, { liveTerminal: "long" });
+  const res = await b.req("/jobs/run", { id, wait: true });
+  assert.equal(res.status, "ok", res.record.summary);
+  assert.deepEqual([typed("long") === `${prompt}\n`, left()], [true, []]);
+
+  for (const name of ["claude", "codex", "opencode", "agy", "pi"]) fs.writeFileSync(path.join(HOME, "bin", name), `#!/bin/sh\ncat > '${b.dir}/${name}.in'; printf '%s' "$*" > '${b.dir}/${name}.args'\n`, { mode: 0o755 });
+  for (const agent of ["claude", "codex", "opencode"]) {
+    const job = await b.save(prompt, { agent }), { status, record } = await b.req("/jobs/run", { id: job.id, wait: true });
+    assert.deepEqual([status, b.text(`${agent}.in`) === prompt, b.text(`${agent}.args`).length < 1000], ["ok", true, true], record.summary);
+  }
+  // These two read a prompt from their command line only.
+  for (const [agent, bin] of [["antigravity", "agy"], ["pi", "pi"]]) {
+    const job = await b.save("x".repeat(1200000), { agent }), { status, record } = await b.req("/jobs/run", { id: job.id, wait: true });
+    assert.deepEqual([status, record.summary], ["error", `内容太长，${bin} 的命令行放不下。请缩短它，或把长的部分放进文件，让它去读`]);
+    assert.ok(!fs.existsSync(b.file(`${bin}.in`)));
+  }
 });

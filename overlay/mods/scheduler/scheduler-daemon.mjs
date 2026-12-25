@@ -19,7 +19,7 @@ import {
   normalizeJob, parseOnceTimestamp, readVerdict, taskError, validateSchedule,
 } from "./schedule-engine.js";
 import { psQuote } from "./platform-runtime.js";
-import { createPrWatch } from "./pr-watch.mjs";
+import { createPrWatch, sendText } from "./pr-watch.mjs";
 
 const HOME = os.homedir();
 const LOCAL_APP = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
@@ -341,7 +341,8 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc, input }) {
       });
       proc.stdin?.on("error", () => {}).end(input); // it may end without reading
     } catch (e) {
-      return resolve({ code: 127, stdout: "", stderr: String(e?.message ?? e), timedOut: false, durationMs: 0 });
+      const stderr = /^(E2BIG|ENAMETOOLONG)$/.test(e?.code) ? `内容太长，${bin} 的命令行放不下。请缩短它，或把长的部分放进文件，让它去读` : String(e?.message ?? e);
+      return resolve({ code: 127, stdout: "", stderr, timedOut: false, durationMs: 0 });
     }
     onProc?.(proc);
     for (const [stream, into] of [[proc.stdout, out], [proc.stderr, err]]) {
@@ -604,17 +605,15 @@ export async function createSchedulerDaemon({
         }
         if (runState.cut) return ended("interrupted", "");
         // The agent may have quit since that look, so agent-send.mjs looks again. One that never says a status is known by its program.
-        const res = term && await runCommand(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "15000", "idle,done,error,none", addr, job.prompt], { cwd, timeoutMs: 25000 });
+        const res = term && await sendText(runCommand, dataRoot, "idle,done,error,none", addr, job.prompt);
         if (res?.code === 0) { try { sent = JSON.parse(res.stdout); } catch { sent = {}; } break; }
         if (runState.cut) return ended("interrupted", "");
         const { kind, message, said } = parseError(res?.stderr);
         if (kind === "status_mismatch" && / is working$/.test(message)) busy = "还在忙";
         else {
           return ended("error", away ? `没有发送。连不上终端 ${addr}：${away}`
-            : kind === "agent_left" ? `终端 ${addr} 里的 Agent 在发送时退出了，请先看它有没有收到`
-              : !term || (kind === "status_mismatch" && !said) ? `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`
-                : !kind || kind === "timeout" ? `没能发到终端 ${addr}，请先看它有没有收到：${said ?? message}`
-                  : `没有发送。终端 ${addr}：${said ?? message}`);
+            : !term ? `没有发送。终端 ${addr} 里的 Agent 已退出，请先看它`
+              : `终端 ${addr}：${said ?? `不确定 Agent 有没有收到，请先看它。${message ?? ""}`}`);
         }
       }
       if (!queue) return ended("skipped_overlap", `终端 ${addr} 里的 Agent ${busy}，这次没有发送`);
