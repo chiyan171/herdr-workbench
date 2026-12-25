@@ -21,7 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  buildShellResumeArgv, cleanSessionTitle, collectCandidateTitles, inferAgentFromTerminal, isDirMatch, isLiveBackAtShell, isShellWrappedTerminal, isTerminalBusy,
+  buildShellResumeArgv, cleanSessionTitle, collectCandidateTitles, inferAgentFromTerminal, isDirMatch, isShellWrappedTerminal, isTerminalBusy,
   liveSessionKey, matchStrictSessionFallback, normalizeDir, normalizeMachine, normalizeResumeArgv, parseResumeFromArgv, parseResumeFromScreen, prepareSessions, RUNNING_ELSEWHERE,
   isAutomatedHelperPrompt, isConfirmedShell, isScheduledSession, reconcileLiveTerminals, sessionItemKey, SUSPEND_STORE_VERSION, withoutSkipPermissions,
 } from "./core.js";

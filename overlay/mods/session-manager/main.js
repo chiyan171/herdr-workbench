@@ -11,15 +11,15 @@ import {
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { draftState } from "./agent-draft.js";
 import { runRemotePython } from "./remote-exec.js";
-import { fileExists, findNodeBin, findToolBin, isWinPlatform } from "./platform-runtime.js";
+import { fileExists, findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
 import {
   LOCAL_SYNC_DEADLINE_MS, REMOTE_SYNC_DEADLINE_MS, REMOTE_SYNC_EXEC_TIMEOUT_MS, RUNNING_ELSEWHERE,
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, buildSuspendedIdSet, canDeleteSession,
-  canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
+  captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
   computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
   isConfirmedShell, isStaleInFlight, pendingSuspendSnapshot, getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
-  mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore, parseRecords,
+  mergeUndoState, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore, parseRecords,
   partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, planSuspendRestoreBatches, prepareSessions, pruneStaleRemoteInFlight,
   parseResumeFromArgv, projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveHeaderSyncState, resolveRestoreTarget,
   resolveSessionOriginView, resolveSessionTitle, resolveSuspendedEntryAction, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey, unreadableRecords, withoutSkipPermissions,
@@ -157,7 +157,6 @@ function setDetailCached(s, val) {
 async function findNode() {
   return findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
 }
-const findHb = () => findToolBin("hb", { exec, home: home(), appHome: appHome(), platform: app()?.platform });
 
 const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
 const overridesPath = () => `${appHome()}/data/session-manager/overrides.json`;

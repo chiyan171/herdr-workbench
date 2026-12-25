@@ -177,11 +177,6 @@ export async function readSessionDetailsBatch(requests = [], homeDir = HOME) {
   return { ok: true, results };
 }
 
-export async function readSessionDetail(req, homeDir = HOME) {
-  const { results } = await readSessionDetailsBatch([req], homeDir);
-  return results[sessionItemKey(req)] ?? { firstPrompt: "", recentTurns: [], model: "", fileSize: 0, elapsedMs: 0 };
-}
-
 if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const raw = process.argv[2] || "[]";
   let reqs = [];

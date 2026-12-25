@@ -5,11 +5,11 @@ import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import * as herdr from "herdr";
 import { appHome, exec, home, readTextFile, setShared, shared } from "herdr";
 import {
-  CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN, NATIVE_IMAGES,
-  address, columnName, extractErrorLine, parseDelimited, shouldRetryDaemonError, sizeFromBytes,
+  DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN,
+  address, columnName, extractErrorLine, parseDelimited, shouldRetryDaemonError,
 } from "./core.js";
-import { daemonBaseUrl, daemonFetch, findNodeBin, findToolBin, isAbsPath, isWinPlatform, normSlash, openExternalTarget, pathBase, pathUnder, saveFileToDownloadsWin } from "./platform-runtime.js";
-export { address, columnName, CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN, NATIVE_IMAGES, sizeFromBytes };
+import { daemonFetch, findNodeBin, findToolBin, isAbsPath, isWinPlatform, normSlash, openExternalTarget, pathBase, pathUnder, saveFileToDownloadsWin } from "./platform-runtime.js";
+export { address, columnName };
 
 const TEXT_LIMIT = 1024 * 1024, PREVIEW_LIMIT = 300 * 1000 * 1000, STAT_TTL = 4000, waitFor = (on) => (on ? 600000 : 120000); // hc-stream.mjs may take 10 minutes
 const plat = () => herdr.window?.()?.platform ?? "", isWin = () => isWinPlatform(plat());
@@ -72,19 +72,6 @@ export async function pageText(pdf, page) {
 const daemonStateFile = () => `${appHome()}/data/docview/daemon.json`;
 let daemonBoot = null;
 let cachedDaemon = null;
-function cleanFetchInit(init = {}) {
-  const out = {};
-  if (init?.method) out.method = String(init.method);
-  if (init?.headers && typeof init.headers === "object") out.headers = Object.fromEntries(Object.entries(init.headers).filter(([, v]) => v != null).map(([k, v]) => [String(k), String(v)]));
-  if (init?.body !== undefined) out.body = init.body;
-  return out;
-}
-function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
-  const req = fetch(url, cleanFetchInit(init)), sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
-  if (!sleeper || !(ms > 0)) return req;
-  req.catch(() => {});
-  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
-}
 const dvRpcOpts = (sleepFn, timeoutMs) => ({ timeoutMs, sleepFn, exec, home: home(), appHome: appHome(), platform: plat() });
 async function readLiveDaemon(sleepFn = null) {
   try {

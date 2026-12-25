@@ -89,7 +89,6 @@ export function csvEdit(text, row, cell, column, separator, value) {
   const q = !value || raw.startsWith('"') || /[,;\t"\r\n]/.test(value);
   return { range: { start: cell?.start ?? row.end, end: cell?.end ?? row.end }, insert: (cell ? "" : separator.repeat(column + 1 - row.columns)) + (q ? `"${value.replace(/"/g, '""')}"` : value) };
 }
-export function csv(...args) { const run = csvSteps(...args); for (;;) { const { done, value } = run.next(); if (done) return value; } }
 // Herdr stops a script that runs for about half a second. Between two of these steps a long text can let go.
 const STEP = 200000;
 export function* csvSteps(text, page, columnPage = 0) {

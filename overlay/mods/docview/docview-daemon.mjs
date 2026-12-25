@@ -38,7 +38,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cacheDir = path.join(dataRoot, "cache");
 const thumbsDir = path.join(dataRoot, "thumbs");
 const loDir = path.join(dataRoot, "libreoffice");
-const loProfile = path.join(loDir, "profile");
 const loFonts = path.join(loDir, "fonts.conf");
 const nativeBin = path.join(dataRoot, "herdr-docrender");
 const nativeSrc = path.join(__dirname, "native", "herdr-docrender.swift");

@@ -11,7 +11,6 @@ import {
   isSectionOpen,
   isSpaceGroupedMode,
   normalizeSortMode,
-  resolveAutoUnfoldGroup,
   resolveAutoUnfoldTargets,
   resolveSortMeta,
   toggleSectionOpen,
@@ -151,27 +150,6 @@ test("AS4: Pinned stays top, deduplicates pinned sub-agents, and preserves compl
   const ordered = buildAgentGroups(list, { mode: "space-priority", rankOf: (a) => RANK[a.status], sinceOf: () => 1000, scopeOrder: new Map([["s2", 0], ["s1", 1]]) });
   assert.deepEqual(ordered.groups[0].members.map((a) => a.address), ["t-pin-blocked", "t-pin-idle"], "sidebar order wins over first seen");
   assert.equal(new Set(res.agentOrder).size, res.agentOrder.length);
-});
-
-test("AS5: resolveAutoUnfoldGroup unfolds folded groups only on focus transition and never fights manual fold", () => {
-  const { groups } = buildAgentGroups([
-    makeAgent({ address: "t1", space: "s1", status: "working" }),
-    makeAgent({ address: "t2", space: "s2", status: "idle" }),
-  ], { mode: "space-priority" });
-
-  const folded = new Set(["sp-s2"]);
-  // Keyboard navigation transitions focus from t1 -> t2 inside folded sp-s2
-  assert.deepEqual(resolveAutoUnfoldGroup(groups, "t2", "t1", folded, false), { kind: "group", id: "sp-s2" });
-  // User already focused on t2 manually folds sp-s2: focus didn't change -> DO NOT force reopen!
-  assert.equal(resolveAutoUnfoldGroup(groups, "t2", "t2", folded, false), null);
-
-  // Priority mode Idle section auto-unfold on transition
-  const prio = buildAgentGroups([
-    makeAgent({ address: "t1", space: "s1", status: "working" }),
-    makeAgent({ address: "t2", space: "s2", status: "idle" }),
-  ], { mode: "priority" });
-  assert.deepEqual(resolveAutoUnfoldGroup(prio.groups, "t2", "t1", new Set(), false), { kind: "idle", id: "sec-1" });
-  assert.equal(resolveAutoUnfoldGroup(prio.groups, "t2", "t1", new Set(), true), null);
 });
 
 test("AS6: 100-agent deterministic fuzz & source wiring contract", () => {

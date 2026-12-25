@@ -11,10 +11,8 @@ import {
   batchGitStatusRemote,
   batchListDirsRemote,
   batchPrefetchChildren,
-  batchRefreshRemote,
   batchSyncRemote,
   buildBatchDirsWindowsScript,
-  buildBatchTreeScript,
   buildGitStatusRemoteScript,
   buildRemoteTrashScript,
   buildSuperSyncScript,
@@ -23,7 +21,6 @@ import {
   isStaleInFlight,
   makeBoundary,
   parseBatchDirsWindowsOutput,
-  parseBatchTreeOutput,
   parseRemoteTrashOutput,
   parseSuperSyncOutput,
   PREFETCH_SKIP_DIRS,
@@ -87,8 +84,8 @@ test("RF1: docview high-res cache key eliminates same-second same-size & cross-m
   assert.ok(engineSrc.includes('daemonPost("/fetch"'), "docview engine localCopy must use streaming daemon /fetch");
 });
 
-// RF2: 1-RTT batchRefreshRemote real-FS equivalence + delimiter-injection fuzz (150 iterations)
-test("RF2: file-explorer 1-RTT batchRefreshRemote matches real FS & resists delimiter injection", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
+// RF2: remote listing and git status against the real FS + 150 unique boundaries
+test("RF2: file-explorer batchListDirsRemote and batchGitStatusRemote match the real FS", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf2-"));
   try {
     execFileSync("git", ["init", "-q"], { cwd: tmp });
@@ -99,36 +96,25 @@ test("RF2: file-explorer 1-RTT batchRefreshRemote matches real FS & resists deli
     fs.writeFileSync(path.join(tmp, "中文 目录", "测试 文件.txt"), "ok\n");
     fs.writeFileSync(path.join(tmp, "HERDR_FE_fake:DIR:evil"), "spoof\n");
 
-    const res = await batchRefreshRemote(tmp, ["src", "中文 目录", "nonexistent"], "host-a", localExec);
-    assert.ok(res.gitRoot && fs.realpathSync(res.gitRoot) === fs.realpathSync(tmp));
-    assert.ok(res.dirs.get("").some((e) => e.name === "README.md" && !e.dir));
-    assert.ok(res.dirs.get("").some((e) => e.name === "src" && e.dir));
-    assert.ok(res.dirs.get("").some((e) => e.name === "HERDR_FE_fake:DIR:evil" && !e.dir));
-    assert.ok(res.dirs.get("src").some((e) => e.name === "app.js"));
-    assert.ok(res.dirs.get("中文 目录").some((e) => e.name === "测试 文件.txt"));
-    assert.equal(res.dirs.get("nonexistent"), null);
+    const dirs = await batchListDirsRemote(tmp, ["src", "中文 目录", "nonexistent"], "host-a", localExec);
+    assert.ok(dirs.get("").some((e) => e.name === "README.md" && !e.dir));
+    assert.ok(dirs.get("").some((e) => e.name === "src" && e.dir));
+    assert.ok(dirs.get("").some((e) => e.name === "HERDR_FE_fake:DIR:evil" && !e.dir));
+    assert.ok(dirs.get("src").some((e) => e.name === "app.js"));
+    assert.ok(dirs.get("中文 目录").some((e) => e.name === "测试 文件.txt"));
+    assert.equal(dirs.get("nonexistent"), null);
 
-    // Phase-1 batchListDirsRemote & Phase-2 batchGitStatusRemote equivalence + NO --ignored=matching invariant
-    assert.ok(!buildBatchTreeScript().includes("--ignored=matching"), "remote batch tree script must NOT block on --ignored=matching");
     assert.ok(!buildGitStatusRemoteScript().includes("--ignored=matching"), "remote git status script must NOT block on --ignored=matching");
-    const fastDirs = await batchListDirsRemote(tmp, ["src", "中文 目录", "nonexistent"], "host-a", localExec);
-    assert.deepEqual(fastDirs.get("src"), res.dirs.get("src"));
-    assert.deepEqual(fastDirs.get("中文 目录"), res.dirs.get("中文 目录"));
-    assert.equal(fastDirs.get("nonexistent"), null);
     const gs = await batchGitStatusRemote(tmp, "host-a", localExec);
     assert.ok(gs.gitRoot && fs.realpathSync(gs.gitRoot) === fs.realpathSync(tmp));
     assert.ok(gs.gitStatus.includes("README.md"));
 
-    // 150-step boundary uniqueness & injection fuzz
+    // 150-step boundary uniqueness
     const boundaries = new Set();
     for (let i = 0; i < 150; i++) {
       const b = makeBoundary();
       assert.ok(!boundaries.has(b), "boundary must be unique");
       boundaries.add(b);
-      const fakeOut = `\n${b}:DIR:\nf\0__S1__\0d\0dir with spaces\0\n${b}:GITROOT\n/repo\n${b}:GITSTATUS\n\n${b}:END\n`;
-      const parsed = parseBatchTreeOutput(fakeOut, b);
-      assert.equal(parsed.gitRoot, "/repo");
-      assert.equal(parsed.dirs.get("").length, 2);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

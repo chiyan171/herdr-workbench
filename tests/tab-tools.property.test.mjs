@@ -19,7 +19,6 @@ import {
   isAnyToolTab,
   findActiveWideKind,
   claimPendingTab,
-  isStandaloneGitVisible,
   computeRelativePath,
   resolveTopRightTools,
   SAFE_CLOSE_KEY,
@@ -137,23 +136,6 @@ test("TT3 [T3]: toggling on active tool tab returns safely to live lastReturnTab
   const soleSpace = { id: "s1", folder: "/repo", tabs: [{ id: "t-git", name: "Git", active: true }] };
   const r4 = decideToolAction({ kind: "git", space: soleSpace, selectedTabId: "t-git", panesByTab, allPanes, lastReturnTab: "t1" });
   assert.deepEqual(r4, { action: "close-wide", tabId: "t-git", backTabId: null });
-});
-
-// T4: Standalone Git visibility & zero-background-polling invariant
-test("TT4 [T4]: isStandaloneGitVisible is true only when standalone Git tab is active in active space", () => {
-  const allPanes = [
-    { pane: "p1", tab: "t1", terminal: "term1" },
-    { pane: "pg", tab: "t-git", mod: "git-panel" },
-  ];
-  const onGit = { id: "s1", active: true, tabs: [{ id: "t1", active: false }, { id: "t-git", active: true }] };
-  const onTerm = { id: "s1", active: true, tabs: [{ id: "t1", active: true }, { id: "t-git", active: false }] };
-
-  assert.equal(isStandaloneGitVisible(false, onGit, allPanes, "t-git"), null);
-  assert.equal(isStandaloneGitVisible(true, onGit, allPanes, "t-git"), true);
-  assert.equal(isStandaloneGitVisible(true, onGit, allPanes, null), true);
-  assert.equal(isStandaloneGitVisible(true, onTerm, allPanes, "t-git"), false);
-  assert.equal(isStandaloneGitVisible(true, onTerm, allPanes, null), false);
-  assert.equal(isStandaloneGitVisible(true, null, allPanes, "t-git"), false);
 });
 
 // T5: Space folder resolution totality across mod panes, terminals, remote SSH & space.folder

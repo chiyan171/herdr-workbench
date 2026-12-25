@@ -13,7 +13,7 @@ import * as model from "./model.js";
 import * as names from "./names.js";
 import { daemonFetch, findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import {
-  AGENT_FOLD_KEY, agentLabel, isSpaceAgentsFolded, runningTokens, setAgentFold, unfiledId,
+  AGENT_FOLD_KEY, agentLabel, runningTokens, setAgentFold, unfiledId,
 } from "./space-agents.js";
 import {
   BATCH_CLOSE_KEY, BATCH_DELETE_KEY, BATCH_OPEN_KEY, BATCH_START_SOFT_LIMIT, planBatchCloseSpaces,

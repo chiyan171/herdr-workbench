@@ -61,7 +61,6 @@ import {
   importFile,
   importJsonFile,
   loadOrSeedStore,
-  restoreStoreFromBackup,
   saveStoreAtomic,
 } from "../overlay/mods/prompt-manager/store.mjs";
 
@@ -2542,10 +2541,6 @@ test("CA20 [R5-INSTALL-STORE-EIO-GC-ROLLBACK-RECEIPT-AND-DEPS]: EIO never hijack
     const primaryAfter = JSON.parse(fs.readFileSync(pmCas, "utf8"));
     assert.equal(primaryAfter.revision, 9);
     assert.equal(primaryAfter.prompts[0].title, "rev9-latest", "primary store must never be overwritten by stale .bak fallback on EIO");
-    // Explicit backup restore works when deliberately invoked
-    const restoredBak = restoreStoreFromBackup(pmCas);
-    assert.equal(restoredBak.ok, true);
-    assert.equal(restoredBak.store.prompts[0].title, "rev8");
     // loadOrSeedStore on existing primary with EIO MUST throw and NEVER reset to rev 1
     let seedHit = false;
     fs.readFileSync = (p, ...rest) => {
@@ -2560,7 +2555,7 @@ test("CA20 [R5-INSTALL-STORE-EIO-GC-ROLLBACK-RECEIPT-AND-DEPS]: EIO never hijack
     } finally {
       fs.readFileSync = origReadFileSync;
     }
-    assert.equal(JSON.parse(fs.readFileSync(pmCas, "utf8")).prompts[0].title, "rev8");
+    assert.equal(JSON.parse(fs.readFileSync(pmCas, "utf8")).prompts[0].title, "rev9-latest");
 
     // 5. P1-1 (R4): Normal rollback B where final unlink(tx.json) fails once -> retry consumes receipt and NEVER undoes gen-A!
     const tRb = path.join(tmp, "t-rb-retry");
@@ -3197,33 +3192,6 @@ test("CA23 [R6-UNINSTALL-EIO-EMPTY-SCHEMA-AND-BACKUP-CAS]: uninstall EIO keeps b
     const prE = pruneGenerations(path.join(tEmpty, "data/herdr-recovery/generations"), 10);
     assert.equal(prE.kept, 1);
     assert.deepEqual(fs.readdirSync(objRootE).sort(), objsBeforeE.sort(), "GC must NOT delete backup objects when manifest is {}");
-
-    // 3. P0-3 (R5): restoreStoreFromBackup allocates fresh CAS revision (> primary & > bak) AND preserves healthy .bak!
-    const pmPath = path.join(tmp, "pm-bak-cas.json");
-    for (let r = 1; r <= 8; r++) {
-      saveStoreAtomic(pmPath, normalizeStore({ prompts: [{ id: "P-01", title: `rev${r}`, prompt: `body${r}` }] }));
-    }
-    const s9 = saveStoreAtomic(pmPath, normalizeStore({ prompts: [{ id: "P-01", title: "rev9", prompt: "body9" }] }));
-    assert.equal(s9.revision, 9);
-    const r1 = restoreStoreFromBackup(pmPath);
-    assert.equal(r1.ok, true);
-    assert.equal(r1.revision, 10, "restore from rev 8 bak over rev 9 primary must advance to fresh revision 10");
-    // Stale panel holding rev 8 MUST be rejected by CAS!
-    const staleWrite = saveStoreAtomic(pmPath, normalizeStore({ prompts: [{ id: "P-01", title: "stale-8-overwrite", prompt: "bad" }] }), { expectedRevision: 8 });
-    assert.equal(staleWrite.ok, false);
-    assert.equal(staleWrite.conflict, true);
-    assert.equal(staleWrite.actualRevision, 10);
-
-    // Corrupt primary + healthy .bak -> restore succeeds with rev > HWM (10 -> 11) AND keeps healthy .bak intact!
-    const healthyBakBytes = fs.readFileSync(`${pmPath}.bak`, "utf8");
-    fs.writeFileSync(pmPath, "{{corrupt-primary-bytes", "utf8");
-    const r2 = restoreStoreFromBackup(pmPath);
-    assert.equal(r2.ok, true);
-    assert.equal(r2.revision, 11, "restore over corrupt primary must advance strictly past persisted HWM (10 -> 11)");
-    assert.equal(fs.readFileSync(`${pmPath}.bak`, "utf8"), healthyBakBytes, "restore must NEVER overwrite healthy .bak with corrupt primary bytes");
-    const stale10 = saveStoreAtomic(pmPath, normalizeStore({ prompts: [{ id: "P-01", title: "stale-10", prompt: "bad" }] }), { expectedRevision: 10 });
-    assert.equal(stale10.ok, false);
-    assert.equal(stale10.conflict, true);
   } finally {
     fs.readFileSync = origReadFileSync;
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -3603,32 +3571,6 @@ test("CA25 [R7-LEGACY-EIO-NESTED-SCHEMA-GC-ERR-HWM-DRAFTSEQ-AND-RELOAD-TIMEOUT]:
     assert.equal(rbGc.genId, "gen-B");
     assert.equal(fs.readFileSync(path.join(tGcFail, "mods/git-panel/main.js"), "utf8"), "// state-A\n");
     assert.equal(fs.existsSync(path.join(tGcFail, "data/herdr-recovery/generations/gen-A/manifest.json")), true);
-
-    // 4. P0-3 (R6): restoreStoreFromBackup propagates primary EIO AND beats stale rev-9 panel when primary is corrupt!
-    const pmHwm = path.join(tmp, "pm-hwm.json");
-    for (let r = 1; r <= 9; r++) {
-      saveStoreAtomic(pmHwm, normalizeStore({ prompts: [{ id: "P-01", title: `r${r}`, prompt: `b${r}` }] }));
-    }
-    let pmEioOnce = false;
-    fs.readFileSync = (p, ...rest) => {
-      if (!pmEioOnce && String(p) === pmHwm) {
-        pmEioOnce = true;
-        throw Object.assign(new Error("EIO primary"), { code: "EIO" });
-      }
-      return origReadFileSync.call(fs, p, ...rest);
-    };
-    try {
-      assert.throws(() => restoreStoreFromBackup(pmHwm), /EIO/);
-    } finally {
-      fs.readFileSync = origReadFileSync;
-    }
-    fs.writeFileSync(pmHwm, "{{corrupt-rev9", "utf8");
-    const restoredHwm = restoreStoreFromBackup(pmHwm);
-    assert.equal(restoredHwm.ok, true);
-    assert.equal(restoredHwm.revision, 10, "corrupt rev-9 primary restored from rev-8 bak must advance past rev-9 HWM -> rev 10");
-    const stale9 = saveStoreAtomic(pmHwm, normalizeStore({ prompts: [{ id: "P-01", title: "stale-9", prompt: "bad" }] }), { expectedRevision: 9 });
-    assert.equal(stale9.ok, false);
-    assert.equal(stale9.conflict, true);
 
     // 5. P1-2 (R6): Late conflict receipt from P-01 save #1 (older edit) MUST NOT overwrite queued P-01 save #2 (newer edit)!
     const pmHref = new URL("../overlay/mods/prompt-manager/main.js", import.meta.url).href;

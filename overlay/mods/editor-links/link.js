@@ -21,7 +21,6 @@ function isDuplicateOpen(key) {
 }
 
 const EDITOR = "file-editor";
-const DOCVIEW = "docview";
 const CHECK_FOR = 5000;
 
 function webTabName(url) {

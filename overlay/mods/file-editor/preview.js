@@ -2,7 +2,7 @@
 import { createHash } from "crypto"; import * as fsp from "fs/promises"; import { mkdir, readdir, readFile, rmdir, unlink, writeFile } from "fs/promises";
 import { appHome, exec, home, window as app } from "herdr";
 import { HTML_WIDTH, MAX_BYTES, format, htmlCacheKey, imageSizeFromBytes, isSafeDiscardDir, pngSizeFromBytes, svgDimensions } from "./preview-core.js";
-import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash } from "./platform-runtime.js";
+import { daemonFetch, findNodeBin, isWinPlatform, normSlash } from "./platform-runtime.js";
 export * from "./preview-core.js";
 const MAX_INLINE_BYTES = 8 * 1024 * 1024 - 1, MAX_INLINE_PIXELS = 40_000_000, INLINE_FORMAT = { png: "png", jpg: "jpeg", jpeg: "jpeg", gif: "gif", webp: "webp", bmp: "bmp", ico: "ico", icns: "icns", tif: "tiff", tiff: "tiff", heic: "heic", heif: "heic", avif: "avif" };
 const NATIVE_FAST_IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
@@ -26,7 +26,7 @@ export function invalidateRemoteCaches(p, on) {
     try {
       const st = JSON.parse(await readFile(sf, "utf8"));
       if (!st?.port || !st?.token) return;
-      await fetch(`${daemonBaseUrl(st)}/invalidate`, {
+      await daemonFetch(st, "/invalidate", {
         method: "POST",
         headers: { "Content-Type": "application/json", [hdr]: String(st.token) },
         body: JSON.stringify({ path: p, on: on ?? "" }),
@@ -250,24 +250,6 @@ async function findNode() {
   nodePath = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
   if (!nodePath) throw new Error("Node.js not found for HTML preview");
   return nodePath;
-}
-function cleanFetchInit(init = {}) {
-  const out = {};
-  if (init?.method) out.method = String(init.method);
-  if (init?.headers && typeof init.headers === "object") {
-    const h = {};
-    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
-    out.headers = h;
-  }
-  if (init?.body !== undefined) out.body = init.body;
-  return out;
-}
-function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
-  const req = fetch(url, cleanFetchInit(init));
-  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
-  if (!sleeper || !(ms > 0)) return req;
-  req.catch(() => {});
-  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
 }
 const htmlRpcOpts = (sleepFn, timeoutMs) => ({ timeoutMs, sleepFn, exec, home: home(), appHome: appHome(), platform: app()?.platform });
 async function readLiveDaemon(sleepFn = null) {

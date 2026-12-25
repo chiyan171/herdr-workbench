@@ -55,7 +55,7 @@ import { computeMermaidDisplaySize, hashMermaidDiagram, isDarkThemeColor } from 
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
 import { HOST_GAVE_UP, WIDTH_NAMES, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 import {
-  classifyWorkspaceDoc, computeDocInitialScale, computeEmbeddedHtmlRect, computeImageScale,
+  classifyWorkspaceDoc, computeEmbeddedHtmlRect, computeImageScale,
   computeMarkdownDiagramMaxWidth, computeMarkdownFrameWidth,
   computeTabStripScrollTarget, DEFAULT_LRU_LIMITS, embeddedWebViewSignature, IMAGE_ZOOM_STEPS,
   MARKDOWN_WIDTH_PRESETS, needsHtmlReopenFromSync, normalizeViewPrefs, planHtmlSwitchSync,

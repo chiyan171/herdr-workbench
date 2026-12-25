@@ -34,8 +34,6 @@ import {
   shouldRetryWebViewDaemonError,
   shouldSendWebViewHeartbeat,
   WV_HEARTBEAT_INTERVAL_MS,
-  WV_FAILSAFE_TIMEOUT_MS,
-  decideWorkspaceFileOpen,
 } from "../overlay/mods/file-editor/workspace-core.js";
 import { shouldRetryWebViewDaemonError as wvShouldRetryDaemonError } from "../overlay/mods/web-viewer/core.js";
 import { clampView, logicalBox, shouldRetryDaemonError as dvShouldRetryDaemonError } from "../overlay/mods/file-editor/docview-core.js";
@@ -209,35 +207,6 @@ test("FW3: shouldShowEmbeddedWebView & computeEmbeddedHtmlRect prevent native We
     stageSize: { width: 10, height: 10 },
   });
   assert.equal(tiny, null);
-});
-
-// FW4: Single outer Files tab A invariant under rapid clicks across 200 randomized spaces
-test("FW4: decideWorkspaceFileOpen guarantees at most 1 outer Files tab A per Space under rapid clicks", () => {
-  const rng = makeRng(424242);
-  for (let i = 0; i < 200; i++) {
-    const spId = `sp-${i % 7}`;
-    const hasExisting = rng() < 0.5;
-    const isPending = rng() < 0.5;
-    const now = 50000;
-    const pendingCreatedAt = isPending ? now - Math.floor(rng() * 1000) : 0;
-    const dec = decideWorkspaceFileOpen({
-      spaceId: spId,
-      existingWorkspaceTabId: hasExisting ? "t-files" : null,
-      pendingCreatedAt,
-      now,
-      dedupeMs: 1500,
-    });
-    if (hasExisting) {
-      assert.equal(dec.action, "reuse");
-      assert.equal(dec.tabId, "t-files");
-    } else if (isPending) {
-      assert.equal(dec.action, "queue", "rapid click while Files tab is booting MUST queue instead of spawning duplicate outer tab");
-    } else {
-      assert.equal(dec.action, "create");
-      assert.equal(dec.tabName, "Files");
-      assert.equal(dec.mod, "file-editor");
-    }
-  }
 });
 
 // FW5: Repo-wide structural contracts (zero legacy per-file tab spawning, byte-identical shared files)
@@ -609,6 +578,9 @@ function jMod(x, m) {
 }
 
 // FW14 [HEARTBEAT-LIVENESS]: 300-round fuzz (seed=2026121114) proving active embedded HTML tabs NEVER trip herdr-webview.swift's 8.0s failsafe
+// How long herdr-webview.swift waits for a sign of life before it hides the page.
+const WV_FAILSAFE_TIMEOUT_MS = 8000;
+
 test("FW14 [HEARTBEAT-LIVENESS]: 300-round fuzz (seed=2026121114) proves embedded HTML heartbeat stays strictly under 8s Swift failsafe", () => {
   assert.ok(WV_HEARTBEAT_INTERVAL_MS * 4 < WV_FAILSAFE_TIMEOUT_MS, "heartbeat cadence must have >=4x margin under 8s failsafe");
   const rng = makeRng(2026121114);

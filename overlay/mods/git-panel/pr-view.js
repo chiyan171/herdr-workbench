@@ -10,7 +10,6 @@ import {
   formatShortAge, maskForgeToken, normalizeForgeMarkdown, normalizeGithubPr, normalizeGitlabMr, resolveForgeRepoTarget,
   resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, resolveVerifiedRemoteEntry, shortRepoName,
   hostTrouble,
-  upsertForgeProfile,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";

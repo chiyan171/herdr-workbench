@@ -14,8 +14,6 @@ const RANGE = /:(\d+)-L?\d+$/;
 const PLACE = /(?::(\d+)(?::(\d+))?|\((\d+)(?:,\s*(\d+))?\)):?$/;
 const count = (n) => (Number(n) > 0 ? Number(n) : null);
 
-export const isExternalOnlyFile = (p) => EXTERNAL_ONLY_EXT.test(String(p ?? ""));
-
 export function parseLinkPlace(raw) {
   let text = String(raw ?? "");
   if (text.endsWith(".")) text = text.slice(0, -1);
@@ -533,7 +531,6 @@ export function autolinkMarkdown(text) {
 }
 
 export const WEB_OPEN_POLICIES = ["builtin", "split", "external"];
-export const WEB_VIEWPORT_PRESETS = ["auto", "zoom-110", "zoom-125"];
 
 export function isLocalOrLanUrl(raw) {
   const s = String(raw ?? "").trim();
@@ -554,14 +551,6 @@ export function isLocalOrLanUrl(raw) {
   } catch {
     return false;
   }
-}
-
-export function normalizeWebPrefs(raw) {
-  const r = raw && typeof raw === "object" ? raw : {};
-  const openPolicy = WEB_OPEN_POLICIES.includes(r.openPolicy) ? r.openPolicy : "builtin";
-  const viewportPreset = WEB_VIEWPORT_PRESETS.includes(r.viewportPreset) ? r.viewportPreset : "auto";
-  const layoutFix = r.layoutFix !== false;
-  return { openPolicy, viewportPreset, layoutFix };
 }
 
 export function resolveWebOpenRoute({ kind = "web", target = "", policy = "builtin" } = {}) {

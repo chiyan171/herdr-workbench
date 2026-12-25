@@ -28,11 +28,6 @@ export function shortWhen(ms, now) {
   const w = dayWord(ms, now);
   return `${w === "today" || w === "tomorrow" ? w : w.slice(0, 3)} ${clock(ms)}`;
 }
-// "3d 19h", "5h 12m", "40m".
-export function span(ms) {
-  const m = Math.max(0, Math.floor(ms / 60_000)), d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60);
-  return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m % 60}m` : `${m % 60}m`;
-}
 // A span as said aloud: to the hour ("1d 21h", "5h"), with minutes under three hours ("2h 20m").
 export function dur(ms) {
   if (ms < 3 * HOUR_MS) {

@@ -53,7 +53,7 @@ test("DT2: hide then show always returns the module that was visible, across 150
   let wide = false, hiddenFrom = null;
   for (let i = 0; i < 1500; i++) {
     const r = rng();
-    if (r < 0.35) { st = dock.toggleDockState(st, pick(rng, enabled)); hiddenFrom = null; }
+    if (r < 0.35) { const slot = pick(rng, enabled); st = dock.normalizeDockState({ ...st, open: !(st.open && st.active === slot), active: slot }); hiddenFrom = null; }
     else if (r < 0.45) { wide = !wide; }
     else {
       const visible = dock.dockVisible(st, wide);

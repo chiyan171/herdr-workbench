@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { DOC_CATEGORIES, DOCVIEW_EXT, IGNORE_DIRS } from "../overlay/mods/file-explorer/docs.js";
 import { CAT_IDS as IDX_CAT_IDS, EXT_TO_CI as IDX_EXT_TO_CI, IGNORE_DIRS as IDX_IGNORE_DIRS } from "../overlay/mods/file-explorer/doc-index.mjs";
-import { DOCVIEW_EXT as CORE_DOCVIEW_EXT } from "../overlay/mods/docview/core.js";
+import { DOCVIEW_EXT as LINK_DOCVIEW_EXT } from "../overlay/mods/docview/link-router.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MODS_DIR = path.join(REPO_ROOT, "overlay", "mods");
@@ -81,8 +81,8 @@ test("RC2: duplicated helper files across mods remain byte-identical (zero silen
   }
 });
 
-// RC3: Single-source extension & ignore-dir parity across file-explorer/docs.js, doc-index.mjs, and docview/core.js
-test("RC3: docs.js, doc-index.mjs, and docview/core.js share identical extension & ignore tables", () => {
+// RC3: Single-source extension & ignore-dir parity across file-explorer/docs.js, doc-index.mjs, and link-router.js
+test("RC3: docs.js, doc-index.mjs, and link-router.js share identical extension & ignore tables", () => {
   assert.deepEqual([...IDX_IGNORE_DIRS].sort(), [...IGNORE_DIRS].sort());
   const expectedExts = new Map();
   for (const c of DOC_CATEGORIES) {
@@ -97,7 +97,7 @@ test("RC3: docs.js, doc-index.mjs, and docview/core.js share identical extension
     const cat = IDX_CAT_IDS[ci];
     if (cat !== "md" && cat !== "html") {
       assert.ok(DOCVIEW_EXT.test(`file.${ext}`), `docs.js DOCVIEW_EXT missing .${ext}`);
-      assert.ok(CORE_DOCVIEW_EXT.test(`file.${ext}`), `docview/core.js DOCVIEW_EXT missing .${ext}`);
+      assert.ok(LINK_DOCVIEW_EXT.test(`file.${ext}`), `link-router.js DOCVIEW_EXT missing .${ext}`);
     }
   }
 });

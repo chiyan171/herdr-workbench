@@ -3,41 +3,13 @@ export const MAX_ROWS = 50000, MAX_COLS = 200, MAX_ZOOM = 32, MAC_FONTS_TAG = "d
 const CJK = /[\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe6f\uff00-\uffef\uac00-\ud7af]/;
 const ENT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
 
-export function createPool(limit) {
-  let active = 0; const waiting = [];
-  const drain = () => {
-    while (active < limit && waiting.length) {
-      const n = waiting.pop();
-      if (n.alive && !n.alive()) { const e = new Error("Cancelled"); e.code = "cancelled"; n.reject(e); continue; }
-      active++; Promise.resolve().then(() => n.work()).then(n.resolve, n.reject).finally(() => { active--; drain(); });
-    }
-  };
-  return { run: (work, alive = null) => new Promise((resolve, reject) => { waiting.push({ work, alive, resolve, reject }); drain(); }) };
-}
-
-export function createDedupe() {
-  const jobs = new Map();
-  return (key, existsFn, work) => {
-    if (!jobs.has(key)) {
-      const job = (async () => (await existsFn() ? key : work()))();
-      jobs.set(key, job);
-      const clr = () => { if (jobs.get(key) === job) jobs.delete(key); };
-      job.then(clr, clr);
-    }
-    return jobs.get(key);
-  };
-}
-
 export const columnName = (n) => { let s = ""; for (n += 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
 export const address = (r, c) => `${columnName(c)}${r + 1}`;
 export const displayWidth = (s) => { let w = 0; for (const ch of String(s ?? "")) w += CJK.test(ch) ? 2 : 1; return w; };
 export const needsRegistryWrite = (c) => !String(c ?? "").includes("<value>zh-CN</value>");
-export const normalizeThumbNames = (files) => files.map((f) => { const m = /^p-0*(\d+)\.png$/.exec(f); return m ? { from: f, to: `p${Number(m[1])}.png`, page: Number(m[1]) } : null; }).filter(Boolean).sort((a, b) => a.page - b.page);
-export const defaultPreview = (kind, isBinary, explicit, hasSelect) => (!kind || isBinary ? false : explicit !== undefined ? Boolean(explicit) : !hasSelect);
 export const shouldConsumeOpen = (tab, lastAt, req) => Boolean(tab && req?.path && req.tab === tab && req.at > lastAt);
 export const shouldApplyExactUpgrade = (alive, sameFile, preferFast) => Boolean(alive && sameFile && !preferFast);
 export const resolveTargetMachine = (propOn, spaceMachine) => (propOn !== undefined ? propOn : (spaceMachine ?? null));
-export const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i;
 export const FAST_SHEETS = new Set(["xlsx", "xlsm"]), LEGACY_SHEETS = new Set(["xls", "xlsb", "ods"]);
 export const DELIMITED = new Set(["csv", "tsv"]), FAST_DOCS = new Set(["docx", "docm", "pptx", "pptm"]);
 export const LEGACY_OFFICE = new Set(["doc", "dot", "dotx", "rtf", "odt", "ppt", "pps", "ppsx", "odp", "hwp", "hwpx", "hml"]);

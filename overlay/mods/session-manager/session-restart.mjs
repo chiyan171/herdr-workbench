@@ -12,12 +12,10 @@
 //
 // Usage: node session-restart.mjs <lockFilePath> <action> <payloadFilePath>
 
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import {
   isConfirmedShell,
   isLiveBackAtShell,
@@ -45,7 +43,6 @@ import {
   verifyRestartedSession,
 } from "./restart-core.js";
 
-const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
 const HC_STRIP_KEYS = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
 

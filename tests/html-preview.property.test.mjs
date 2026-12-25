@@ -7,7 +7,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import {
   CSV_COLS, CSV_ROWS, HTML_MAX_H, HTML_MIN_H, HTML_WIDTH, binary, buildHtmlCsp,
-  clampHtmlHeight, csv, csvEdit, csvValue, fileSize, format, htmlCacheKey,
+  clampHtmlHeight, csvEdit, csvSteps, csvValue, fileSize, format, htmlCacheKey,
   htmlPreviewPlan, isSafeDiscardDir, pngSizeFromBytes, resolveProjectPath,
   svgDimensions, textInfo,
 } from "../overlay/mods/file-editor/preview-core.js";
@@ -248,7 +248,10 @@ test("HP10 [H10]: Preserved preview-core exports pass randomized round-trip chec
   assert.equal(fileSize(512), "512 B"); assert.equal(fileSize(1536), "1.5 KiB");
   assert.equal(CSV_ROWS, 50); assert.equal(CSV_COLS, 24);
   const src = '"a,b","x""y"\n1,2\n';
-  const parsed = csv(src, 0, 0);
+  const steps = csvSteps(src, 0, 0);
+  let step;
+  do step = steps.next(); while (!step.done);
+  const parsed = step.value;
   assert.equal(parsed.rowCount, 2); assert.equal(parsed.columns, 2);
   assert.equal(parsed.rows[0].cells[0].display, "a,b");
   assert.equal(parsed.rows[0].cells[1].display, 'x"y');

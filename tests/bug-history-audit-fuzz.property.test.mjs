@@ -82,8 +82,7 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
     { rel: "overlay/mods/scheduler/main.js", hasClean: false, headersOnly: false },
     { rel: "overlay/mods/browser-annotator/main.js", hasClean: false, headersOnly: false },
     { rel: "overlay/mods/pane-names/main.js", hasClean: false, headersOnly: false },
-    { rel: "overlay/mods/file-editor/preview.js", hasClean: true, headersOnly: false },
-    { rel: "overlay/mods/docview/engine.js", hasClean: true, headersOnly: false },
+    { rel: "overlay/mods/file-editor/webview-bridge.js", hasClean: true, headersOnly: false },
     { rel: "overlay/mods/git-panel/forge-cli.js", hasClean: false, headersOnly: true },
   ];
 
@@ -392,9 +391,9 @@ test("BH3: remote BFS docs scanner executes cleanly on adversarial filesystem tr
 });
 
 // ---------------------------------------------------------------------------
-// BH4: html-daemon.mjs 1-RTT NUL-Delimited Protocol & resolveProjectPath Traversal Fuzz (500 rounds)
+// BH4: resolveProjectPath Traversal Fuzz (500 rounds)
 // ---------------------------------------------------------------------------
-test("BH4: html-daemon REMOTE_META_AND_BODY NUL protocol handles 0-byte, fake markers, spaces/CJK & resolveProjectPath blocks 500 traversal attacks", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
+test("BH4: resolveProjectPath blocks 500 traversal attacks", () => {
   const rng = makeRng(0x47a104);
   const root = "/home/dev/project";
   const attacks = [
@@ -420,35 +419,6 @@ test("BH4: html-daemon REMOTE_META_AND_BODY NUL protocol handles 0-byte, fake ma
     }
   }
 
-  // Test ACTUAL REMOTE_META_AND_BODY shell snippet from html-daemon.mjs
-  const hdSrc = readMod("overlay/mods/file-editor/html-daemon.mjs");
-  const m = hdSrc.match(/const REMOTE_META_AND_BODY = '([^']+)';/);
-  assert.ok(m, "must extract REMOTE_META_AND_BODY from html-daemon.mjs");
-  const script = m[1].replace(/\\\\/g, "\\");
-
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-bh4-"));
-  try {
-    const cases = [
-      { name: "empty.html", content: "" },
-      { name: "中文 报告 (1).html", content: "<h1>OK</h1>" },
-      { name: "fake-marker.html", content: "before\n---HERDR-BODY---\n\0---HERDR-BODY---\0after" },
-    ];
-    const marker = Buffer.from("\0---HERDR-BODY---\0", "utf8");
-    for (const c of cases) {
-      const fp = path.join(tmp, c.name);
-      fs.writeFileSync(fp, c.content, "utf8");
-      const buf = execFileSync("sh", ["-c", script, "html-meta", fp, "1", "8388608"]);
-      const idx = buf.indexOf(marker);
-      assert.ok(idx > 0, `NUL marker must be present for ${c.name}`);
-      const head = buf.subarray(0, idx).toString("utf8").split("\0");
-      assert.equal(head.length, 2, `header must have exactly [realpath, root] for ${c.name}`);
-      assert.equal(head[0], fs.realpathSync(fp));
-      const body = buf.subarray(idx + marker.length).toString("utf8");
-      assert.equal(body, c.content, `body round-trip mismatch for ${c.name}`);
-    }
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
 });
 
 // ---------------------------------------------------------------------------

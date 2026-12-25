@@ -24,7 +24,7 @@ import {
 } from "./models.js";
 import ModelMenu, { MODEL_PICK_KEY, modelMenuHeight } from "./model-menu.js";
 import { formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
-import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
+import { daemonFetch, findNodeBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;

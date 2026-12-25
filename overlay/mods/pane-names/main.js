@@ -20,7 +20,7 @@ import { mkdir, unlink, writeFile } from "fs/promises";
 import { draftState } from "./agent-draft.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
-import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, openExternalTarget, psQuote } from "./platform-runtime.js";
+import { daemonFetch, findNodeBin, isWinPlatform, normSlash, openExternalTarget, psQuote } from "./platform-runtime.js";
 import {
   buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
 } from "./restart-ui.js";

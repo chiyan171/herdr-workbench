@@ -17,10 +17,7 @@ import {
   STALE_TTL_MS,
   docCategory,
   parseDocList,
-  countByCategory,
   sortComparator,
-  filterAndScoreDocs,
-  buildDocRows,
   formatSize,
   formatRelativeTime,
   toggleFav,
@@ -42,9 +39,8 @@ import {
   rowMeta,
   shouldRefreshIndex,
 } from "../overlay/mods/file-explorer/docs.js";
-import { indexDirectorySync } from "../overlay/mods/file-explorer/doc-index.mjs";
+import { DOCVIEW_EXT as CORE_DOCVIEW_EXT } from "../overlay/mods/docview/link-router.js";
 import {
-  DOCVIEW_EXT as CORE_DOCVIEW_EXT,
   FAST_SHEETS,
   LEGACY_SHEETS,
   DELIMITED,
@@ -90,7 +86,7 @@ test("D1 [I1]: docCategory is total & pairwise disjoint across all 6 categories 
 });
 
 // I2: Conservation invariant + fav/recent intersection prevents stale deleted-file counts
-test("D2 [I2]: countByCategory satisfies conservation and intersects favSet/recentList with existing docs", () => {
+test("D2 [I2]: computeViewCounts satisfies conservation and intersects favList/recentList with existing docs", () => {
   const exts = ["md", "docx", "pptx", "xlsx", "csv", "html", "pdf", "png", "svg", "heic", "js", "py"];
   let seed = 42;
   const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 0x100000000);
@@ -100,22 +96,23 @@ test("D2 [I2]: countByCategory satisfies conservation and intersects favSet/rece
     lines.push(`${1700000000 + i}\t${i * 100}\t./dir${i % 13}/file_${i}.${ext}`);
   }
   const { items } = parseDocList(lines.join("\0"));
-  // Include deleted ghost paths in favSet & recentList — must NOT inflate counts!
-  const favSet = new Set([items[0].path, items[1].path, "deleted/ghost.md", "gone/old.xlsx"]);
+  // Include deleted ghost paths in favList & recentList — must NOT inflate counts!
+  const index = buildIndexFromItems(items);
+  const favList = [items[0].path, items[1].path, "deleted/ghost.md", "gone/old.xlsx"];
   const recentList = [{ path: items[2].path, at: 500 }, { path: "deleted/ghost.pdf", at: 900 }];
-  const counts = countByCategory(items, { favSet, recentList });
+  const counts = computeViewCounts(index, { favList, recentList });
   assert.equal(counts.all, items.length);
   assert.equal(counts.md + counts.office + counts.sheet + counts.html + counts.pdf + counts.image, counts.all);
   assert.equal(counts.fav, 2, "deleted favs must not inflate fav count");
   assert.equal(counts.recent, 1, "deleted recents must not inflate recent count");
 
   // Empty recentList falls back to min(items.length, RECENT_FALLBACK_LIMIT)
-  const fallbackCounts = countByCategory(items, { favSet: new Set(), recentList: [] });
+  const fallbackCounts = computeViewCounts(index, { favList: [], recentList: [] });
   assert.equal(fallbackCounts.recent, Math.min(items.length, RECENT_FALLBACK_LIMIT));
 });
 
 // I3 & I9: NUL-delimited metadata parsing with special characters + unique virtual list keys
-test("D3 [I3/I9]: parseDocList handles NUL records with CJK/spaces/quotes/newlines and buildDocRows guarantees unique keys", () => {
+test("D3 [I3/I9]: parseDocList handles NUL records with CJK/spaces/quotes/newlines and buildDocRowPlan guarantees unique keys", () => {
   const special = [
     "1765000100\t4096\t./notes/设计 方案 (v2).md",
     "1765000100\t4096\t././notes/设计 方案 (v2).md", // duplicate
@@ -134,13 +131,9 @@ test("D3 [I3/I9]: parseDocList handles NUL records with CJK/spaces/quotes/newlin
   assert.ok(items.some((x) => x.path === "outputs/line1\nline2.html"));
 
   for (const category of ["all", "fav", "recent", "md", "sheet"]) {
-    const rows = buildDocRows(items, {
-      category,
-      favSet: new Set([xl.path]),
-      recentList: [{ path: xl.path, at: 1000 }],
-      collapsed: new Set(["md"]),
-    });
-    const keys = rows.map((r) => r.key);
+    const index = buildIndexFromItems(items);
+    const plan = buildDocRowPlan(index, { category, favList: [xl.path], recentList: [{ path: xl.path, at: 1000 }] });
+    const keys = Array.from(plan.codes, (c) => rowKey(index, c));
     assert.equal(new Set(keys).size, keys.length, `duplicate keys in category=${category}`);
   }
 });
@@ -258,9 +251,9 @@ test("D7 [Perf]: 8,000-doc sort+filter < 40 ms and synthetic multi-dir workspace
   assert.equal(items.length, 8000);
 
   const t0 = performance.now();
-  const rows = buildDocRows(items, { category: "all", query: "report_77", sortBy: "mtime", sortDir: "desc" });
+  const plan = buildDocRowPlan(buildIndexFromItems(items), { category: "all", query: "report_77", sortBy: "mtime", sortDir: "desc" });
   const dt = performance.now() - t0;
-  assert.ok(rows.length > 0);
+  assert.ok(plan.codes.length > 0);
   assert.ok(dt < 40, `8,000-doc filter+sort took ${dt.toFixed(1)} ms (limit 40 ms)`);
 
   // Synthetic workspace with 300 documents across 10 nested directories
@@ -372,11 +365,6 @@ test("D9 [I11/I12]: doc-index.mjs writes atomic v2 cache and buildDocRowPlan swi
         assert.ok(m.type === "group" || (m.type === "file" && m.name.length > 0));
       }
     }
-
-    // In-process indexDirectorySync matches buildIndexFromItems counts
-    const recDirect = indexDirectorySync(ws, MAX_DOCS);
-    assert.equal(recDirect.items.length, 360);
-    assert.equal(recDirect.counts.all, recDirect.items.length);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

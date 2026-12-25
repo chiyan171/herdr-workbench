@@ -11,7 +11,6 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { setTimeout as wait } from "node:timers/promises";
 
-import { windowsDocumentPath } from "../overlay/mods/file-explorer/docs.js";
 import { adaptKeysForPlatform, mergeKeys } from "../scripts/install-lib.mjs";
 import { runDoctor } from "../scripts/doctor.mjs";
 import {
@@ -71,18 +70,6 @@ async function loopbackJson(st, method, ep, headers = {}, body = null) {
     }
   }
 }
-
-test("WR1: Windows routes local documents with literal paths, excluding commands and remote files", () => {
-  for (const ext of ["ppt", "PPTX", "pdf", "HTML", "docx", "xlsx"]) {
-    const file = `C:/Demo & 示例/Report.${ext}`;
-    assert.equal(windowsDocumentPath(file, "windows"), path.win32.normalize(file));
-    assert.equal(windowsDocumentPath(file, "windows", "remote"), null);
-    assert.equal(windowsDocumentPath(file, "macos"), null);
-  }
-  for (const file of ["C:/Doc.pdf.exe", "https://example.org/a.pdf", "/tmp/a.pdf"]) {
-    assert.equal(windowsDocumentPath(file, "windows"), null);
-  }
-});
 
 test("WR2: Native Node launches prompt store, session index and detached scheduler in a clean profile", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "workbench 示例 "));

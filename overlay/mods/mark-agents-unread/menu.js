@@ -3,7 +3,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, run, props, closeOverlay, shared, setShared, theme, keys, window, terminals, panes, spaces, notify } from "herdr";
+import { agents, props, closeOverlay, shared, setShared, theme, keys, window, terminals, panes, spaces, notify } from "herdr";
 import { marked, mark, unmark } from "./unread.js";
 import { formatShortcut } from "./shortcut.js";
 import * as pins from "./pins.js";

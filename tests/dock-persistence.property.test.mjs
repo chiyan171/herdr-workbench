@@ -9,16 +9,10 @@ import {
   DOCK_MIN_WIDTH,
   DOCK_MAX_WIDTH,
   DOCK_SLOTS,
-  DOCK_BINDINGS,
   normalizeSlot,
   normalizeDockState,
   dockVisible,
-  toggleDockState,
-  openDockState,
-  closeDockState,
   rememberDockWidth,
-  dockContentBinding,
-  dockContextKey,
   initialDockState,
 } from "../overlay/mods/tabs-names/dock-core.js";
 import { GLOBAL_NAV_SPECS } from "../overlay/mods/spaces-sidebar/global-nav.js";
@@ -54,22 +48,15 @@ test("DP1: dock state normalization, aliases, legacy migration and width bounds"
   assert.deepEqual(initialDockState({ visibleSlot: "changes", enabled: ["files"] }), { v: 1, open: false, active: null, width: DOCK_DEFAULT_WIDTH });
 });
 
-test("DP2: explicit toggle/open/close contract never changes width", () => {
+// A change as tabs-names makes it (updateDock).
+const patchDock = (st, patch) => normalizeDockState({ ...st, ...patch });
+
+test("DP2: a switch, close and resize keep what they do not change", () => {
   let st = normalizeDockState({ open: false, active: null, width: 612 });
-  st = toggleDockState(st, "prompts");
-  assert.deepEqual(st, { v: 1, open: true, active: "prompts", width: 612 });
-  st = toggleDockState(st, "scheduler"); // switch module in place keeps open & width
-  assert.deepEqual(st, { v: 1, open: true, active: "scheduler", width: 612 });
-  st = toggleDockState(st, "scheduler"); // second click on active closes explicitly
-  assert.equal(st.open, false);
-  assert.equal(st.width, 612);
-  st = openDockState(st, "git"); // alias opens changes
-  assert.equal(st.active, "changes");
-  assert.equal(st.open, true);
-  assert.equal(st.width, 612);
-  st = closeDockState(st);
-  assert.equal(st.open, false);
-  assert.equal(st.width, 612);
+  st = patchDock(st, { open: true, active: "git" }); // alias opens changes
+  assert.deepEqual(st, { v: 1, open: true, active: "changes", width: 612 });
+  st = patchDock(st, { open: false });
+  assert.deepEqual(st, { v: 1, open: false, active: "changes", width: 612 });
   assert.equal(rememberDockWidth(st, 701).width, 701);
   assert.equal(rememberDockWidth(st, 0).width, 612, "invalid resize must not change width");
 });
@@ -99,13 +86,13 @@ test("DP3: 1000-step scope/tab/wide fuzz — scope switches never mutate dock; o
       const slot = DOCK_SLOTS[Math.floor(rng() * DOCK_SLOTS.length)];
       const wasOpen = st.open;
       const wasActive = st.active;
-      st = toggleDockState(st, slot);
+      st = patchDock(st, { open: !(wasOpen && wasActive === slot), active: slot });
       expected = { ...expected, open: !(wasOpen && wasActive === slot), active: slot };
       assert.deepEqual(st, expected);
       explicitEpoch++;
     } else if (r < 0.94) {
       // Explicit close button / command.
-      st = closeDockState(st);
+      st = patchDock(st, { open: false });
       expected = { ...expected, open: false };
       assert.deepEqual(st, expected);
     } else {
@@ -122,34 +109,6 @@ test("DP3: 1000-step scope/tab/wide fuzz — scope switches never mutate dock; o
     assert.equal(st.width, expected.width);
   }
   assert.ok(explicitEpoch > 50, "fuzz must exercise explicit toggles");
-});
-
-test("DP4: content scope classification — Prompt global, Scheduler/Sessions device, Files/Git/Search project", () => {
-  assert.equal(dockContentBinding("prompts"), "global");
-  assert.equal(dockContentBinding("scheduler"), "device");
-  assert.equal(dockContentBinding("sessions"), "device");
-  assert.equal(dockContentBinding("files"), "project");
-  assert.equal(dockContentBinding("changes"), "project");
-  assert.equal(dockContentBinding("search"), "project");
-
-  // Prompt context is invariant across any scope/device/folder.
-  for (const m of ["", "box-a", "box-b"]) for (const f of ["/a", "/b", ""]) {
-    assert.equal(dockContextKey("prompts", { machine: m, folder: f }), null);
-  }
-  // Scheduler/sessions follow device only; project/scope folder changes are irrelevant.
-  for (const m of ["", "box-a"]) {
-    assert.equal(dockContextKey("scheduler", { machine: m, folder: "/p1" }), dockContextKey("scheduler", { machine: m, folder: "/p2" }));
-  }
-  assert.notEqual(dockContextKey("scheduler", { machine: "", folder: "/p" }), dockContextKey("scheduler", { machine: "box-a", folder: "/p" }));
-  // Project tools change with both machine and folder.
-  assert.notEqual(dockContextKey("files", { machine: "", folder: "/p1" }), dockContextKey("files", { machine: "", folder: "/p2" }));
-  assert.notEqual(dockContextKey("changes", { machine: "", folder: "/p" }), dockContextKey("changes", { machine: "box-a", folder: "/p" }));
-
-  // Global nav metadata agrees with the dock binding table.
-  const byId = Object.fromEntries(GLOBAL_NAV_SPECS.map((s) => [s.id, s]));
-  assert.equal(byId.prompts.binding, DOCK_BINDINGS.prompts);
-  assert.equal(byId.sessions.binding, DOCK_BINDINGS.sessions);
-  assert.equal(byId.scheduler.binding, DOCK_BINDINGS.scheduler);
 });
 
 test("DP5: source wiring — persistent dock replaces per-space restore, preserves wide mutex/width & global content semantics", () => {
@@ -187,7 +146,7 @@ test("DP6: perf — dock state transitions are O(1) and 100k transitions complet
   const t0 = performance.now();
   for (let i = 0; i < 100000; i++) {
     const slot = DOCK_SLOTS[i % DOCK_SLOTS.length];
-    st = dockVisible(st, i % 7 === 0) ? toggleDockState(st, slot) : st;
+    st = patchDock(st, { open: !dockVisible(st, i % 7 === 0), active: slot });
   }
   const dt = performance.now() - t0;
   assert.ok(dt < 80, `dock transitions too slow: ${dt.toFixed(2)}ms`);

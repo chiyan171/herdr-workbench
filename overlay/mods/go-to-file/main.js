@@ -19,7 +19,7 @@
 // keys and passes nothing on, so they come as commands; Enter is the field's own `submit`.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { appHome, spaces, panes, focused, exec, theme, props, closeOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
+import { spaces, panes, focused, exec, theme, props, closeOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
 import * as match from "./match.js";
 import * as ops from "./ops.js";
 import * as fieldKeys from "./fieldkeys.js";

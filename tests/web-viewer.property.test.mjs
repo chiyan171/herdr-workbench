@@ -8,16 +8,13 @@ import { fileURLToPath } from "node:url";
 
 import {
   estimateStageRect,
-  normalizeWebEngine,
   normalizeWebInput,
-  projectStageToAppKit,
   rectSignature,
-  resolveBuiltinWebEngine,
   shouldShowLiveWebView,
   webTabLabel,
 } from "../overlay/mods/web-viewer/core.js";
 import {
-  resolveBuiltinWebEngine as routerResolveEngine,
+  normalizeWebEngine, resolveBuiltinWebEngine,
 } from "../overlay/mods/editor-links/link-router.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -42,7 +39,7 @@ function mulberry32(seed) {
   };
 }
 
-test("WV1 [INV-GEOM]: 500-round fuzz proves estimateStageRect & projectStageToAppKit are finite, clamped, and exact on Y-inversion", () => {
+test("WV1 [INV-GEOM]: 500-round fuzz proves estimateStageRect is finite and clamped", () => {
   const rnd = mulberry32(0x575631);
   const badNums = [NaN, Infinity, -Infinity, -500, 0, 10, null, undefined, "abc"];
 
@@ -55,19 +52,10 @@ test("WV1 [INV-GEOM]: 500-round fuzz proves estimateStageRect & projectStageToAp
       viewportSize: { width: b, height: b },
     });
     assert.equal(r1, null);
-    const p1 = projectStageToAppKit({
-      herdrCgBounds: { x: b, y: b, width: b, height: b },
-      stageRect: { x: b, y: b, w: b, h: b, vpW: b, vpH: b },
-      primaryScreenHeight: b,
-    });
-    assert.equal(p1, null);
   }
 
   // 400 valid multi-monitor & zoom rounds
   for (let i = 0; i < 400; i++) {
-    const primaryH = 900 + Math.floor(rnd() * 1400);
-    const winX = Math.floor((rnd() - 0.3) * 3000);
-    const winY = Math.floor(rnd() * 400);
     const winW = 600 + Math.floor(rnd() * 2200);
     const winH = 400 + Math.floor(rnd() * 1200);
     const zoom = 0.6 + rnd() * 0.8;
@@ -91,22 +79,6 @@ test("WV1 [INV-GEOM]: 500-round fuzz proves estimateStageRect & projectStageToAp
     assert.ok(rect.x >= 0 && rect.y >= 0 && rect.w >= 20 && rect.h >= 20);
     assert.ok(rect.x + rect.w <= rect.vpW + 1);
     assert.ok(rect.y + rect.h <= rect.vpH + 1);
-
-    const ak = projectStageToAppKit({
-      herdrCgBounds: { x: winX, y: winY, width: winW, height: winH },
-      stageRect: rect,
-      primaryScreenHeight: primaryH,
-    });
-    assert.ok(ak !== null);
-    for (const v of [ak.x, ak.y, ak.width, ak.height]) {
-      assert.ok(Number.isFinite(v), `non-finite coordinate: ${v}`);
-    }
-    assert.ok(ak.width >= 40 && ak.width <= winW + 1);
-    assert.ok(ak.height >= 40 && ak.height <= winH + 1);
-    // Exact Y-axis inversion check: primaryH - (cgTop + height) === appKitY (±1 rounding)
-    const expectedCgY = winY + rect.y * (winH / rect.vpH);
-    const expectedAkY = primaryH - (expectedCgY + Math.max(40, Math.min(winH, rect.h * (winH / rect.vpH))));
-    assert.ok(Math.abs(ak.y - Math.round(expectedAkY)) <= 1, `Y mismatch: got ${ak.y}, expected ~${Math.round(expectedAkY)}`);
   }
 });
 
@@ -139,8 +111,6 @@ test("WV3 [INV-DEGRADE]: exhaustive 48-combination engine matrix & adversarial U
       for (const hasNativeWebView of [false, true]) {
         for (const hasTerminalBrowser of [false, true]) {
           const a = resolveBuiltinWebEngine({ platform, enginePref, hasNativeWebView, hasTerminalBrowser });
-          const b = routerResolveEngine({ platform, enginePref, hasNativeWebView, hasTerminalBrowser });
-          assert.equal(a, b, `core.js and link-router.js diverged on ${platform}/${enginePref}/${hasNativeWebView}/${hasTerminalBrowser}`);
           if (enginePref === "external") assert.equal(a, "external");
           if (platform !== "macos") assert.notEqual(a, "web-viewer", "native WKWebView is macOS-only");
           if (!hasNativeWebView) assert.notEqual(a, "web-viewer");
@@ -592,8 +562,7 @@ test("WV9 [FRAME0-ZOOM-ALIGNMENT]: Frame-0 estimateStageRect scales layout px by
   }
 });
 
-test("WV10 [ZORDER-NEVER-BURIED-ON-CLICK]: 300-round WindowServer Z-order fuzz + Swift re-order & preload-adoption guards", async () => {
-  const { isPanelBuriedBehindHost } = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
+test("WV10 [ZORDER-NEVER-BURIED-ON-CLICK]: Swift re-order & preload-adoption guards", async () => {
   const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
   const mainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/main.js"), "utf8");
 
@@ -612,33 +581,6 @@ test("WV10 [ZORDER-NEVER-BURIED-ON-CLICK]: 300-round WindowServer Z-order fuzz +
   assert.ok(mainSrc.includes('ep === "/sync" && res?.exists === false'), "flushSync must auto-heal via /open when daemon restarted and returned exists:false");
   assert.ok(mainSrc.includes("ensureTabOpenForCommand"), "toolbar action/annotate must auto-reopen on 404 after daemon restart");
 
-  // Exact regression: Herdr click raises Herdr (z=32) above herdr-webview (z=34) -> MUST detect buried!
-  assert.equal(isPanelBuriedBehindHost([100, 101, 15340, 200, 19258], 19258, 15340), true);
-  // Healthy: Chrome (100) on top, herdr-webview (19258) immediately above Herdr (15340) -> NOT buried!
-  assert.equal(isPanelBuriedBehindHost([100, 101, 19258, 15340, 200], 19258, 15340), false);
-  // Panel missing from on-screen list while Herdr is visible -> MUST detect buried!
-  assert.equal(isPanelBuriedBehindHost([100, 15340, 200], 19258, 15340), true);
-  // Herdr not on screen (hidden/other Space) -> NOT buried
-  assert.equal(isPanelBuriedBehindHost([100, 101, 200], 19258, 15340), false);
-
-  // 300-round fuzz over arbitrary multi-app WindowServer stacks
-  const rng = mulberry32(2026121110);
-  for (let i = 0; i < 300; i++) {
-    const nOthers = 1 + Math.floor(rng() * 12);
-    const others = Array.from({ length: nOthers }, (_, k) => 1000 + k);
-    const hostId = 15340;
-    const panelId = 19258;
-    const hasHost = rng() > 0.1;
-    const hasPanel = rng() > 0.15;
-    const stack = [...others];
-    if (hasHost) stack.splice(Math.floor(rng() * (stack.length + 1)), 0, hostId);
-    if (hasPanel) stack.splice(Math.floor(rng() * (stack.length + 1)), 0, panelId);
-    const buried = isPanelBuriedBehindHost(stack, panelId, hostId);
-    const hIdx = stack.indexOf(hostId);
-    const pIdx = stack.indexOf(panelId);
-    const expected = hIdx >= 0 && (pIdx < 0 || pIdx > hIdx);
-    assert.equal(buried, expected);
-  }
 });
 
 test("WV11 [ANNOTATOR-CHILD-IFRAME-PICKING]: WKWebView registers CHILD_FRAME_PICKER_SCRIPT for all frames, accepts mouse-moved hover, and auto-boots annotator-daemon", async () => {
@@ -695,7 +637,6 @@ test("WV11 [ANNOTATOR-CHILD-IFRAME-PICKING]: WKWebView registers CHILD_FRAME_PIC
 });
 
 test("WV12 [ZERO-FLICKER-WINDOW-LEVEL]: panel uses normal+1 only while Herdr is frontmost (0ms toolbar-click flash) and drops to normal when another app activates", async () => {
-  const { desiredPanelWindowLevel } = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
   const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
 
   assert.ok(swiftSrc.includes("let DOCKED_ACTIVE_LEVEL = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)"), "must define DOCKED_ACTIVE_LEVEL = normal + 1");
@@ -707,18 +648,6 @@ test("WV12 [ZERO-FLICKER-WINDOW-LEVEL]: panel uses normal+1 only while Herdr is 
   const layerIdx = findFn.indexOf("guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0");
   assert.ok(selfIdx > 0 && layerIdx > selfIdx, "findHerdrWindow must record panelZ BEFORE filtering layer == 0");
 
-  // 300-round fuzz of macOS WindowServer level & burial invariants
-  const rng = mulberry32(2026121112);
-  for (let i = 0; i < 300; i++) {
-    const hostAppActive = rng() > 0.5;
-    const visible = rng() > 0.25;
-    const lvl = desiredPanelWindowLevel({ hostAppActive, visible });
-    if (visible && hostAppActive) {
-      assert.equal(lvl, 1, "active visible panel must sit at level 1 (strictly above Herdr L=0, strictly below floating L=3 & menus L=101)");
-    } else {
-      assert.equal(lvl, 0, "inactive or hidden panel must drop to level 0 (.normal) so it NEVER floats over other apps");
-    }
-  }
 });
 
 test("WV13 [VISIBILITY-SELF-HEAL-AND-WAKE-RECOVERY]: 300-round fuzz + real Swift daemon proves panel self-heals after failsafe/sleep/unhide/space-switch and never leaks missing-slot /sync", async () => {

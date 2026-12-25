@@ -257,15 +257,6 @@ export function claimPendingTab(pending, allSpaces, space, currentMap, now = Dat
   return { claimed: true, expired: false, nextMap, tabId: created.id };
 }
 
-export function isStandaloneGitVisible(standalone, activeSpace, allPanes, ownTabId = null) {
-  if (!standalone) return null;
-  if (!activeSpace) return false;
-  const activeTab = activeSpace.tabs?.find((t) => t.active)?.id;
-  if (!activeTab) return false;
-  if (ownTabId) return activeTab === ownTabId;
-  return Array.isArray(allPanes) && allPanes.some((p) => p.tab === activeTab && p.mod === "git-panel");
-}
-
 export function computeRelativePath(filePath, rootPath) {
   const fNorm = String(filePath ?? "").trim().replace(/\\/g, "/");
   const rNorm = String(rootPath ?? "").trim().replace(/\\/g, "/");

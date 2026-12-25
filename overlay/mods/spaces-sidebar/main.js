@@ -35,7 +35,7 @@ import {
   closedSelId, groupSelectionState, liveSelId, pruneSelection, selectRange, summarizeSelection,
   toggleGroupSelection, toggleSelectOne,
 } from "./space-batch.js";
-import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, layoutOptions, props, home, nextCommand, notify, checking } from "herdr";
+import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, props, home, nextCommand, notify, checking } from "herdr";
 import * as model from "./model.js";
 import * as opening from "./open.js";
 import * as external from "./external-apps.js";
