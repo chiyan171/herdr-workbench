@@ -18,10 +18,8 @@ import {
   formatCountdown, formatRunTime, parseDaysOfMonthText, parseOnceTimestamp,
   parseTimesText, parseWindowsText, permissionNote, validateSchedule,
 } from "./schedule-engine.js";
-import {
-  AGENT_LABELS, buildModelCatalog, detectSessionAgent, findMatchingWriter,
-  probeLocalModelEnv, schedulerAgentToTool, toolToSchedulerAgent,
-} from "./models.js";
+import { AGENT_LABELS, buildModelCatalog, detectSessionAgent, probeLocalModelEnv } from "./models.js";
+import { findMatchingWriter, schedulerAgentToTool, toolToSchedulerAgent } from "./agent-models.js";
 import ModelMenu, { MODEL_PICK_KEY, modelMenuHeight } from "./model-menu.js";
 import { formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { daemonFetch } from "./daemon-fetch.js";

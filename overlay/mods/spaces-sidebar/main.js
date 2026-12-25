@@ -48,6 +48,7 @@ import Confirm from "./confirm.js";
 import TargetPicker, { openTargetDialog } from "./target.js";
 import * as names from "./names.js";
 import * as alias from "./alias.js";
+import { folder as aliasFolder } from "./alias-folder.js";
 import { PALETTE, DEFAULT_COLOR, lettersOn, markFill } from "./colors.js";
 import { computeGlobalNavMode, resolveGlobalNavItems, resolveGlobalNavCommand } from "./global-nav.js";
 import { resolveCreateRequest } from "./create-target-core.js";
@@ -2442,7 +2443,7 @@ export default class Spaces extends View {
     if (folded) return rows;
     const targets = (s) => inside.filter((w) => (w.machine ?? "") === s.machine);
     for (const s of visibleUnfiled) {
-      rows.push(this.closedRow(s, t, left + 27, names.hidden() ? alias.folder(f.name) : f.name, (cx) => {
+      rows.push(this.closedRow(s, t, left + 27, names.hidden() ? aliasFolder(f.name) : f.name, (cx) => {
         const to = targets(s);
         if (to.length === 1) this.sessions.open(s, to[0].id, cx);
         else this.chooseSpace(s, null, to.map((w) => w.id));

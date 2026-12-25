@@ -46,6 +46,7 @@ import { appHome, props, shared, setShared, readTextFile, writeTextFile, exec, t
 import * as edit from "./edit.js";
 import * as diff from "./diff.js";
 import * as remote from "./remote.js";
+import { getCachedRemoteText, loadCachedRemoteText, readFast } from "./remote-read.js";
 import * as fieldKeys from "./fieldkeys.js";
 import * as previews from "./preview.js";
 import { formatShortcut } from "./shortcut.js";
@@ -775,7 +776,7 @@ export default class FileEditor extends View {
       this.enforceLruBudget(cx);
     };
     // Frame-0 L1 synchronous SWR hit for remote text files: 0ms open + background 1-RTT conditional revalidation!
-    const l1Cached = d.on ? remote.getCachedRemoteText(d.path, d.on) : null;
+    const l1Cached = d.on ? getCachedRemoteText(d.path, d.on) : null;
     if (l1Cached) {
       d.loadedAt = Date.now();
       if (l1Cached.stampKey) { d.info = { key: l1Cached.stampKey, size: l1Cached.size }; d.infoAt = Date.now(); }
@@ -783,7 +784,7 @@ export default class FileEditor extends View {
       cx.notify();
       cx.spawn(async cx => {
         try {
-          const rv = await remote.readFast(d.path, d.on, { prevStamp: l1Cached.stampKey || "", maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) });
+          const rv = await readFast(d.path, d.on, { prevStamp: l1Cached.stampKey || "", maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) });
           if (!this.docs.includes(d) || d.hibernated || d.saving || d.csvEdit) return;
           d.loadedAt = Date.now();
           if (rv.stampKey) { d.info = { key: rv.stampKey, size: rv.size }; d.infoAt = Date.now(); }
@@ -802,14 +803,14 @@ export default class FileEditor extends View {
         let text;
         if (d.on) {
           // L2 disk cache hydration (<2ms) before SSH RTT
-          const l2 = await remote.loadCachedRemoteText(d.path, d.on);
+          const l2 = await loadCachedRemoteText(d.path, d.on);
           if (!this.docs.includes(d) || d.hibernated) return;
           if (l2) {
             d.loadedAt = Date.now();
             if (l2.stampKey) { d.info = { key: l2.stampKey, size: l2.size }; d.infoAt = Date.now(); }
             mountEditorText(l2.text, cx);
             cx.notify();
-            const rv = await remote.readFast(d.path, d.on, { prevStamp: l2.stampKey || "", maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) }).catch(() => null);
+            const rv = await readFast(d.path, d.on, { prevStamp: l2.stampKey || "", maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) }).catch(() => null);
             if (!rv || !this.docs.includes(d) || d.hibernated || d.saving || d.csvEdit) return;
             d.loadedAt = Date.now();
             if (rv.stampKey) { d.info = { key: rv.stampKey, size: rv.size }; d.infoAt = Date.now(); }
@@ -822,7 +823,7 @@ export default class FileEditor extends View {
             return;
           }
           // Cold 1-RTT read + stat (eliminates separate measure() RTT & detects binary/too-large in 0 body bytes)
-          const res = await remote.readFast(d.path, d.on, { maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) });
+          const res = await readFast(d.path, d.on, { maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) });
           if (!this.docs.includes(d) || d.hibernated) return;
           d.loadedAt = Date.now();
           if (res.stampKey) { d.info = { key: res.stampKey, size: res.size }; d.infoAt = Date.now(); }
@@ -2023,7 +2024,7 @@ export default class FileEditor extends View {
         let text;
         if (d.on) {
           // 1-RTT conditional remote check (combines stat + conditional read -> 0 body bytes when unchanged!)
-          const rv = await remote.readFast(path, d.on, { prevStamp: d.info?.key || "", maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) });
+          const rv = await readFast(path, d.on, { prevStamp: d.info?.key || "", maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) });
           if (!this.docs.includes(d) || d.path !== path || d.saving || d.csvEdit) return;
           d.loadedAt = Date.now();
           if (rv.stampKey) { d.info = { key: rv.stampKey, size: rv.size }; d.infoAt = Date.now(); }

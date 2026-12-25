@@ -12,7 +12,8 @@ import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { draftState } from "./agent-draft.js";
 import { runRemotePython } from "./remote-exec.js";
 import { fileExists, findNodeBin, isWinPlatform } from "./platform-runtime.js";
-import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
+import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
+import { resolveLiveSessionId } from "./session-ref.js";
 import {
   LOCAL_SYNC_DEADLINE_MS, REMOTE_SYNC_DEADLINE_MS, REMOTE_SYNC_EXEC_TIMEOUT_MS, RUNNING_ELSEWHERE,
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, buildSuspendedIdSet, canDeleteSession,

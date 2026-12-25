@@ -340,6 +340,14 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "session-text.js",
+    source: "overlay/mods/session-manager/session-text.js",
+    mirrors: [
+      "overlay/mods/mark-agents-unread/session-text.js",
+      "overlay/mods/pane-names/session-text.js",
+    ],
+  },
+  {
     name: "sidebar.js",
     source: "overlay/mods/tabs-names/sidebar.js",
     mirrors: ["overlay/mods/side-names/sidebar.js"],

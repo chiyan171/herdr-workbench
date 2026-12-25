@@ -7,7 +7,8 @@ import { agents, props, closeOverlay, shared, setShared, theme, keys, window, te
 import { marked, mark, unmark } from "./unread.js";
 import { formatShortcut } from "./shortcut.js";
 import * as pins from "./pins.js";
-import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
+import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
+import { resolveLiveSessionId } from "./session-ref.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import {
   MACHINE_META_KEY,

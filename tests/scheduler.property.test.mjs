@@ -21,14 +21,8 @@ import {
   parseWindowsText,
   validateSchedule,
 } from "../overlay/mods/scheduler/schedule-engine.js";
-import {
-  buildModelCatalog,
-  buildModelMenuRows,
-  findMatchingWriter,
-  probeLocalModelEnv,
-  schedulerAgentToTool,
-  toolToSchedulerAgent,
-} from "../overlay/mods/scheduler/models.js";
+import { buildModelCatalog, probeLocalModelEnv } from "../overlay/mods/scheduler/models.js";
+import { buildModelMenuRows, findMatchingWriter, schedulerAgentToTool, toolToSchedulerAgent } from "../overlay/mods/scheduler/agent-models.js";
 import { createSchedulerDaemon } from "../overlay/mods/scheduler/scheduler-daemon.mjs";
 
 test("SC1: non-contiguous windows + extraTimes + non-contiguous weekdays strictly skip gaps", () => {

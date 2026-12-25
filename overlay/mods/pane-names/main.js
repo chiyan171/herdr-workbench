@@ -19,6 +19,7 @@ import { mkdir, unlink, writeFile } from "fs/promises";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
 import { draftState } from "./agent-draft.js";
 import * as alias from "./alias.js";
+import { path as aliasPath } from "./alias-path.js";
 import { activeHtmlForTab, activeWebUrlForTab, computeRelativePath, extractWebMatchHint, isWebTab } from "./active-page.js";
 import { daemonFetch } from "./daemon-fetch.js";
 import { findNodeBin, isWinPlatform, psQuote } from "./platform-runtime.js";
@@ -27,7 +28,8 @@ import { openExternalTarget } from "./open-external.js";
 import {
   buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
 } from "./restart-ui.js";
-import { buildSessionReference, extractSessionIdFromArgv, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
+import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
+import { extractSessionIdFromArgv, resolveLiveSessionId } from "./session-ref.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const SH_RESTARTING = "session-manager.restarting";
@@ -1227,7 +1229,7 @@ export default class Pane extends View {
     const hidden = shared("names.hidden") === true;
     const name = !hidden || !p.terminal ? real : p.name ? alias.label(p.name, p.program?.name) : p.program?.name || "terminal";
     const tabObj = space?.tabs?.find((c) => c.id === p.tab) ?? null;
-    const where = hidden ? alias.path(p.cwd, home(), space?.name) : folder(p.cwd);
+    const where = hidden ? aliasPath(p.cwd, home(), space?.name) : folder(p.cwd);
     const branch = hidden ? alias.branch(p.branch) : p.branch;
     const bottom = paneFrame(layout())?.header?.position === "bottom";
     const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);

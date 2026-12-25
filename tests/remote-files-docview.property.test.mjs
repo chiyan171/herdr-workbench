@@ -563,6 +563,7 @@ test("RF16: batchSyncRemote falls back to 1-RTT PowerShell when remote SSH lacks
 // RF17: file-editor 1-RTT conditional readFast script (OK / UNCHANGED / MISSING / BINARY / TOOLARGE / sh fallback) & host contracts
 test("RF17: file-editor 1-RTT readFast protocol & SWR/deadline host contracts", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const feRemSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/remote.js", import.meta.url), "utf8");
+  const feReadSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/remote-read.js", import.meta.url), "utf8");
   const feMainSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/main.js", import.meta.url), "utf8");
   const explMainSrc = fs.readFileSync(new URL("../overlay/mods/file-explorer/main.js", import.meta.url), "utf8");
 
@@ -570,11 +571,11 @@ test("RF17: file-editor 1-RTT readFast protocol & SWR/deadline host contracts", 
   assert.ok(explMainSrc.includes("treeSyncInFlight.clear()") && explMainSrc.includes("entry.inFlight = null"), "file-explorer must sanitize stranded reload Promises");
   assert.ok(explMainSrc.includes("batchSyncRemote(") && explMainSrc.includes("decideRemoteTreeSync("), "file-explorer must use 1-RTT batchSyncRemote + SWR planner");
   assert.ok(explMainSrc.includes("cachedTree?.entryTimes ? new Map(cachedTree.entryTimes)"), "file-explorer must preserve entryTimes across Space switches");
-  assert.ok(feRemSrc.includes("remoteTextInFlight.clear()") && feRemSrc.includes("export async function readFast("), "file-editor/remote.js must export readFast and clear stranded inFlight on reload");
-  assert.ok(feMainSrc.includes("remote.getCachedRemoteText(") && feMainSrc.includes("remote.readFast(") && feMainSrc.includes("remote.withDeadline("), "file-editor/main.js must wire L1/L2 SWR cache, 1-RTT conditional look, and bounded SSH deadlines");
+  assert.ok(feRemSrc.includes("remoteTextInFlight.clear()") && feReadSrc.includes("export async function readFast("), "file-editor must export readFast and clear stranded inFlight on reload");
+  assert.ok(feMainSrc.includes("getCachedRemoteText(") && feMainSrc.includes("readFast(") && feMainSrc.includes("remote.withDeadline("), "file-editor/main.js must wire L1/L2 SWR cache, 1-RTT conditional look, and bounded SSH deadlines");
 
   // Extract pure buildReadFastScript + parseReadFastOutput and verify on real filesystem
-  const pyMatch = /const READ_FAST_PY = `([\s\S]*?)`\.trim\(\);/.exec(feRemSrc);
+  const pyMatch = /const READ_FAST_PY = `([\s\S]*?)`\.trim\(\);/.exec(feReadSrc);
   assert.ok(pyMatch, "READ_FAST_PY must exist");
   const pyBody = pyMatch[1].replace(/\\\\/g, "\\");
   const pyEscaped = pyBody.replace(/'/g, "'\"'\"'");
