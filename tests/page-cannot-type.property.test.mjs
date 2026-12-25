@@ -210,8 +210,8 @@ test("whatever is sent, and however much at once: each text reaches its agent on
       const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], word = () => Array.from({ length: 1 + Math.floor(rnd() * 12) }, () => pick(["a", "中", " ", "$&", "$1", "%", "\n", "\t", "\r", "\x1b[201~", "\x9b", "\0", "`", "'", '"', "\\"])).join("");
       const there = `/home/me ${pick(["$&", "$'", "$$"])}`;
       fs.writeFileSync(path.join(tmp, "there"), there);
-      const notes = Array.from({ length: 5 }, (_, i) => ({
-        terminal: ["box/t6", "t2", "t2", pick(["t1", "t3"]), "t5"][i], globalNote: `note ${i}. ${word()}${i === 1 ? "long ".repeat(250000) : ""}`,
+      const notes = Array.from({ length: 6 }, (_, i) => ({
+        terminal: ["box/t6", "t2", "t2", pick(["t1", "t3"]), "t5", "t2"][i], globalNote: `note ${i}. ${word()}${i === 1 ? "long ".repeat(250000) : ""}`,
         url: pick(["http://shop.test/a?b=%", "file:///tmp/100%.html", "file:///tmp/a%20b.html"]), annotations: [{ selector: `#a${word()}`, text: word(), comment: `do ${i}` }], ...((i === 0 || rnd() < 0.5) && { screenshotBase64: shot }),
       }));
       const order = [], answers = notes.map(async (n, i) => { const a = await annotator("/submit", n); order.push(i); return a; });
@@ -281,12 +281,14 @@ test("whoever starts an annotator daemon, when and how often: in the end each da
       const name = names[Math.floor(rnd() * 2)], mine = all.get(name), others = [...all].filter(([n]) => n !== name).flatMap(([, ds]) => ds.filter((d) => !gone(d)));
       // It no longer answers, or it was told to go and did not yet.
       if (mine.length && rnd() < 0.6) fs.rmSync(mine.at(-1).state, { force: true });
-      for (let i = rnd() < 0.5 ? 2 : 1; i > 0; i--) mine.push(bootAnnotator(name));
+      const together = Array.from({ length: rnd() < 0.5 ? 3 : 1 }, () => bootAnnotator(name));
+      mine.push(...together);
       const at = `seed ${seed + 1}, step ${step}, ${name}`;
       await until(`${at}: one of them is left, and it is the one everybody asks`, () => {
         const left = mine.filter((d) => !gone(d));
         try { return left.length === 1 && JSON.parse(fs.readFileSync(left[0].state, "utf8")).pid === left[0].child.pid; } catch { return false; }
       }, 5000);
+      assert.deepEqual(together.map((d) => d.child.signalCode).filter(Boolean), [], `${at}: those that start together do not end each other`);
       assert.deepEqual(others.filter(gone), [], `${at}: the daemon of another folder stays`);
     }
   }
