@@ -13,7 +13,8 @@ import { appHome, closeOverlay, exec, home, keys, notify, panes, run, setShared,
 import * as diff from "./diff.js";
 import * as review from "./review.js";
 import { rankAgentTargets, withPlaces } from "./agent-targets.js";
-import { findNodeBin, findToolBin } from "./platform-runtime.js";
+import { findToolBin } from "./platform-runtime.js";
+import { sendToAgent } from "./send-to-agent.js";
 import { bindEscape, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { scrollLane } from "./scroll-lane.js";
 
@@ -212,19 +213,16 @@ export default class ReviewNotes {
     cx.spawn(async (cx) => {
       try {
         // The list of terminals can be a second old, and a shell would run the text: agent-send.mjs looks again.
-        const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
-        const hc = (await findToolBin("hc", at)) || "hc", picture = this.info.ask?.picture;
+        const picture = this.info.ask?.picture;
         let text = prompt;
         if (picture && target.machine) {
+          const hc = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc";
           const put = await exec(hc, ["put", "--json", target.address, picture], { timeout: 60000 });
           if (put.code !== 0) throw new Error(`没有发送。图片传不到 ${target.machine}：${String(put.stderr || put.stdout).trim()}`);
           text = text.replace(picture, () => JSON.parse(put.stdout).path);
         }
-        // An escape sequence in the file or the document would end the paste, and the rest would be keys.
-        text = text.replace(/\r\n?/g, "\n").replace(/[\0-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-        const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/git-diff/agent-send.mjs`, hc, "10000", "idle,done,working", target.address, text], { timeout: 20000 });
-        const said = String(res.stderr || res.stdout || `hc send exit ${res.code}`).trim();
-        if (res.code !== 0) throw new Error(said.includes("status_mismatch") ? "Agent 已退出或在等确认，请先看它" : said.includes("agent_left") ? "Agent 在发送时退出了，请先看它有没有收到" : said);
+        const { ok, said } = await sendToAgent("git-diff", target.address, text, { states: "idle,done,working", ms: 10000 });
+        if (!ok) throw new Error(said);
         notify({ title: this.info.ask ? "已发给 Agent" : "已直发批注给 Agent", body: target.title, level: "success", timeout: 2400 });
         if (this.info.ask) this.saved = this.input.value().trim();
         if (closeOnOk) closeOverlay(this.id);

@@ -40,7 +40,7 @@ const CODEX_PS = `$c = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path
 Get-ChildItem -Path (Join-Path $c 'sessions/*/*/*/*.jsonl') -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 |
   ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 400 -Encoding UTF8 } | Where-Object { $_.Contains('"rate_limits":{') } | Select-Object -Last 8`;
 
-/** `stopped`: until when Claude said that a limit cut this very session off. `windows`: what is known of the limits, the short one first. */
+/** `stopped`: until when nothing gets an answer: Claude said so of this very session, Codex has used a limit up. `windows`: what is known of the limits, the short one first. */
 export async function readLimits(term) {
   const kind = limitKind(term), addr = String(term.address), slash = addr.lastIndexOf("/"), on = slash < 0 ? null : addr.slice(0, slash);
   const pid = String(term.foreground?.pid ?? term.pid ?? "");
@@ -50,8 +50,9 @@ export async function readLimits(term) {
     : ["sh", ["-c", kind === "claude" ? CLAUDE_SH : CODEX_SH, "limits", pid]];
   const { stdout } = await exec(cmd, args, { on, timeout: 15000 });
   if (kind === "codex") {
-    const last = codexLast(stdout);
-    return { stopped: null, windows: [last?.short, last?.week].filter(Boolean) };
+    const last = codexLast(stdout), windows = [last?.short, last?.week].filter(Boolean);
+    const stopped = Math.max(0, ...windows.filter((w) => w.pct >= 100 && w.resets > Date.now()).map((w) => w.resets));
+    return { stopped: stopped || null, windows };
   }
   const cut = stdout.indexOf("\n"), cache = fromCache(stdout.slice(cut));
   let quota = null;

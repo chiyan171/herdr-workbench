@@ -175,6 +175,14 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "send-to-agent.js",
+    source: "overlay/mods/agent-orchestrator/send-to-agent.js",
+    mirrors: [
+      "overlay/mods/git-diff/send-to-agent.js",
+      "overlay/mods/git-panel/send-to-agent.js",
+    ],
+  },
+  {
     name: "limit-read.js",
     source: "overlay/mods/agent-usage/limit-read.js",
     mirrors: ["overlay/mods/agent-orchestrator/limit-read.js"],

@@ -10,7 +10,8 @@ export const DEFAULT_PROFILES = [
   { id: "opencode-default", name: "OpenCode", command: "opencode", args: [], env: {}, badge: "OpenCode", builtin: true },
 ];
 
-export function splitArgs(raw) {
+/** `win`: a backslash is part of a path there (C:\\tools, \\\\box\\share) and only keeps a quote from being one. */
+export function splitArgs(raw, win = /(^|[\s"'=])([A-Za-z]:\\|\\\\[\w.-]+\\)/.test(raw)) {
   const s = String(raw ?? "").trim();
   if (!s) return [];
   const out = [];
@@ -18,7 +19,7 @@ export function splitArgs(raw) {
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (esc) { cur += ch; esc = false; continue; }
-    if (ch === "\\" && quote !== "'") { esc = true; continue; }
+    if (ch === "\\" && quote !== "'" && (!win || /["']/.test(s[i + 1]))) { esc = true; continue; }
     if (quote) {
       if (ch === quote) quote = null;
       else cur += ch;

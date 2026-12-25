@@ -14,7 +14,7 @@ import {
 } from "../overlay/mods/agent-orchestrator/profiles-core.js";
 import {
   beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem,
-  extractTerminalStatus, finishInFlight, holdQueueForRestart, isTerminalReady, moveItem, normalizeQueueStore, observeTerminalStatus,
+  extractTerminalStatus, finishInFlight, holdQueueForRestart, isTerminalReady, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
   putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, setPaused, trackGoneTerminals,
 } from "../overlay/mods/agent-orchestrator/queue-core.js";
 import {
@@ -43,6 +43,10 @@ test("AO1: 150-round Launch Profile CRUD, splitArgs, env & argv invariants", () 
   assert.deepEqual(splitArgs('--model opus --system "hello world" \'single arg\''), [
     "--model", "opus", "--system", "hello world", "single arg",
   ]);
+  // On Windows a backslash is part of a path.
+  assert.deepEqual(splitArgs(String.raw`--config C:\Users\me\x.json "D:\My Dir\y" \\box\share\z C:\end\ --note "say \"hi\""`),
+    ["--config", String.raw`C:\Users\me\x.json`, String.raw`D:\My Dir\y`, String.raw`\\box\share\z`, "C:\\end\\", "--note", 'say "hi"']);
+  assert.deepEqual([splitArgs(String.raw`.\cfg\x.json`, true), splitArgs(String.raw`a\ b \\n`)], [[String.raw`.\cfg\x.json`], ["a b", String.raw`\n`]], "and elsewhere it is what a shell takes it for");
   assert.deepEqual(parseEnvText("FOO=bar\n# comment\n1INVALID=x\nAPI_MODE=fast"), {
     FOO: "bar",
     API_MODE: "fast",
@@ -150,7 +154,7 @@ test("AO2: 300-step adversarial Prompt Queue safety proof (NEVER drains on block
   clearQueue(store, addr);
   enqueueItem(store, "t99", "hello", now);
   assert.equal(queueCountsMap(store).t99.count, 1);
-  assert.equal(removeItem(store, "t99", store.byTerminal.t99.items[0].id), true);
+  assert.equal(removeItem(store, store.byTerminal.t99.items[0].id), true);
   assert.equal(queueCountsMap(store).t99, undefined);
   enqueueItem(store, "t-dead", "bye", now);
   assert.equal(trackGoneTerminals(store, new Map([["t99", {}]]), [{ name: null, layout: "ready" }], now).changed, true);
@@ -161,14 +165,14 @@ test("AO2c: an item on its way can't be changed or taken twice, and one that was
   const store = createQueueStore(), [a, b, c] = ["a", "b", "c"].map((text) => enqueueItem(store, "t1", text, 1)), entry = store.byTerminal.t1;
   const order = () => entry.items.map((x) => x.text).join("");
   assert.equal(claimItem(store, "t1", b.id, 5).text, "b");
-  assert.deepEqual([editItem(store, "t1", b.id, "B"), claimItem(store, "t1", c.id, 5), claimItem(store, "t1", b.id, 5), order()], [false, null, null, "ac"]);
+  assert.deepEqual([editItem(store, b.id, "B"), claimItem(store, "t1", c.id, 5), claimItem(store, "t1", b.id, 5), order()], [false, null, null, "ac"]);
   requeueInFlight(store, "t1");
   assert.deepEqual([order(), Object.keys(entry.items[1]).sort()], ["abc", ["createdAt", "id", "text"]]);
   claimItem(store, "t1", c.id, 5);
   finishInFlight(store, "t1", false, "no", c);
   assert.deepEqual([order(), entry.paused], ["abc", true]);
   assert.equal(claimNextItem(store, "t1"), null, "a paused queue sends nothing by itself");
-  assert.deepEqual([editItem(store, "t1", b.id, "  "), editItem(store, "t1", b.id, " B2 "), order()], [false, true, "aB2c"]);
+  assert.deepEqual([editItem(store, b.id, "  "), editItem(store, b.id, " B2 "), order()], [false, true, "aB2c"]);
   setPaused(store, "t1", false);
   observeTerminalStatus(store, "t1", { state: "live", status: "idle" }, 1000);
   entry.editing = a.id;
@@ -241,6 +245,11 @@ test("AO2d: a queue that was stopped stays stopped, and says why, whatever comes
   releaseQueueRestartHold(store, "t1", "r1", { ...same, newAddr: "t2" });
   releaseQueueRestartHold(store, "t2", "r2", same);
   assert.deepEqual([store.byTerminal.t2.paused, store.byTerminal.t2.items.length], [true, 2]);
+
+  // The queue has gone to another terminal, and a click in the old one comes after that.
+  ({ store, entry, item } = queue());
+  moveQueue(store, "t1", "t2");
+  assert.deepEqual([editItem(store, item.id, "changed"), store.byTerminal.t2.items[0].text, removeItem(store, item.id), store.byTerminal.t2.items.length], [true, "changed", true, 0]);
 
   // Undo: once, although it comes twice, with the reason, and not for another terminal. "Clear" takes what the person saw.
   ({ store, entry, item } = queue());
