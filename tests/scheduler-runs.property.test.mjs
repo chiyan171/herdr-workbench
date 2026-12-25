@@ -1498,3 +1498,71 @@ for (let i = 0; i < all.length; i += Number(size)) await new Promise((r) => proc
     assert.ok(Buffer.byteLength(all) > 900000 || kept.includes(all.trimEnd()), `${what}: it fits and is not whole`);
   }));
 });
+
+test("SR48: a task goes on with the conversation it has, whatever went wrong or was changed meanwhile, and what the person changed stays changed", { skip: NO_SH }, async (t) => {
+  const SEED = 0x5448, dir = path.join(HOME, "talk"), seen = {};
+  fs.mkdirSync(dir);
+  // Like the real ones: each resumes only what it had, Claude takes a new id once, also when nothing came of it, and Codex makes its own.
+  for (const bin of ["claude", "codex"]) fs.writeFileSync(path.join(HOME, "bin", bin), `#!/bin/sh
+cat > /dev/null; mkdir -p ids; for a; do case "$was" in --session-id) new=$a ;; --resume) old=$a ;; resume) old=next ;; esac; [ "$a" != - ] || { [ -z "$old" ] || old=$was; }; was=$a; done
+if [ -n "$old" ]; then echo "${bin} old $old" >> calls; [ -e "ids/$old" ] || { echo "No conversation $old" >&2; exit 1; }; id=$old
+else [ -n "$new" ] || new=thr_$$; echo "${bin} new $new" >> calls; [ ! -e "ids/$new" ] || { echo "$new is already in use" >&2; exit 1; }; id=$new; touch "ids/$id"; fi
+touch began; while [ -e hold ]; do sleep 0.05; done; rm -f began
+[ "$(cat how)" = well ] || { echo "API Error" >&2; exit 1; }
+echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\"}"
+`, { mode: 0o755 });
+  t.after(() => { for (const bin of ["claude", "codex"]) fs.rmSync(path.join(HOME, "bin", bin)); fs.rmSync(dir, { recursive: true, force: true }); });
+  const b = box(t);
+  await b.open();
+  await Promise.all(Array.from({ length: 14 }, async (_, n) => {
+    const { rnd, int, pick } = chance(SEED + n), id = `talk${n}`, cwd = path.join(dir, id), at = (f) => path.join(cwd, f), log = [];
+    fs.mkdirSync(path.join(cwd, "ids"), { recursive: true });
+    const max = pick([0, 0, 2]), task = { agent: pick(["claude", "codex"]), name: id, enabled: true, conv: null, turns: 0, runs: 0 };
+    await b.save("x", { id, cwd, name: id, agent: task.agent, maxTurnsPerSession: max });
+    const form = () => ({ id, cwd, name: task.name, agent: task.agent, prompt: "x", schedule: never, maxTurnsPerSession: max });
+    const changes = {
+      rename: async () => { task.name = `${id} ${int(1000)}`; await b.req("/jobs/save", form()); },
+      switch: async () => { task.enabled = !task.enabled; await b.req("/jobs/toggle", { id, enabled: task.enabled }); },
+      again: async () => { const { running, nextRuns, nextRunAt, ...all } = await b.job(id); await b.req("/jobs/save", all); }, // all of it, as it was read
+      agent: async () => { task.agent = task.agent === "claude" ? "codex" : "claude"; task.conv = null; task.turns = 0; await b.req("/jobs/save", form()); return true; },
+      reset: async () => { task.conv = null; task.turns = 0; await b.req("/jobs/reset-session", { id }); return true; },
+      choose: async () => { task.conv = `chosen_${int(1e6)}`; task.turns = 0; fs.writeFileSync(at(`ids/${task.conv}`), ""); await b.req("/jobs/save", { ...form(), sessionBindMode: "existing", sessionId: task.conv }); return true; },
+    };
+    const change = async () => { const what = pick(Object.keys(changes)); log.push(what); seen[what] = (seen[what] ?? 0) + 1; return changes[what](); };
+    for (let step = 0; step < 9; step++) {
+      for (let i = int(2); i; i--) await change();
+      const end = pick(["well", "well", "well", "fail", "stop"]), agent = task.agent;
+      if (max && task.turns >= max) { task.conv = null; task.turns = 0; }
+      const conv = task.conv;
+      fs.writeFileSync(at("how"), end); fs.writeFileSync(at("hold"), ""); for (const f of ["calls", "began"]) fs.rmSync(at(f), { force: true });
+      let over = false;
+      const run = b.req("/jobs/run", { id, wait: true }).finally(() => { over = true; });
+      await until(`seed ${SEED + n}, ${[...log, end]}: it runs`, () => fs.existsSync(at("began")) || over);
+      const [bin, how, used] = (fs.readFileSync(at("calls"), "utf8")).trim().split("\n").at(-1).split(" ");
+      log.push(`${end}(`);
+      let other = false;
+      for (let i = int(3); i; i--) other = (await change()) || other;
+      log.push(")");
+      if (end === "stop") await b.req("/jobs/stop", { id });
+      fs.rmSync(at("hold"));
+      const { status, record } = await run, what = `seed ${SEED + n}, ${log.join(" ")}`;
+      seen[end] = (seen[end] ?? 0) + 1;
+      assert.deepEqual([bin, how, conv ? used : ""], [agent, conv ? "old" : "new", conv ?? ""], `${what}: the conversation it went on with`);
+      assert.equal(status, { well: "ok", fail: "error", stop: "interrupted" }[end], `${what}: ${record?.summary}`);
+      task.runs++;
+      if (end === "well" && !other) { task.conv = used; task.turns++; }
+      const j = await b.job(id);
+      assert.deepEqual([j.name, j.enabled, j.agent, j.lastStatus, j.runCount], [task.name, task.enabled, task.agent, status, task.runs], `${what}: what was changed, and how the run ended`);
+      if (task.conv) assert.deepEqual([j.sessionId, j.sessionInitialized], [task.conv, true], `${what}: the conversation of the task`);
+    }
+    // Deleted while it runs, it does not come back with the end of the run.
+    fs.writeFileSync(at("hold"), ""); fs.rmSync(at("began"), { force: true });
+    const last = b.req("/jobs/run", { id, wait: true });
+    await until("it runs", () => fs.existsSync(at("began")));
+    await b.req("/jobs/delete", { id });
+    fs.rmSync(at("hold"));
+    await last;
+    assert.deepEqual([await b.job(id), JSON.parse(b.text("jobs.json")).jobs.some((j) => j.id === id)], [undefined, false], `seed ${SEED + n}: deleted while it ran`);
+  }));
+  assert.deepEqual(Object.keys(seen).sort(), ["again", "agent", "choose", "fail", "rename", "reset", "stop", "switch", "well"]);
+});

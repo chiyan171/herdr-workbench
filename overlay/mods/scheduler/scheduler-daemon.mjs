@@ -912,6 +912,7 @@ export async function createSchedulerDaemon({
         if (patch.sessionBindMode === "existing" && typeof patch.sessionId === "string" && patch.sessionId.trim()) {
           const trimmedSid = patch.sessionId.trim();
           patch.sessionId = trimmedSid;
+          if (existing?.sessionId !== trimmedSid) patch.turnsInSession = 0; // or the limit of turns drops the chosen one at once
           // Preserve sessionInitialized=false if keeping an uninitialized pre-allocated UUID! Picked in the list, it is there.
           patch.sessionInitialized = existing?.sessionBindMode === "existing" && existing.sessionId === trimmedSid
             ? Boolean(existing.sessionInitialized)
