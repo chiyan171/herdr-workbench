@@ -958,6 +958,25 @@ test("Snapshot on Windows: PowerShell reads the same, and leaves the index alone
   assert.equal(await snapshot(r.main, null), r.git(r.main, "rev-parse", "HEAD"), "nothing else to keep");
 });
 
+for (const windows of [false, true]) test(`Snapshot${windows ? " on Windows" : ""}: it has a change made in the same second as the last add, and runs no hook`, { skip: windows ? !PWSH && "no pwsh here" : POSIX.skip }, async () => {
+  const { snapshot } = await import("../overlay/mods/agent-orchestrator/snapshot.js");
+  const r = await repo(), { exec } = W, hook = path.join(r.main, ".git/hooks/post-index-change"), ran = path.join(r.main, ".git/hook-ran"), one = path.join(r.main, "one.txt");
+  if (windows) { W.platform = "windows"; W.exec = (_cmd, args, opts) => exec("pwsh", args, opts); }
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  const got = [];
+  for (let i = 0; i < 3; i++) {
+    fs.rmSync(hook, { force: true });
+    await new Promise((done) => setTimeout(done, 1010 - Date.now() % 1000)); // a second begins
+    fs.writeFileSync(one, "aaaa");
+    r.git(r.main, "add", "one.txt");
+    fs.writeFileSync(one, "bbbb");
+    fs.writeFileSync(hook, `#!/bin/sh\ntouch "${ran}"\n`, { mode: 0o755 });
+    await new Promise((done) => setTimeout(done, 1010 - Date.now() % 1000)); // the copy of the index is newer than both
+    got.push(r.git(r.main, "show", `${await snapshot(r.main, null)}:one.txt`));
+  }
+  assert.deepEqual([got, fs.existsSync(ran)], [Array(3).fill("bbbb"), false]);
+});
+
 test("Worktree: a clean-up asked for on this computer never runs on the machine whose space is on the screen", async () => {
   W.spaces = [{ id: "far", active: true, folder: "/srv/far", machine: "box", tabs: [] }];
   const real = W.exec, away = [];
