@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { computer, env, files, kept, offered, plan, posix, press, repo, run, takeBack, tell, tmp, turn } from "./turns-repo.mjs";
+import { ahead, ask, computer, DAY, env, files, kept, offered, plan, posix, press, repo, run, takeBack, tell, tmp, turn } from "./turns-repo.mjs";
 
 const lines = (edit = {}, n = 30) => Array.from({ length: n }, (_, i) => edit[i] ?? `line ${i}`).join("\n") + "\n";
 const all = process.env.TURN_STEPS === "all";
@@ -13,23 +13,30 @@ const all = process.env.TURN_STEPS === "all";
 // ---- stopped, or disturbed, at any step
 
 // Loaded before turns.mjs: counts each call that changes the disk or starts Git from the moment the record of the taking back is written, or
-// AT_ONCE, and at number STEP does what DO says. `kill`: as `kill -9`. `full`: from there on there is no room. `late`: a long time has gone by. Anything else is code.
+// AT_ONCE, and at number STEP does what DO says. `kill`: as `kill -9`. `full`: from there on there is no room. `late`: a long time has gone by.
+// `hang`: from there on no Git that writes a record ends before its time is over, but the first one has done its work. Anything else is code.
 const AT_STEP = `data:text/javascript,${encodeURIComponent(`
 import fs from "node:fs"; import cp from "node:child_process"; import { syncBuiltinESMExports } from "node:module";
 const real = { ...fs }, now = Date.now, { STEP, DO, STEPS, FOLDER } = process.env;
-let n = 0, on = Boolean(process.env.AT_ONCE), full = false;
+let n = 0, on = Boolean(process.env.AT_ONCE), full = false, hang = 0;
 const step = (name, a) => {
   if (!on) return;
   if (++n === Number(STEP)) {
-    if (DO === "kill") process.kill(process.pid, "SIGKILL"); else if (DO === "full") full = true; else if (DO === "late") Date.now = () => now() + 90000;
+    if (DO === "kill") process.kill(process.pid, "SIGKILL"); else if (DO === "full") full = true; else if (DO === "late") Date.now = () => now() + 90000; else if (DO === "hang") hang = 1;
     else new Function("fs", "root", DO)(real, FOLDER);
   }
   if (full && name === "copyFileSync") real.writeFileSync(a[1], "", { flag: "wx" }); // the disk is full after it was made
   if (full && !["renameSync", "rmSync", "rmdirSync"].includes(name)) throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
 };
 for (const name of ["renameSync", "linkSync", "symlinkSync", "rmSync", "rmdirSync", "mkdirSync", "copyFileSync", "chmodSync", "writeFileSync"]) fs[name] = (...a) => { step(name, a); return real[name](...a); };
-const { spawn } = cp;
-cp.spawn = (cmd, args, o) => { step("git"); if (args.includes("update-ref") && args.some((a) => /^refs\\/turns/.test(a))) on = true; return spawn(cmd, args, o); };
+const { spawn, spawnSync } = cp;
+cp.spawn = (cmd, args, o) => {
+  const record = args.includes("update-ref") && args.some((a) => /^refs\\/turns/.test(a));
+  step("git"); if (record) on = true;
+  if (!hang || !record) return spawn(cmd, args, o);
+  if (hang++ === 1) spawnSync(cmd, args, o);
+  return spawn("sleep", ["20"], { ...o, timeout: 50 });
+};
 syncBuiltinESMExports();
 process.on("exit", () => { if (STEPS) real.writeFileSync(STEPS, String(n)); });
 `)}`;
@@ -49,11 +56,11 @@ async function scene(undo) {
   assert.equal(p.files.length, 7);
   let copies = 0;
   const copy = () => { const root = `${r.root}-${++copies}`; execFileSync("cp", ["-Rp", r.root, root]); return repo({}, { dir: root }); };
-  const back = (c, o = {}) => tell("back", { root: c.root, id, agents: [], sure: p.sure }, { load: [AT_STEP], more: { FOLDER: c.root, ...o } });
+  const back = (c, o = {}, load = []) => tell("back", { root: c.root, id, agents: [], sure: p.sure }, { load: [AT_STEP, ...load], more: { FOLDER: c.root, ...o } });
   const counted = copy(), log = `${r.root}.steps`;
   assert.equal((await back(counted, { STEPS: log })).files, 7);
   assert.ok(Number(fs.readFileSync(log, "utf8")) > 25);
-  return { r, id, before, after: files(r), names: p.files.map((f) => f.path), copy, back, steps: Number(fs.readFileSync(log, "utf8")) };
+  return { r, id, sure: p.sure, before, after: files(r), names: p.files.map((f) => f.path), copy, back, steps: Number(fs.readFileSync(log, "utf8")) };
 }
 const steps = (s) => Array.from({ length: s.steps }, (_, i) => i + 1);
 async function lanes(list, work) {
@@ -91,6 +98,56 @@ test("TS1: killed at any step, the list says what was done, no file is half or m
   }
 });
 
+test("TS1e: when Git writes a record and is cut off, at any step, or fails while a killed one is put right, the list says what was done or that nobody knows", { ...posix, timeout: 900000 }, async () => {
+  const s = await scene(), bin = path.join(tmp, "one-git-fails"), real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nfor a; do [ "$a" = "$NO" ] && { echo 'fatal: No space left on device' >&2; exit 128; }; done\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  const work = [...steps(s).filter((i) => all || i % 5 === 1).map((i) => [i, "hang", 1]), ...steps(s).filter((i) => all || i % 4 === 2).map((i) => [i, "kill"])];
+  // The first record is written before the first step that is counted.
+  await lanes([[0, "hang", 1], ...work], async ([step, what]) => {
+    const c = s.copy(), b = await s.back(c, { STEP: String(step || 1), DO: what, ...(step ? {} : { AT_ONCE: "1" }) });
+    if (what === "hang") { if (b.error) assert.deepEqual(files(c), s.after, `${b.error}, but it did`); } else {
+      const no = ["write-tree", "update-index", "hash-object", "update-ref", "diff-tree"][step % 5], { turns } = await tell("list", { cwd: c.root }, { more: { PATH: `${bin}:${env.PATH}`, NO: no } }), now = files(c);
+      const top = turns?.[0], done = s.names.filter((n) => now[n] !== s.after[n]).length;
+      if (top?.kind === "back") assert.ok(top.stuck || (!top.begun && top.files === done), `without ${no} it says ${JSON.stringify([top.files, top.begun, top.stuck])}, and ${done} files were done`);
+    }
+    await consistent(s, c);
+    fs.rmSync(c.root, { recursive: true });
+  });
+});
+
+test("TS1f: when a killed one is found by the cleaning of old turns only, no file goes with it", { ...posix, timeout: 900000 }, async () => {
+  const s = await scene();
+  await lanes(steps(s).filter((i) => all || i % 6 === 3), async (step) => {
+    const c = s.copy();
+    await s.back(c, { STEP: String(step), DO: "kill" });
+    for (const ms of [7 * DAY + 60000, 8 * DAY + 120000]) await ask("trim", { root: c.root, store: c.store(), base: c.root }, { load: [ahead(ms)] });
+    const now = files(c);
+    for (const n of s.names) assert.ok(now[n] === s.after[n] || now[n] === s.before[n], `${n} is ${now[n]}, not ${s.after[n]} or ${s.before[n]}`);
+    fs.rmSync(c.root, { recursive: true });
+  });
+});
+
+test("TS1g: killed after any file, with half a letter written later into one that Git has to read, all files are there and the next taking back goes on", { ...posix, timeout: 900000 }, async () => {
+  const wide = (text) => Buffer.from(`\ufeff${text}`, "utf16le"), names = ["a.txt", "b", "c.txt", "d", "e.txt"], r = repo({ ".gitattributes": "*.txt working-tree-encoding=UTF-16LE-BOM text\n" });
+  const put = (name, text) => fs.writeFileSync(r.at(name), name.endsWith(".txt") ? wide(text) : text), half = Buffer.from([0x41]);
+  for (const name of names) put(name, "was\n");
+  r.git("add", "-A"); r.git("commit", "-qm", "x");
+  const { id } = await turn(r, () => names.forEach((name) => put(name, "was\nagent\n"))), { sure } = await plan(r, id);
+  const kill = `data:text/javascript,${encodeURIComponent('import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const { renameSync } = fs; let n = 0; fs.renameSync = (a, b) => { renameSync(a, b); if (/\\/back\\/[^/]+\\/old\\//.test(b) && ++n === Number(process.env.AT)) process.kill(process.pid, "SIGKILL"); }; syncBuiltinESMExports();')}`;
+  await lanes([1, 2, 3, 4, 5], async (at) => {
+    const root = `${r.root}-half${at}`; execFileSync("cp", ["-Rp", r.root, root]);
+    const c = repo({}, { dir: root }), open = names.filter((n) => n.endsWith(".txt")).map((n) => fs.openSync(c.at(n), "a"));
+    await tell("back", { root, id, agents: [], sure }, { load: [kill], more: { AT: String(at) } });
+    for (const f of open) { fs.writeSync(f, half); fs.closeSync(f); }
+    const rows = await kept(c);
+    assert.deepEqual(rows.map((x) => x.stuck ?? null), rows.map(() => null));
+    for (const name of names) { const is = fs.readFileSync(c.at(name)).toString("latin1"), can = ["was\n", "was\nagent\n"].flatMap((t) => { const b = Buffer.from(name.endsWith(".txt") ? wide(t) : t); return [b.toString("latin1"), Buffer.concat([b, half]).toString("latin1")]; }); assert.ok(can.includes(is), `${name}: ${JSON.stringify(is)}`); }
+    if (names.every((n) => !n.endsWith(".txt") || !fs.readFileSync(c.at(n)).subarray(-1).equals(half))) await ask("plan", { root, id, agents: [] });
+    fs.rmSync(root, { recursive: true });
+  });
+});
+
 // The holder of the lock stood still at a step, in a computer that slept. Another computer took the lock over, finished its record, and then the first goes on.
 test("TS1c: one that wakes up after another computer went on in its place changes nothing more, but for the one step it stood at", { ...posix, timeout: 900000 }, async (t) => {
   const s = await scene(), engine = new URL("../overlay/mods/git-diff/turns.mjs", import.meta.url).pathname;
@@ -105,6 +162,20 @@ test("TS1c: one that wakes up after another computer went on in its place change
     fs.rmSync(c.root, { recursive: true });
   });
   t.diagnostic(`stopped at ${n} of ${s.steps} steps`);
+});
+
+test("TS1d: while one computer takes back, another one that asks for it at any step is told to wait, and all is done once", { ...posix, timeout: 900000 }, async () => {
+  const engine = new URL("../overlay/mods/git-diff/turns.mjs", import.meta.url).pathname;
+  for (const s of [await scene(), await scene(true)]) {
+    const ask = `const cp = process.getBuiltinModule("child_process"); fs.writeFileSync(root + ".said", cp.spawnSync(process.execPath, [${JSON.stringify(engine)}, "back", JSON.stringify({ root, id: ${JSON.stringify(s.id)}, agents: [], sure: ${JSON.stringify(s.sure)} })], { env: { ...process.env, STEP: "", DO: "", STEPS: "" }, encoding: "utf8" }).stdout);`;
+    await lanes(steps(s).filter((i) => all || i % 8 === 4), async (step) => {
+      const c = s.copy(), b = await s.back(c, { STEP: String(step), DO: ask }, [computer("other")]);
+      assert.match(JSON.parse(fs.readFileSync(`${c.root}.said`, "utf8")).error ?? "it did it too", /正在撤回或恢复/);
+      assert.deepEqual([b.files, b.left, files(c)], [s.names.length, [], s.before]);
+      await consistent(s, c);
+      fs.rmSync(c.root, { recursive: true });
+    });
+  }
 });
 
 test("TS2: with a full disk or no time left from any step on, it says what it did not do, and the rest can be put back or gone on with", { ...posix, timeout: 900000 }, async () => {
