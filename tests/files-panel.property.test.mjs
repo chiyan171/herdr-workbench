@@ -357,3 +357,25 @@ test("FPN11: a file that only another program opens is brought here first when i
     f.close();
   }
 });
+
+test("FPN13: however often the panel warms the documents up, it does so once at a time, and again once that is over", async () => {
+  const real = globalThis.fetch;
+  world("/w"); const f = start(), at = `${W.app}/data/docview`; fs.mkdirSync(at, { recursive: true });
+  // The panel warms up by itself as well: that is over first.
+  draw(f); await settle(); for (let i = 0; f._prewarmBusy && i < 500; i++) await sleep(10);
+  fs.writeFileSync(`${at}/daemon.json`, JSON.stringify({ v: 1, port: 4001, token: "t" }));
+  try {
+    for (let seed = 1; seed <= 100; seed++) {
+      const g = rnd(seed), waiting = [];
+      let sent = 0, calls = 0, over = true;
+      globalThis.fetch = (u) => new Promise((ok) => { sent += String(u).endsWith("/prewarm"); waiting.push(Object.assign(() => ok(g.int(5) || String(u).endsWith("/health") ? { ok: true, status: 200, json: async () => ({}) } : { ok: false, status: 500, json: async () => ({}) }), { url: u })); });
+      for (let step = 0; step < 12; step++) {
+        if (g.int(2)) { const was = over; over = false; calls += was; f.prewarmDocview({ ...cx, sleep: () => new Promise(() => {}), spawn: () => {} }, "/w", [["a.pdf", 2, 0, 9]], null).then(() => { if (was) over = true; }); }
+        else waiting.shift()?.();
+        await sleep(0); assert.ok(waiting.length <= 1, `seed ${seed}, step ${step}: ${waiting.map((w) => w.url)} at once`);
+      }
+      for (let i = 0; !over && i < 500; i++) { waiting.shift()?.(); await sleep(1); }
+      assert.equal(sent, calls, `seed ${seed}: sent for each time that began`);
+    }
+  } finally { globalThis.fetch = real; f.close(); }
+});

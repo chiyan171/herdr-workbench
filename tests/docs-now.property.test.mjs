@@ -381,15 +381,15 @@ test("DN12: whatever happens to the files, here and on the box, the pane soon sh
     did.push("open"); await settled();
     e.selectDocViewSheet(e.doc(), e.doc().dv.preview.sheets.findIndex((s) => s.name === "Main"), cx);
     for (let step = 0; step < 9; step++) {
-      const d = g.pick(docs);
+      const d = g.pick(docs), was = front, there = now[front.file];
       did.push(g.pick([
         () => { write(d); return `${path.basename(d.file)} ${save(d)}`; },
         () => { write(front); return `the front one ${save(front)}`; },
         () => { now[front.file] = null; fs.rmSync(front.file, { force: true }); return "the front one removed"; },
         () => { front = d; e.load({ path: d.file, on: d.on }, cx); return `to ${path.basename(d.file)}`; },
       ])());
-      // A sheet that is gone from the file, or a file opened anew, begins at its first: the test goes to Main itself.
-      for (const end = Date.now() + 6000; Date.now() < end; await sleep(15)) { e.poll(cx); const p = e.doc().dv?.preview; if (p?.state === "ready" && wants() && p.sheets[p.sheet]?.name !== "Main" && Object.values(now[front.file]).includes(shown(e.doc()))) e.selectDocViewSheet(e.doc(), p.sheets.findIndex((s) => s.name === "Main"), cx); if ((p?.state === "error" ? null : shown(e.doc())) === wants() && p?.state !== "loading") break; }
+      // A file opened anew, or back after it was gone, may begin at its first sheet: the test goes to Main itself. After a mere change the pane stays on Main.
+      if (front !== was || !there) for (const end = Date.now() + 6000; Date.now() < end; await sleep(15)) { e.poll(cx); const p = e.doc().dv?.preview; if (p?.state === "ready" && wants() && p.sheets[p.sheet]?.name !== "Main" && Object.values(now[front.file]).includes(shown(e.doc()))) e.selectDocViewSheet(e.doc(), p.sheets.findIndex((s) => s.name === "Main"), cx); if ((p?.state === "error" ? null : shown(e.doc())) === wants() && p?.state !== "loading") break; }
       await settled();
     }
     panes.splice(panes.indexOf(e), 1); await e.close();

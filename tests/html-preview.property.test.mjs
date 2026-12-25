@@ -296,15 +296,14 @@ test("HP11: a request in any pieces, whole or damaged, gets its answer; old page
   // A crash at any write: what is on disk then is the old state, the new one, or none.
   const real = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync }, { default: net } = await import("node:net"), listen = net.Server.prototype.listen, open = [];
   net.Server.prototype.listen = function (...a) { open.push(this); return listen.apply(this, a); };
-  for (let at = 0; at < 4; at++) for (const old of [null, JSON.stringify({ port: 1, token: "old" })]) {
+  try { for (let at = 0; at < 4; at++) for (const old of [null, JSON.stringify({ port: 1, token: "old" })]) {
     fs.rmSync(stateFile, { force: true }); if (old) real.writeFileSync(stateFile, old);
     let n = 0, d = null, left;
     fs.writeFileSync = (p, data, o) => { if (String(p).startsWith(stateFile) && n++ === at) { real.writeFileSync(p, String(data).slice(0, 9), o); throw new Error("the power went"); } return real.writeFileSync(p, data, o); };
     fs.renameSync = (a, b) => { if (String(b) === stateFile && n++ === at) throw new Error("the power went"); return real.renameSync(a, b); };
     try { d = await createHtmlDaemon({ stateFile, idleMs: 60000 }); } catch (e) { assert.match(e.message, /power went/); } finally { Object.assign(fs, real); left = fs.existsSync(stateFile) ? fs.readFileSync(stateFile, "utf8") : null; d?.close(); }
     assert.ok(left === old || (() => { try { return JSON.parse(left).port > 1; } catch { return false; } })(), `a crash at write ${at} leaves ${JSON.stringify(left)}`);
-  }
-  net.Server.prototype.listen = listen; for (const s of open) s.close();
+  } } finally { net.Server.prototype.listen = listen; for (const s of open) s.close(); }
   const daemon = await createHtmlDaemon({ stateFile, idleMs: 60000 }), [host, port] = daemon.host.split(":");
   const send = (parts) => new Promise((done) => {
     const req = http.request({ host, port, path: "/browse", method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": daemon.token } }, async (res) => { let t = ""; res.setEncoding("utf8"); for await (const c of res) t += c; done({ status: res.statusCode, ...JSON.parse(t) }); });

@@ -348,13 +348,13 @@ test("FR11: whoever opened the file and whatever is typed, saved, undone, change
   let restarts = 0, loaded = 0, large = 0;
   // One press of a link opens it once: the next seed's is a second later.
   const clock = Date.now; Date.now = () => clock() + W.later; W.later = 0;
-  for (let seed = 1; seed <= 10; seed++) {
+  for (let seed = 1; seed <= 12; seed++) {
     const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], did = [], say = () => `seed ${seed}: ${did.join("; ")}`; W.later += 1000;
     const some = () => Array.from({ length: 1 + int(6) }, () => pick(["one", "två", "中文", "😀", "", "\t}", "\\"]) + pick(["\n", "\r\n", " "])).join("");
-    const on = pick([null, null, "box"]), big = int(5) === 0; if (big) large++;
+    const on = pick([null, null, "box"]), big = seed % 3 === 0; if (big) large++;
     space(on);
     // Up to the 400,000 characters that can be changed here.
-    for (const n of ["a.js", "b.js"]) { const line = pick(["这是一行中文\n", "😀\n", "some line\n"]); W.files.set(at(`/w/${n}`, on), big ? line.repeat((390000 - int(150000)) / line.length) : TEXT + some()); }
+    for (const n of ["a.js", "b.js"]) { const line = big ? pick(["这是一行很长很长的中文文字\n", "这是一行很长很长的中文文字\n", "😀\n"]) : ""; W.files.set(at(`/w/${n}`, on), big ? line.repeat((395000 - int(9000)) / line.length) : TEXT + some()); }
     const who = pick(Object.keys(openers)); did.push(who);
     openers[who].go(on); await settle();
     const { props, name } = made(); let e = await start(props, name);
