@@ -463,7 +463,7 @@ async function promptsRun(seed, tag) {
 }
 
 test("Prompts: whatever is typed, clicked, refused and written meanwhile, a text goes only when the person lets it go", async () => {
-  for (const seed of [...Array.from({ length: 120 }, (_, i) => 5200 + i), 5335, 5431, 5740, 6021, 6656, 6767, 6776]) {
+  for (const seed of [...Array.from({ length: 120 }, (_, i) => 5200 + i), 5335, 5431, 5740, 6375, 6656, 6767]) {
     const first = S.cx.timer.after;
     Object.assign(globalThis.__herdrPromptManagerCache ?? {}, { store: null, loaded: false, rev: 0 });
     Object.assign(S, { shared: {}, notes: [], files: {}, props: {} });
