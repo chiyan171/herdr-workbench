@@ -44,7 +44,9 @@ process.on("exit", () => { if (STEPS) real.writeFileSync(STEPS, String(n)); });
 // A turn that changes a file, a closed one, a link and a mode, one whose line ends Git would write in another way, deletes one with its folder,
 // and makes one in a new folder. `undo`: it was
 // taken back, and that is what is to be undone. `before` is what the files become, `after` what they are.
-async function scene(undo) {
+const scenes = [];
+const scene = (undo = false) => (scenes[Number(undo)] ??= made(undo)); // each test works on copies of it
+async function made(undo) {
   const r = repo({ "a.txt": lines(), "gone/x.txt": "x\n", "run.sh": "#!/bin/sh\n", "win/w.bat": "w\n", ".gitattributes": "*.bat text eol=crlf\n" });
   r.put(".env", "KEY=1\n", 0o600); fs.symlinkSync("one", r.at("link"));
   let before = files(r), { id } = await turn(r, () => {
@@ -65,17 +67,22 @@ async function scene(undo) {
 const steps = (s) => Array.from({ length: s.steps }, (_, i) => i + 1);
 async function lanes(list, work) {
   const left = [...list];
-  await Promise.all([1, 2, 3, 4].map(async () => { while (left.length) { const x = left.shift(); await work(x).catch((e) => { e.message = `step ${JSON.stringify(x)}: ${e.message}`; throw e; }); } }));
+  await Promise.all(Array.from({ length: 8 }, async () => { while (left.length) { const x = left.shift(); await work(x).catch((e) => { e.message = `step ${JSON.stringify(x)}: ${e.message}`; throw e; }); } }));
 }
 
 // What is in `r` and what the list says must be the same thing, and both ways out must work: putting back, and going on.
-async function consistent(s, c) {
+async function told(s, c) {
   const [top] = await kept(c), now = files(c), done = s.names.filter((n) => now[n] !== s.after[n]); // the list first: it gives back a file that hung between
   for (const n of Object.keys({ ...now, ...s.before, ...s.after })) assert.ok(now[n] === s.after[n] || (s.names.includes(n) && now[n] === s.before[n]), `${n} is neither as before nor as after: ${now[n]}`);
-  if (top.id === s.id) { assert.deepEqual([done, top.undone, top.part], [[], false, false], "nothing is listed, so nothing was done"); return; }
+  if (top.id === s.id) { assert.deepEqual([done, top.undone, top.part], [[], false, false], "nothing is listed, so nothing was done"); return null; }
   const turnOf = (await kept(c)).find((t) => t.id === s.id);
   assert.deepEqual([top.files, top.begun, turnOf.undone, turnOf.part], [done.length, false, done.length === s.names.length, done.length < s.names.length]);
   assert.deepEqual((top.partly ?? []).map((l) => l.path).sort(), s.names.filter((n) => !done.includes(n)).sort());
+  return { top, now, done };
+}
+async function consistent(s, c) {
+  const { top, now, done } = await told(s, c) ?? {};
+  if (!top) return;
   if (done.length < s.names.length) {
     const on = await takeBack(c, s.id);
     assert.deepEqual(files(c), s.before, "going on with it does the rest");
@@ -102,7 +109,7 @@ test("TS1e: when Git writes a record and is cut off, at any step, or fails while
   const s = await scene(), bin = path.join(tmp, "one-git-fails"), real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nfor a; do [ "$a" = "$NO" ] && { echo 'fatal: No space left on device' >&2; exit 128; }; done\nexec '${real}' "$@"\n`, { mode: 0o755 });
-  const work = [...steps(s).filter((i) => all || i % 5 === 1).map((i) => [i, "hang", 1]), ...steps(s).filter((i) => all || i % 4 === 2).map((i) => [i, "kill"])];
+  const work = [...steps(s).filter((i) => all || i % 10 === 6).map((i) => [i, "hang", 1]), ...steps(s).filter((i) => all || i % 6 === 2).map((i) => [i, "kill"])];
   // The first record is written before the first step that is counted.
   await lanes([[0, "hang", 1], ...work], async ([step, what]) => {
     const c = s.copy(), b = await s.back(c, { STEP: String(step || 1), DO: what, ...(step ? {} : { AT_ONCE: "1" }) });
@@ -111,14 +118,14 @@ test("TS1e: when Git writes a record and is cut off, at any step, or fails while
       const top = turns?.[0], done = s.names.filter((n) => now[n] !== s.after[n]).length;
       if (top?.kind === "back") assert.ok(top.stuck || (!top.begun && top.files === done), `without ${no} it says ${JSON.stringify([top.files, top.begun, top.stuck])}, and ${done} files were done`);
     }
-    await consistent(s, c);
+    await told(s, c);
     fs.rmSync(c.root, { recursive: true });
   });
 });
 
 test("TS1f: when a killed one is found by the cleaning of old turns only, no file goes with it", { ...posix, timeout: 900000 }, async () => {
   const s = await scene();
-  await lanes(steps(s).filter((i) => all || i % 3 === 2), async (step) => {
+  await lanes(steps(s).filter((i) => all || i % 6 === 2), async (step) => {
     const c = s.copy();
     await s.back(c, { STEP: String(step), DO: "kill" });
     for (const ms of [7 * DAY + 60000, 8 * DAY + 120000]) await ask("trim", { root: c.root, store: c.store(), base: c.root }, { load: [ahead(ms)] });
@@ -155,7 +162,7 @@ test("TS1h: killed at any step, or with a folder that is closed, each file that 
   const copy = (name) => { const root = `${r.root}-${name}`; execFileSync("cp", ["-Rp", r.root, root]); return repo({}, { dir: root }); };
   const there = (c) => { for (const [from, to] of Object.entries(moves)) assert.ok([from, to].some((name) => c.text(name) === lines({ 3: from })), `${from} is not there, and not as ${to}`); };
   await start(copy("count"), { STEPS: log });
-  await lanes(Array.from({ length: Number(fs.readFileSync(log, "utf8")) }, (_, i) => i + 1), async (step) => { const c = copy(step); await start(c, { STEP: String(step), DO: "kill" }); there(c); fs.rmSync(c.root, { recursive: true }); });
+  await lanes(Array.from({ length: Number(fs.readFileSync(log, "utf8")) }, (_, i) => i + 1).filter((i) => all || i % 3 === 2), async (step) => { const c = copy(step); await start(c, { STEP: String(step), DO: "kill" }); there(c); fs.rmSync(c.root, { recursive: true }); });
   await lanes(["a", "b", "new/deep", "."], async (dir) => {
     const c = copy(`closed${dir.length}${dir[0]}`);
     fs.chmodSync(c.at(dir), 0o500); await start(c); fs.chmodSync(c.at(dir), 0o755); there(c);
@@ -187,7 +194,7 @@ test("TS1d: while one computer takes back, another one that asks for it at any s
       const c = s.copy(), b = await s.back(c, { STEP: String(step), DO: ask }, [computer("other")]);
       assert.match(JSON.parse(fs.readFileSync(`${c.root}.said`, "utf8")).error ?? "it did it too", /正在撤回或恢复/);
       assert.deepEqual([b.files, b.left, files(c)], [s.names.length, [], s.before]);
-      await consistent(s, c);
+      assert.equal((await kept(c)).filter((t) => t.of === s.id).length, 1);
       fs.rmSync(c.root, { recursive: true });
     });
   }

@@ -402,8 +402,8 @@ async function end({ root, id, late, gone }) {
       if ((st?.size !== size || st?.mtimeMs !== time) && !left.some((l) => l.path === show(name))) left.push({ path: show(name), why: "hidden", changed: true });
     }
     if (any) {
-      const told = left.filter((l) => l.changed !== false);
-      const meta = { kind: "turn", to, ...sum, ...few("left", told), sizes: files.flatMap(({ name }) => (sizes.has(name) ? [[name, sizes.get(name)]] : [])), ...(late && { late: true }), ...(took && { took }),
+      const told = left.filter((l) => l.changed !== false), made = await filters(snap.run, files);
+      const meta = { kind: "turn", to, ...sum, ...few("left", told), sizes: files.flatMap(({ name }) => (sizes.has(name) ? [[name, sizes.get(name)]] : [])), ...(made.length && { filters: made }), ...(late && { late: true }), ...(took && { took }),
         ...(was.meta.head !== repo.head && { moved: true }), ...(was.meta.branch !== repo.branch && { switched: true }) };
       // Adopted for as long as there is time: without it the turn is whole until a `git gc`.
       await Promise.all([close(snap.tree, meta), adopt(repo, was.tree, snap.tree).catch(() => {})]);
@@ -466,7 +466,7 @@ async function turns({ cwd }) {
   // What was done last with a turn, or with a taking back, and is not itself undone. It counts for all of it, or for a part.
   const stands = (r) => all.find((b) => b.kind === "back" && b.of === r.id && !undone(b)), undone = (r) => { const b = stands(r); return Boolean(b) && !b.partly && !b.begun; };
   return { root: repo.root, store: repo.store, turns: all.filter((r, i) => i < KEEP && ["turn", "back", "damaged"].includes(r.kind) && !tooOld(r)).map((r) => {
-    const { marks, dirs, sizes, saw, from, ...shown } = r, b = stands(r);
+    const { marks, dirs, sizes, filters, saw, from, ...shown } = r, b = stands(r);
     // `news`: written since it was undone, into a file that a program still had open.
     return { ...shown, begun: Boolean(r.begun) && now, undone: undone(r), part: Boolean(b) && !undone(r), news: Boolean(b?.saw) && b.saw !== r.end, beside: beside(r, all) };
   }) };
@@ -517,7 +517,7 @@ async function without({ id, agents }, repo) {
   const first = await read(repo, last.parent), living = await agentsIn(repo, agents), refused = refusal(repo, turn, all, agents, living);
   const was = new Map((await changes(repo, last.tree, first.tree)).map((f) => [f.name, f])), now = await snapshot(repo);
   const there = new Map(list((await now.run(["ls-files", "-s", "-z"])).out).map((line) => { const tab = line.indexOf("\t"); return [line.slice(tab + 1), line.slice(0, line.lastIndexOf(" ", tab))]; }));
-  const names = folded(MAC || WIN ? [...there.keys()] : []), away = new Set(now.left.map(([name]) => name)), [filters, index] = await filtered(repo, now, [...was.values()]);
+  const names = folded(MAC || WIN ? [...there.keys()] : []), away = new Set(now.left.map(([name]) => name)), [filters, index] = await filtered(repo, now, [...was.values()], turn.filters);
   const why = new Map(), kept = new Set(), from = new Map(), goes = new Map(), put = [], both = [], changed = `${turn.kind === "back" ? "那" : "这一轮"}之后又改过同样的地方`;
   // Whether something that does not go itself is where `name` has to be made, and what is there in place of a folder of it.
   const wall = (name) => above(name).map((dir) => dir.slice(0, -1)).find((dir) => look(repo, dir)?.isDirectory() === false && !twin(repo, goes, dir));
@@ -564,16 +564,19 @@ async function without({ id, agents }, repo) {
   return { repo, all, turn, first, last, now, index, mine, target, put, files, was, living, refused, blocked: named([...why]), rest: named([...why].filter(([name]) => !kept.has(name))), stop: Boolean(refused) || (why.size > 0 && !(turn.kind === "back" && files.length)), sure: `${mine}:${target}` };
 }
 
-// The files that a filter makes, such as Git LFS, now or with the .gitattributes of then, and an index with the files as they were then.
-async function filtered(repo, now, files) {
-  const index = { GIT_INDEX_FILE: path.join(repo.desk, "then") }, all = new Map();
+// The files that a filter makes, such as Git LFS, each with its name.
+async function filters(run, files, at = [], index) {
+  const fields = list((await run(["check-attr", ...at, "-z", "--stdin", "filter"], lines(files.map((f) => f.name)), [0], index)).out), all = [];
+  for (let i = 0; i + 2 < fields.length; i += 3) if (!["unspecified", "unset"].includes(fields[i + 2])) all.push([fields[i], fields[i + 2]]);
+  return all;
+}
+
+// Those now, with the .gitattributes of then, or when the turn was recorded: `known`. And an index with the files as they were then.
+async function filtered(repo, now, files, known = []) {
+  const index = { GIT_INDEX_FILE: path.join(repo.desk, "then") };
   fs.copyFileSync(now.index, index.GIT_INDEX_FILE);
   await now.run(["update-index", "-z", "--index-info"], entries(repo, files.map((f) => [f.name, f.nextMode, f.next])), [0], index);
-  for (const at of [[], ["--cached"]]) {
-    const fields = list((await now.run(["check-attr", ...at, "-z", "--stdin", "filter"], lines(files.map((f) => f.name)), [0], index)).out);
-    for (let i = 0; i + 2 < fields.length; i += 3) if (!["unspecified", "unset"].includes(fields[i + 2])) all.set(fields[i], fields[i + 2]);
-  }
-  return [all, index];
+  return [new Map([...known, ...await filters(now.run, files, [], index), ...await filters(now.run, files, ["--cached"], index)]), index];
 }
 
 // Makes what the files are to hold in `dir`/new, before any of them is touched.
@@ -639,7 +642,7 @@ function tags(repo, files) {
   return all;
 }
 
-const answer = (w) => { const { marks, dirs, sizes, ...turn } = w.turn; return { refused: w.refused, blocked: w.blocked, stop: w.stop, ...total(w.files), files: said(w.files), sure: w.sure, turn }; };
+const answer = (w) => { const { marks, dirs, sizes, filters, ...turn } = w.turn; return { refused: w.refused, blocked: w.blocked, stop: w.stop, ...total(w.files), files: said(w.files), sure: w.sure, turn }; };
 async function plan(o) {
   const w = await without(o, await find(o.root)), { repo, files } = w;
   if (w.stop || !files.length) return answer(w);

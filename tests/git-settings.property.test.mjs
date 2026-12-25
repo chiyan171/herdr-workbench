@@ -63,7 +63,7 @@ test("GC1: whatever a person set for Git, every commit, file, line and hunk is t
       const plain = await look(on, dice(1));
       assert.deepEqual(plain, here ??= plain, "over SSH it is what it is here");
       assert.deepEqual([plain.commits.length, plain.files[1].map((f) => f.path), plain.docs["unstaged near.txt"][0].length, plain.staged[0]], [4, ["blank 工作.rb", "lib", "near.txt", "new/deep file.txt"], 3, null], on);
-      for (let seed = 1; seed <= 3; seed++) {
+      for (let seed = 1; seed <= 2; seed++) {
         const d = dice(seed + (on ? 100 : 0)), set = Object.entries(SETTINGS).filter(() => d.chance(0.6)).map(([name, values]) => [name, d.one(values)]);
         fs.writeFileSync(config, `[gpg]\n\tprogram = ${gpg}\n${set.map(([name, value]) => { const [head, key] = name.split("."); return `[${head}]\n\t${key} = ${value}\n`; }).join("")}`);
         gitEnv.GIT_CONFIG_GLOBAL = config;

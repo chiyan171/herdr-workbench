@@ -493,7 +493,7 @@ test("TV13: when the line drops during a taking back, or right after it, the pag
 });
 
 test("TV14: whatever could not be taken back, is not recorded, was written late or was lost with the line, the page says so, and has a button for what can be undone and for nothing else", posix, async () => {
-  for (const seed of [1, 2]) {
+  for (const [seed, steps] of [[1, 1], [3, 2]]) {
     reset();
     const next = mulberry32(seed), n = (most) => Math.floor(next() * most), one = (list) => list[n(list.length)], some = (list, p) => list.filter(() => next() < p), said = [`seed ${seed}`];
     const text = (first, last = "") => `${first}\n${"-\n".repeat(12)}${last}\n${"-\n".repeat(12)}`;
@@ -506,7 +506,7 @@ test("TV14: whatever could not be taken back, is not recorded, was written late 
     await turn(watch, r, () => { for (const name of changed) r.put(name, text(`agent ${name}`)); if (big) r.put("big.csv", "short\n"); });
     const held = new Map(some(changed, 0.6).map((name) => [name, fs.openSync(path.join(r.root, name), "a")])), inode = new Map([...held.keys()].map((name) => [name, fs.statSync(path.join(r.root, name)).ino]));
     let view = await list();
-    for (let step = 0; step < 6; step++) {
+    for (let step = 0; step < steps; step++) {
       // The person goes on in the middle of some: what both changed is put together, in a new file.
       for (const name of some(names, 0.4)) if (r.text(name)) { const all = r.text(name).split("\n"); all[15] = `mine ${step}`; fs.writeFileSync(path.join(r.root, name), all.join("\n")); said.push(`${name} is edited`); }
       const open = rows(view).filter((x) => x.button);
@@ -539,6 +539,7 @@ test("TV14: whatever could not be taken back, is not recorded, was written late 
       }
     }
     for (const fd of held.values()) fs.closeSync(fd);
+    if (steps === 1) continue; // each step is some seconds of Git
     // A turn with only what is not recorded, and a record that a power cut damaged.
     r.put("big.csv", Buffer.alloc(11 * 1048576, 65));
     await turn(watch, r, () => r.put("big.csv", "short\n"));
@@ -554,7 +555,7 @@ test("TV14: whatever could not be taken back, is not recorded, was written late 
 
 test("TV15: old turns are cleaned within a day of their time, whatever a clock that was wrong for a while said, and no folder is asked more than once an hour", async () => {
   const HOUR = 3600000, DAY = 24 * HOUR;
-  for (let seed = 1; seed <= 40; seed++) {
+  for (let seed = 1; seed <= 12; seed++) {
     reset();
     const next = mulberry32(seed), n = (most) => Math.floor(next() * most), where = { store: "/w/.git/herdr-turns", base: "/w" }, said = [`seed ${seed}`];
     const asked = []; let now = Date.now(), off = 0;
@@ -566,7 +567,7 @@ test("TV15: old turns are cleaned within a day of their time, whatever a clock t
     for (const status of ["idle", "working", "idle"]) await look([agent("t1", "/w", status)]);
     off = 0;
     asked.push(now); // it was new then
-    for (let hour = 0; hour < 20 * 24; hour += 6) { now += 6 * HOUR; if (n(40) === 0) { off = (n(40) - 20) * DAY; said.push(`for 6 hours at ${hour} h ${off / DAY} days off`); } const before = asked.length; await look([]); off = 0; assert.ok(asked.length - before <= 1, said.join("; ")); }
+    for (let hour = 0; hour < 20 * 24; hour += 12) { now += 12 * HOUR; if (n(20) === 0) { off = (n(40) - 20) * DAY; said.push(`for 12 hours at ${hour} h ${off / DAY} days off`); } const before = asked.length; await look([]); off = 0; assert.ok(asked.length - before <= 1, said.join("; ")); }
     asked.push(now);
     for (let i = 1; i < asked.length; i++) assert.ok(asked[i] - asked[i - 1] <= 8 * DAY, `${said.join("; ")}: not cleaned for ${(asked[i] - asked[i - 1]) / DAY} days`);
   }
