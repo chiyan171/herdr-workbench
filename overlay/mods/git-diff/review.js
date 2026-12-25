@@ -20,7 +20,7 @@ export function sourceEnds(s) {
 export const patchArgs = (path, ...range) => ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "-U3", ...range, "--", path];
 
 // The diff of a pull request as its server makes it: a comment on a line that is not in that one is refused.
-export const pullPatchArgs = (f, ...range) => ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--diff-algorithm=myers", "--inter-hunk-context=0", "-U3",
+export const pullPatchArgs = (f, ...range) => ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--diff-algorithm=myers", "-U3",
   ...range, "--", ...(f.from ? [f.from] : []), f.path];
 
 export async function range(git, source, checkpoint, scope = "auto") {
@@ -102,7 +102,7 @@ export function markSince(viewed, file, fullKey) {
 // included) and the nearest unchanged or changed lines on the same side within this hunk. `old` and `new` are the
 // line's number in both files as a diff counts them, `hunk` and `at` its place.
 export function anchors(patch, context = false) {
-  const lines = new Map();
+  const lines = new Map(), equal = new Map();
   patch.hunks.forEach((hunk, h) => {
     let old = hunk.old, next = hunk.next;
     const all = hunk.lines.map(({ kind, original }, at) => ({ kind, original, at, old: kind === "+" ? old : old++, new: kind === "-" ? next : next++ }));
@@ -112,6 +112,10 @@ export function anchors(patch, context = false) {
       list.forEach((l, i) => {
         if ((l.kind !== take && !(context && side === "new")) || l.original == null) return;
         const at = { side, line: l[side], text: l.original, before: list[i - 1]?.original ?? null, after: list[i + 1]?.original ?? null };
+        // Which one of how many equal lines this is: relocate() reads it.
+        const key = JSON.stringify([side, at.before, at.text, at.after]), twins = equal.get(key) ?? { of: 0 };
+        equal.set(key, twins);
+        at.nth = twins.of++; at.twins = twins;
         lines.set(side + at.line, context ? { ...at, kind: l.kind, old: l.old, new: l.new, hunk: h, at: l.at } : at);
       });
     }
@@ -131,11 +135,40 @@ export const draftAt = (range, f, line, start) => ({
   at: { tip: range.tip, fork: range.fork, path: f.path, oldPath: f.from ?? f.path, line: number(line), start: start ? number(start) : null },
 });
 
+const MOST_AROUND = 200;
+// Where line `n` of the text `was` is in the text `now`: { line }, or { many } when that can't be told. The lines over it are read up to
+// where they are there only once, and so are those under it: both must lead to the same line. Equal blocks lead to two.
+export function follow(n, was, now) {
+  if (was == null || now == null) return {};
+  if (was === now) return { line: n };
+  const a = was.split("\n"), b = now.split("\n"), at = n - 1;
+  const lead = (step) => {
+    let old = [...a.keys()], here = [...b.keys()], k = 0;
+    const same = (list) => (i) => list[i + k * step] === a[at + k * step];
+    do { old = old.filter(same(a)); here = here.filter(same(b)); k++; } while ((k < 2 || old.length > 1) && k < MOST_AROUND);
+    return { here, near: k === 2, once: old.length === 1 };
+  };
+  const over = lead(-1), under = lead(1), all = [...new Set([...over.here, ...under.here])];
+  // An edit beside the line leaves it the other neighbour, which must be enough to know it.
+  const sure = all.length === 1 && [over, under].every((x, i, both) => x.once && (x.here.length || both[1 - i].near));
+  return sure ? { line: all[0] + 1 } : { many: all.length > 0 };
+}
+
 // The draft on the same lines of a newer version, or with `why` it has none there. `f`: its file now. `lines`: anchors(…, true).
-export function moveDraft(draft, range, f, lines) {
-  const line = f && relocate(draft.anchor, lines), start = draft.start && line && relocate(draft.start, lines);
+// `text(commit, path)`: a whole file, or null.
+export async function moveDraft(draft, range, f, lines, text) {
+  const was = draft.at ?? draft.was ?? {}, lost = (why) => ({ ...draft, at: null, was, why });
+  if (!f) return lost("这个文件已经不在差异里");
+  const read = (at, side) => (side === "old" ? text(at.fork, at.oldPath) : text(at.tip, at.path)), to = { ...range, path: f.path, oldPath: f.from ?? f.path };
+  let many = false;
+  const find = async ({ side, line }) => {
+    const found = follow(line, await read(was, side), await read(to, side));
+    many ||= Boolean(found.many);
+    return lines.get(side + found.line);
+  };
+  const line = await find(draft.anchor), start = draft.start && await find(draft.start);
   if (line && (!draft.start || (start?.hunk === line.hunk && start.at < line.at))) return { ...draft, ...draftAt(range, f, line, start) };
-  return { ...draft, at: null, why: f ? "这一行在新的提交里变了，找不到原来的位置" : "这个文件已经不在差异里" };
+  return lost(many ? "新的提交里不止一处有这段代码，分不清是哪一处" : "这一行在新的提交里变了，找不到原来的位置");
 }
 
 // Where the line of a note is among `lines` now (from anchors), or null when that can't be told.
@@ -144,8 +177,10 @@ export function relocate(anchor, lines) {
   const both = same.filter((l) => ["before", "after"].every((k) => anchor[k] === null || anchor[k] === l[k]));
   // An edit beside the line leaves it one of its neighbours.
   const found = both.length ? both : same.filter((l) => ["before", "after"].some((k) => anchor[k] !== null && anchor[k] === l[k]));
+  // With more or fewer equal ones than there were, nobody knows which it is.
+  if (found.length === (anchor.twins?.of ?? 1)) return found[anchor.nth ?? 0];
   // A removed line keeps its number, whatever a diff without whitespace said is beside it.
-  return found.length === 1 ? found[0] : (anchor.side === "old" ? same : found).find((l) => l.line === anchor.line) ?? null;
+  return anchor.side === "old" ? same.find((l) => l.line === anchor.line) ?? null : null;
 }
 
 export function feedback(source, tip, notes) {

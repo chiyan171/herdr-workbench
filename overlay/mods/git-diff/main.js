@@ -53,9 +53,12 @@ const ICON = (name) => `mods/${MOD}/${name}.svg`;
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 // A read writes nothing under .git: the pane watches that folder. And a path is that file and
 // no other: without `--literal-pathspecs` git reads `*`, `[` and a first `:` as a pattern.
-const READ = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+// The rest is what the person's own settings would change in a diff that diff.js reads: an empty line without its space is lost there,
+// and every line after it gets a wrong number.
+const READ = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false",
+  "-c", "diff.suppressBlankEmpty=false", "-c", "diff.interHunkContext=0", "-c", "diff.indentHeuristic=true", "-c", "diff.submodule=short"];
 const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
-const PATCH = [...DIFF, "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix=", "--submodule=short"];
+const PATCH = [...DIFF, "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix="];
 const patchArgs = (range, context, ...paths) => [...PATCH, `-U${context}`, ...range, "--", ...paths];
 // These scripts take data as arguments on the checkout's machine.
 const APPLY = 'patch=$1; shift; printf "%s" "$patch" | git -c apply.ignoreWhitespace=no apply --cached --whitespace=nowarn "$@" -';
@@ -557,12 +560,17 @@ printf '\\n%s:END\\n' "$B"`;
 
   // The drafts that went out go, whoever sent them. The others are put on the same lines of this version.
   async moveDrafts(req, range, files, pull) {
-    const key = review.storeKey(req), reads = new Map(), moved = new Map();
+    const key = review.storeKey(req), reads = new Map(), moved = new Map(), texts = new Map();
+    const text = (commit, path) => {
+      const name = `${commit}:${path}`;
+      if (!texts.has(name)) texts.set(name, this.gitOf(req, ["show", name]).then((r) => (r.code ? null : r.stdout)));
+      return texts.get(name);
+    };
     for (const d of withoutSent(shared(key), pull.sent)?.drafts ?? []) {
       if (d.at?.tip === range.tip && d.at.fork === range.fork) continue;
       const f = files.find((x) => x.path === d.path || x.from === d.path);
       if (f && !reads.has(f)) reads.set(f, await this.pullLines(req, range, f));
-      moved.set(d.id, review.moveDraft(d, range, f, reads.get(f)));
+      moved.set(d.id, await review.moveDraft(d, range, f, reads.get(f), text));
     }
     const state = shared(key), now = withoutSent(state, pull.sent);
     if (moved.size) setShared(key, { ...now, drafts: now.drafts.map((d) => moved.get(d.id) ?? d) });

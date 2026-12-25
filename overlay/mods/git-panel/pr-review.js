@@ -297,7 +297,7 @@ export default class PullReview {
         .child(this.editing === d.id ? button("edit-end", "写好了", t, () => { this.editing = null; }) : button(`edit-${d.id}`, "修改", t, () => this.startEdit(d.id)))
         .child(button(`drop-${d.id}`, "删除", t, () => this.drop(d))))
       .child(div().truncate().text_size(11.5).text_color(t.dim).child(d.anchor.text || "(empty line)"))
-      .when(Boolean(stale), (e) => e.child(div().text_size(11.5).text_color(t.blocked).child(`不会发出：${stale}`)))
+      .when(Boolean(stale), (e) => e.child(div().text_size(11.5).text_color(t.blocked).child(`不会发出：${stale}${at ? "" : "。请点“复制”，在差异里点对的那一行再写一次"}`)))
       .child(this.editing === d.id ? Textarea.new(this.text).h(66).px(8).py(6).border_1().border_color(t.input).rounded(6).bg(t.background) : div().child(d.body));
   }
 

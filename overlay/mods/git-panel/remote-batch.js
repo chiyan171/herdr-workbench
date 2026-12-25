@@ -79,7 +79,7 @@ fi
 if [ "$#" -eq 0 ]; then
   exit 0
 fi
-printf '%s\\n' "$@" | git -C "$ROOT" --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=true -c diff.autoRefreshIndex=false -c core.quotepath=false log --stdin --date-order "--skip=$SKIP" "-n$ASK" "--format=$FMT" > "$TMP/out" 2>"$TMP/err"
+printf '%s\\n' "$@" | git -C "$ROOT" --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=true -c diff.autoRefreshIndex=false -c core.quotepath=false -c log.showSignature=false -c i18n.logOutputEncoding=UTF-8 log --stdin --date-order "--skip=$SKIP" "-n$ASK" "--format=$FMT" > "$TMP/out" 2>"$TMP/err"
 LC=$?
 S_AFTER=$(shallow_sig)
 if [ "$S_AFTER" != "$S_BEFORE" ]; then
@@ -115,7 +115,7 @@ fi
 if [ ! -s "$TIPS_FILE" ]; then
   exit 0
 fi
-git -C "$ROOT" --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=true -c diff.autoRefreshIndex=false -c core.quotepath=false log --stdin --date-order "--skip=$SKIP" "-n$ASK" "--format=$FMT" < "$TIPS_FILE" > "$TMP/out" 2>"$TMP/err"
+git -C "$ROOT" --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=true -c diff.autoRefreshIndex=false -c core.quotepath=false -c log.showSignature=false -c i18n.logOutputEncoding=UTF-8 log --stdin --date-order "--skip=$SKIP" "-n$ASK" "--format=$FMT" < "$TIPS_FILE" > "$TMP/out" 2>"$TMP/err"
 LC=$?
 S_AFTER=$(shallow_sig)
 if [ "$S_AFTER" != "$S_BEFORE" ]; then
@@ -149,7 +149,7 @@ export async function runPinnedGitLog({
     }
     const cappedTips = cleanTips.slice(0, 400);
     const args = [
-      "-C", root, "--no-optional-locks", "log",
+      "-C", root, ...git.READ, "log",
       "--date-order", "--decorate=full", "--decorate-refs-exclude=refs/stash",
       `--skip=${Math.max(0, Number(skip) || 0)}`,
       "-n", String(Math.max(1, Number(limit) || 200)),
@@ -302,7 +302,7 @@ git -C "$ROOT" --no-optional-locks -c core.quotepath=false status --porcelain=v2
 P1=$!
 git -C "$ROOT" --no-optional-locks -c core.quotepath=false for-each-ref "--format=$REFFMT" refs/heads refs/remotes refs/tags > "$TMP/refs" 2>"$TMP/refs.err" &
 P2=$!
-git -C "$ROOT" --no-optional-locks -c core.quotepath=false stash list "--format=$STASHFMT" > "$TMP/stashes" 2>"$TMP/stashes.err" &
+git -C "$ROOT" --no-optional-locks -c core.quotepath=false -c log.showSignature=false -c i18n.logOutputEncoding=UTF-8 stash list "--format=$STASHFMT" > "$TMP/stashes" 2>"$TMP/stashes.err" &
 P3=$!
 git -C "$ROOT" --no-optional-locks remote -v > "$TMP/remotesv" 2>"$TMP/remotesv.err" &
 P4=$!
@@ -331,7 +331,7 @@ if [ "$WANTLOG" = "1" ] && [ "$RC" -eq 0 ]; then
   else
     RUNLOG=1
     if [ -s "$TMP/tips" ]; then
-      git -C "$ROOT" --no-optional-locks -c core.quotepath=false log --stdin --date-order -n "$LIMIT" "--format=$LOGFMT" < "$TMP/tips" > "$TMP/log" 2>"$TMP/log.err"
+      git -C "$ROOT" --no-optional-locks -c core.quotepath=false -c log.showSignature=false -c i18n.logOutputEncoding=UTF-8 log --stdin --date-order -n "$LIMIT" "--format=$LOGFMT" < "$TMP/tips" > "$TMP/log" 2>"$TMP/log.err"
       LC=$?
     else
       : > "$TMP/log"
@@ -577,7 +577,7 @@ printf '\\n%s:DIFF\\n' "$B"
 git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color $S1 2>"$TMPDIR/gdiff.err.$$" || true
 printf '\\n%s:LOG\\n' "$B"
 if [ "$HASHEAD" = "1" ]; then
-  git --no-optional-locks -c core.quotepath=false log --no-merges -n "$EARLIER" --format="%s%n%b%x1e" 2>/dev/null || true
+  git --no-optional-locks -c core.quotepath=false -c log.showSignature=false -c i18n.logOutputEncoding=UTF-8 log --no-merges -n "$EARLIER" --format="%s%n%b%x1e" 2>/dev/null || true
 fi
 room="$FILESMOST"
 for rel do

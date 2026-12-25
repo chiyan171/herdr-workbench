@@ -180,6 +180,7 @@ const inConflict = (r) => /^(UU|AA) src\/app\.js$/m.test(r.status());
 for (const state of Object.keys(start)) {
   test(`NLG1: a ${state} with a conflict is finished from the panel, and a file with conflict marks is never staged unasked`, async () => {
     const r = repo();
+    r.git("config", "color.grep", "always"); // colours in what is read would leave every file unresolved
     start[state](r);
     assert.ok(inConflict(r), r.status());
     const ask = (op, more = {}) => perform({ op, root: r.root, on: null, state, ...more });

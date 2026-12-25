@@ -230,6 +230,60 @@ test("new commits stop the sending, and after a refresh each draft is on its lin
   assert.deepEqual(w.mine().drafts.map((x) => x.body), ["gone"]);
 });
 
+// The second of three equal blocks. After a push nothing in the text tells the blocks apart, so nothing may be guessed.
+test("a draft on code that is there more than once keeps its line only when that is sure", posix, async () => {
+  const block = (n) => Array.from({ length: n }, () => ["  {", "    retries: 3,", "  },"]).flat(), list = (n) => ["list = [", ...block(n), "]"];
+  const w = world("github", { edit: ({ write, many }) => { write("rep.js", list(3)); write("two.txt", many(60, 200).toSpliced(4, 1, "same").toSpliced(39, 1, "same")); } }), d = await pane(w, "rep.js");
+  const place = () => w.mine().drafts.map((x) => x.at?.line.new ?? null), again = async () => { d.command("review-refresh", cx); d.render(cx); await settle(); d.render(cx); await settle(); };
+  await comment(d, (r) => r.next === 6, "about the second block");
+  w.write("a.txt", w.many(60).toSpliced(3, 1, "elsewhere")); w.commit("another file");
+  await again();
+  assert.deepEqual(place(), [6], "the file is the same");
+  w.write("rep.js", list(4)); w.commit("one block on top");
+  await again();
+  assert.deepEqual(place(), [null]);
+  const view = await reviewDialog(d);
+  assert.match(says(view), /不会发出：新的提交里不止一处有这段代码，分不清是哪一处。请点“复制”/);
+  assert.equal(find(view, "submit").click ?? null, null, "nothing can go out");
+  // Back to what it was written on: the line is known again.
+  w.write("rep.js", list(3)); w.commit("without it");
+  await again();
+  assert.deepEqual(place(), [6]);
+});
+
+test("where a line is in a newer text is told from the lines over and under it, and both must agree", () => {
+  const at = (n, was, now) => { const r = review.follow(n, was.join("\n"), now.join("\n")); return r.line ?? (r.many ? "many" : "gone"); };
+  const b = ["{", "r", "}"], three = ["(", ...b, ...b, ...b, ")"], text = ["a", "b", "c", "d", "e"];
+  assert.equal(at(3, three, three), 3);
+  assert.equal(at(3, three, ["(", ...b, ...three.slice(1)]), "many", "one more block");
+  assert.equal(at(6, three, ["(", ...b, ...b, ")"]), "many", "one block less");
+  assert.equal(at(6, three, ["new", ...three]), 7, "all of them moved");
+  assert.equal(at(3, text, ["x", "y", ...text]), 5);
+  assert.equal(at(3, text, ["a", "b", "c", "other", "e"]), 3, "an edit beside the line");
+  assert.equal(at(3, text, ["a", "x", "c", "y", "e"]), "gone", "edits on both sides of it");
+  assert.equal(at(3, text, ["a", "b", "d", "e"]), "gone");
+  assert.equal(at(3, text, [...text, ...text]), "many");
+  // Only one of two equal lines shows in the diff now, and it is the other one.
+  assert.equal(at(2, ["{", "x", "}", "1", "{", "x", "}", "2"], ["{", "x", "}", "new", "{", "x", "}", "2"]), "many");
+  // Whatever is added in front of and behind lines that are all different, each is found.
+  const lines = Array.from({ length: 40 }, (_, i) => `l${i}`);
+  for (let n = 1; n <= 40; n++) assert.equal(at(n, lines, ["x", "x", ...lines, "x"]), n + 2);
+  assert.ok(at(60000, Array(120000).fill("="), Array(120001).fill("=")) === "many");
+});
+
+test("the person's own Git settings move no comment", posix, async () => {
+  const edit = ({ write, git }) => {
+    git("checkout", "-q", "main"); write("b.txt", ["1", "", "", "4", "5", "6", "", "8", "9", "10", "11", "12", "13", "14"]); git("add", "."); git("commit", "-qm", "b"); git("push", "-q", "../origin.git", "main");
+    git("checkout", "-q", "feat"); git("reset", "-q", "--hard"); git("merge", "-q", "--no-edit", "main"); write("b.txt", ["1", "", "", "4", "new", "5", "6", "", "8", "9", "10", "11", "12", "13", "last"]);
+  };
+  const w = world("github", { edit });
+  for (const [name, value] of [["diff.suppressBlankEmpty", "true"], ["diff.interHunkContext", "9"], ["diff.indentHeuristic", "false"], ["diff.noprefix", "true"], ["diff.algorithm", "patience"], ["color.ui", "always"], ["core.abbrev", "4"]]) w.git(w.root, "config", name, value);
+  const d = await pane(w, "b.txt");
+  await comment(d, line("new"), "on new"); await comment(d, line("last"), "on last");
+  await submit(await reviewDialog(d));
+  assert.deepEqual(w.read().reviews[0].sent.comments.map((c) => [c.body, c.line]), [["on new", 5], ["on last", 15]]);
+});
+
 test("drafts, the text of the review and of a reply outlive the window, and go when another window sent them", posix, async () => {
   const thread = { id: "T1", path: "a.txt", line: 30, isResolved: false, isOutdated: false, comments: [{ databaseId: 5, author: "bob", body: "why?", createdAt: "", url: "u" }] };
   const w = world("github", { threads: [thread] });

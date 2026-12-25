@@ -4,8 +4,10 @@
 // what a real `git` prints.
 
 // A read writes nothing under .git (no index refresh or lock, no fsmonitor cookie): the panel
-// watches that folder, and every refresh would start the next one.
-export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=true", "-c", "diff.autoRefreshIndex=false"];
+// watches that folder, and every refresh would start the next one. The person's own settings would put signatures between the
+// commits, or write them in letters that are not UTF-8.
+export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=true", "-c", "diff.autoRefreshIndex=false",
+  "-c", "log.showSignature=false", "-c", "i18n.logOutputEncoding=UTF-8"];
 
 // A branch that people share, by its name.
 export const isShared = (name) => /^(?:(?:main|master|trunk|develop(?:ment)?|dev|stag(?:e|ing)|prod(?:uction)?|preprod|release|next|stable|qa|uat)$|releases?\/)/i.test(name);

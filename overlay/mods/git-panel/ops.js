@@ -158,7 +158,7 @@ async function unresolved(git, paths) {
   const named = paths?.length ? new Set(paths) : null, sides = await conflicts(git);
   const all = [...sides.keys()].filter((path) => !named || named.has(path)), clean = new Set();
   for (const batch of chunkPaths(all.filter((path) => sides.get(path).endsWith("23")))) {
-    const text = await git(["--literal-pathspecs", "grep", "-I", "-L", "-z", "-E", "-e", MARKS, "--", ...batch]);
+    const text = await git(["--literal-pathspecs", "grep", "--no-color", "-I", "-L", "-z", "-E", "-e", MARKS, "--", ...batch]);
     if (text.code > 1) throw new Error(complaint(text, "The files in conflict could not be read"));
     for (const path of text.stdout.split("\0")) clean.add(path);
   }
