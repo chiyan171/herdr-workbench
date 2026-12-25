@@ -8,19 +8,10 @@ import { fileURLToPath } from "node:url";
 import * as agentsHost from "../overlay/mods/mark-agents-unread/host.js";
 import * as filesHost from "../overlay/mods/file-explorer/remote-batch.js";
 import * as gitHost from "../overlay/mods/git-panel/git-state.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => fs.readFileSync(path.join(REPO, rel), "utf8");
-
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 test("HC1: one host, one color in Agents, Files and Git; always a theme tint; hosts spread over the palette (3000 names)", () => {
   assert.deepEqual(filesHost.HOST_TINTS, agentsHost.HOST_TINTS);

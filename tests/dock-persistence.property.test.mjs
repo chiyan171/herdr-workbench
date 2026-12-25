@@ -16,19 +16,10 @@ import {
   initialDockState,
 } from "../overlay/mods/tabs-names/dock-core.js";
 import { GLOBAL_NAV_SPECS } from "../overlay/mods/spaces-sidebar/global-nav.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
-
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 test("DP1: dock state normalization, aliases, legacy migration and width bounds", () => {
   assert.equal(normalizeSlot("git"), "changes");

@@ -7,20 +7,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { RANK, SCOPE_KEEP_MS, buildAgentGroups, stampScopeActivity } from "../overlay/mods/mark-agents-unread/sort-core.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAIN = fs.readFileSync(path.join(REPO, "overlay/mods/mark-agents-unread/main.js"), "utf8");
 const GROUPED = ["grouped", "space-priority"];
-
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // What the panel does each render: track() stamps state changes (done and idle as one), then
 // trackScopes() moves the started spaces, then the groups are built with that record.

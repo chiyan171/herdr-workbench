@@ -14,6 +14,7 @@ import {
   webTabLabel,
 } from "../overlay/mods/web-viewer/core.js";
 import { normalizeWebEngine, resolveBuiltinWebEngine } from "../overlay/mods/editor-links/link-router.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -25,16 +26,6 @@ function startHost(args, options = { stdio: "ignore" }) {
     execFileSync("/usr/bin/swiftc", ["-O", path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "-o", path.join(hostDir, "herdr-webview"), "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 120000 });
   }
   return spawn(path.join(hostDir, "herdr-webview"), args, { ...options, env: { ...process.env, CFFIXED_USER_HOME: hostDir } });
-}
-
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
 }
 
 test("WV1 [INV-GEOM]: 500-round fuzz proves estimateStageRect is finite and clamped", () => {

@@ -6,19 +6,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { base, tidyTitle } from "../overlay/mods/mark-agents-unread/row-label.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const src = fs.readFileSync(path.join(REPO, "overlay/mods/mark-agents-unread/main.js"), "utf8");
 
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const SEPS = [" - ", " | ", " · ", " — ", " – "];
 const WORDS = ["records", "日常琐事", "git-herdr-workbench", "修复故障", "Clash Verge", "a-b", "x|y", "工作区", "Fix", "π"];
 

@@ -14,19 +14,11 @@ import {
 import {
   createHtmlDaemon, createSerialQueue, findChrome,
 } from "../overlay/mods/file-editor/html-daemon.mjs";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 // Without a browser the previews cannot render at all, and the installer runs this suite on the user's machine.
 const NO_BROWSER = (() => { try { findChrome(os.homedir()); return false; } catch (e) { return e.message; } })();
 
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const pick = (rng, arr) => arr[Math.floor(rng() * arr.length)];
 const randInt = (rng, lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
 const sha256 = (s) => createHash("sha256").update(s).digest("hex");

@@ -10,16 +10,8 @@ import path from "node:path";
 import { buildPreservedRestartArgv } from "../overlay/mods/session-manager/restart-core.js";
 import { parseResumeFromScreen } from "../overlay/mods/session-manager/core.js";
 import { parseClaudePidSession, resolveClaudeSessionIdByPid, runPreflightAction } from "../overlay/mods/session-manager/session-restart.mjs";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const pick = (rng, list) => list[Math.floor(rng() * list.length)];
 const hex = (rng, n) => Array.from({ length: n }, () => "0123456789abcdef"[Math.floor(rng() * 16)]).join("");
 const uuid = (rng) => `${hex(rng, 8)}-${hex(rng, 4)}-${hex(rng, 4)}-${hex(rng, 4)}-${hex(rng, 12)}`;

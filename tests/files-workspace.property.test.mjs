@@ -41,19 +41,10 @@ import {
   PANEL_TO_WIDE_KIND, TOOL_SPEC, WIDE_KIND_TO_PANEL, decidePanelAction, findActiveWideKind, indexPanesByTab,
   shouldAutoHidePanelOnTab, shouldShowWideFilesPanel,
 } from "../overlay/mods/tabs-names/tab-tools.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const readRepo = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
-
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // FW1: Unified document classification across code, Markdown, Office/PDF/Excel, local HTML, remote SSH, and external policy
 test("FW1: classifyWorkspaceDoc routes all workspace document types deterministically (1A)", () => {
@@ -794,7 +785,6 @@ test("FW17 [PERF-HISTORY-REGRESSION-GUARD]: dual daemon prewarm, speculative /pr
 
   const dvEng = readRepo("overlay/mods/file-editor/docview-engine.js");
   assert.ok(dvEng.includes('shared("docview.daemon")') && dvEng.includes("cachedDocPreviewSync"), "file-editor/docview-engine.js must share daemon & Frame-0 cache");
-
 
   const feOps = readRepo("overlay/mods/file-explorer/ops.js");
   assert.ok(feOps.includes("/preload") && feOps.includes("/prewarm") && feOps.includes("enterWideFilesOnOpen"), "file-explorer/ops.js must run speculative preload & 1A auto-wide");

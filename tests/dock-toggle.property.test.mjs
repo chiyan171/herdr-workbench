@@ -7,19 +7,11 @@ import { fileURLToPath } from "node:url";
 
 import * as dock from "../overlay/mods/tabs-names/dock-core.js";
 import { adaptKeysForPlatform } from "../scripts/install-lib.mjs";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => fs.readFileSync(path.join(REPO, rel), "utf8");
 
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const pick = (rng, list) => list[Math.floor(rng() * list.length)];
 
 test("DT1: toggle hides keeping module+width, shows the remembered module, else Files, else the first enabled (2000 states)", () => {

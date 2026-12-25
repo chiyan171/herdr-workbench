@@ -14,6 +14,7 @@ import {
 } from "../overlay/mods/browser-annotator/annotator-core.js";
 import { createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
 import { extractWebMatchHint, isWebTab } from "../overlay/mods/pane-names/active-page.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
 
@@ -246,17 +247,6 @@ test("BA7: buildCompatPatchScript & annotator-daemon GET/POST /compat persist pr
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
-
-// Helper: deterministic PRNG + lightweight DOM VM harness for BA8/BA10
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 function makeDomEnv({ isChild = false, selects = [] } = {}) {
   const listeners = []; // { target, type, fn, passive, active }

@@ -6,21 +6,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parentDir, resolveSpaceLocationForFiles } from "../overlay/mods/file-explorer/remote-batch.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC = fs.readFileSync(path.join(REPO, "overlay/mods/file-explorer/main.js"), "utf8");
 const MENU = fs.readFileSync(path.join(REPO, "overlay/mods/file-explorer/menu.js"), "utf8");
 const ENTER_HIT = Number(SRC.match(/ENTER_HIT = (\d+)/)?.[1]);
-
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // The real method body (`\n  name(args) {` … its closing brace), to run against a fake panel.
 function methodBody(signature) {

@@ -28,18 +28,9 @@ import {
   checkInstallScriptInvariants,
   checkPortableSource,
 } from "../scripts/lint-invariants.mjs";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
-
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // CM1: prompt-manager boots cleanly on a brand-new machine (empty HOME) with 土豆姐 starter pack & supports portable JSON migration
 test("CM1: prompt-manager store.mjs seeds starter pack under isolated empty HOME and round-trips JSON export/import", async () => {

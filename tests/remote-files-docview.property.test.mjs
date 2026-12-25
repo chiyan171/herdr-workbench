@@ -32,16 +32,7 @@ import {
 import { buildScanCommand, parseDocList, scanDocuments } from "../overlay/mods/file-explorer/docs.js";
 import * as gtfMatch from "../overlay/mods/go-to-file/match.js";
 import * as psSearch from "../overlay/mods/project-search/search.js";
-
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 function localExec(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, {

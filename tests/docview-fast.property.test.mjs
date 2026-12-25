@@ -11,6 +11,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SWIFT_SRC = path.join(REPO_ROOT, "overlay/mods/docview/native/herdr-docrender.swift");
@@ -18,16 +19,6 @@ const DAEMON_JS = path.join(REPO_ROOT, "overlay/mods/docview/docview-daemon.mjs"
 const ENGINE_JS = path.join(REPO_ROOT, "overlay/mods/file-editor/docview-engine.js");
 const FE_MAIN_JS = path.join(REPO_ROOT, "overlay/mods/file-explorer/main.js");
 const FE_PREVIEW_JS = path.join(REPO_ROOT, "overlay/mods/file-editor/preview.js");
-
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // Build a minimal valid multi-page PDF 1.4 buffer (no external deps)
 function buildPdf(numPages = 4) {
