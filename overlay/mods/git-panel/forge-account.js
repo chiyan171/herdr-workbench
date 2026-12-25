@@ -35,9 +35,10 @@ export function bindAccount(config, place, id) {
   return { ...config, bindings: id ? { ...others, [place]: id } : others };
 }
 
-/** The whole config, with the server that glab or Magpie knows (extractLocalForgeDefaults) where the active account names none. */
+/** The whole config, with the server that glab or Magpie knows (extractLocalForgeDefaults) where the active account names none. A token
+ * without a server is for the public one, as the form says: it never goes to a server that somebody else named. */
 export function withFound(config, found) {
-  const fill = (mine, its) => (mine.host || !its.host ? mine : { ...mine, profiles: mine.profiles.map((p) => (p.id === mine.activeProfileId ? { ...p, host: its.host, token: p.token || its.token } : p)) });
+  const fill = (mine, its) => (mine.host || mine.token || !its.host ? mine : { ...mine, profiles: mine.profiles.map((p) => (p.id === mine.activeProfileId ? { ...p, host: its.host, token: p.token || its.token } : p)) });
   return normalizeForgeConfig({ github: fill(config.github, found.github), gitlab: fill(config.gitlab, found.gitlab) });
 }
 

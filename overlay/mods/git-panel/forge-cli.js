@@ -9,6 +9,7 @@ const app = () => herdr.window?.();
 import { accountFor, accountHosts, accountOf, bindAccount, serverOf, withFound } from "./forge-account.js";
 import {
   buildForgeEnvPairs, classifyForgeError, detectRemotes,
+  hostTrouble,
   extractForgeImportSources, isCliMissingError,
   normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
   normalizeGitlabMr, normalizeGitlabRepo, recordSyncDirectory,
@@ -300,13 +301,16 @@ export async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg =
     throw Object.assign(new Error(String(e?.message ?? e)), { kind: "transport-error", code: -1, cliMissing: false });
   }
   if (r.code !== 0) {
-    const err = classifyForgeError(r.stderr || r.stdout, r.code, provider);
+    const err = classifyForgeError(r.stderr || r.stdout, r.code, provider), server = serverOf(provider, repo);
+    // Its projects can't be told from groups in groups.
+    if (err.kind === "not-configured" && provider === "gitlab" && server && server !== "gitlab.com" && repo.split("/").length > 3) err.message += `。如果 ${server} 的 GitLab 装在子路径下，面板还不支持它，请在网页上操作`;
     throw Object.assign(new Error(err.message), { kind: err.kind, code: r.code, cliMissing: Boolean(err.cliMissing) });
   }
   return r.stdout || "";
 }
 
 export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
+  if (hostTrouble(cfg?.host)) return { ok: false, user: "", detail: hostTrouble(cfg.host) };
   try {
     if (cfg?.token && !cfg.proxy) {
       try {
@@ -329,7 +333,7 @@ export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
     const raw = await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 10000, cfg });
     const u = JSON.parse(raw || "{}");
     const user = String(u.username || u.name || "ok");
-    return { ok: true, user, detail: `已连接 GitLab (${cfg?.host || "default"}) · 账号 @${user}` };
+    return { ok: true, user, detail: `已连接 GitLab (${cfg?.host || (cfg?.token ? "gitlab.com" : "default")}) · 账号 @${user}` };
   } catch (e) {
     return { ok: false, user: "", detail: String(e?.message ?? e) };
   }

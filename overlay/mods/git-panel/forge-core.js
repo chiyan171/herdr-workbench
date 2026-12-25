@@ -92,6 +92,10 @@ export function repoMatchesConfiguredHost(repo, cfgHost, provider) {
   return repoHp === cfgHp;
 }
 
+/** Why the panel can't work with the server `host`, or "". */
+export const hostTrouble = (host) => (/[^/]\/+[^/]/.test(String(host ?? "").trim().replace(/^https?:\/\//i, ""))
+  ? `服务器地址只能是域名（可以带端口），不能带路径：${String(host).trim()}。装在子路径下的 GitLab 还不支持，请在网页上操作` : "");
+
 /** Whether the token of the account on `host` may go to `address`, which a server or somebody's text chose: over https, to that server's own port and nowhere else. */
 export function tokenGoesTo(address, provider, host) {
   try {
@@ -762,8 +766,9 @@ export function resolveRepoCloneUrl(repo, profile = {}, protocol = "") {
 export function buildForgeEnvPairs(provider, cfg) {
   const c = cfg && typeof cfg === "object" ? cfg : {};
   const cleanVal = (v) => String(v ?? "").replace(/[\0\r\n]+/g, "").trim();
-  const host = normHostPort(cleanVal(c.host));
   const token = cleanVal(c.token);
+  // glab would take the server of its own config, and gives it the token.
+  const host = normHostPort(cleanVal(c.host)) || (token && provider === "gitlab" ? "gitlab.com" : "");
   const proxy = cleanVal(c.proxy);
   const pairs = [];
   if (provider === "github") {

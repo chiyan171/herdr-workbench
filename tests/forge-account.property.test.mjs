@@ -12,8 +12,8 @@ import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { accountEnv, readForgeConfig } from "../overlay/mods/git-panel/account-env.mjs";
-import { accountFor, accountHosts, accountOf, bindAccount, bindPlaces } from "../overlay/mods/git-panel/forge-account.js";
-import { buildForgeEnvPairs, deleteForgeProfile, detectRemotes, extractLocalForgeDefaults, normalizeForgeConfig, repoMatchesConfiguredHost, selectForgeProfile, tokenGoesTo, upsertForgeProfile } from "../overlay/mods/git-panel/forge-core.js";
+import { accountFor, accountHosts, accountOf, bindAccount, bindPlaces, withFound } from "../overlay/mods/git-panel/forge-account.js";
+import { buildForgeEnvPairs, deleteForgeProfile, detectRemotes, extractLocalForgeDefaults, hostTrouble, normalizeForgeConfig, repoMatchesConfiguredHost, selectForgeProfile, tokenGoesTo, upsertForgeProfile } from "../overlay/mods/git-panel/forge-core.js";
 import { certificate } from "./tls.mjs";
 
 const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "forge-account-"))), at = (...p) => path.join(HOME, ...p);
@@ -360,6 +360,28 @@ test("FA11: the server that glab knows goes to the active account only", async (
   assert.equal(accountEnv(config, "gitlab", "gitlab.work.test/g/p").GITLAB_TOKEN, "glpat-found");
   assert.equal(accountEnv(config, "gitlab", "gitlab.com/x/p").GITLAB_TOKEN, undefined);
   if (!NO_SH) assert.deepEqual((await cli.loadForgeConfig(true)).gitlab.profiles.map((p) => [p.host, p.token]), config.gitlab.profiles.map((p) => [p.host, p.token]), "the panel finds the same");
+});
+
+test("FA11b: a GitLab token saved without a server is for gitlab.com, and never for the server that glab knows", { skip: NO_SH }, async () => {
+  const found = { github: { host: "ghes.test", token: "" }, gitlab: { host: "gitlab.corp", token: "" } };
+  for (const [provider, home] of [["gitlab", "gitlab.com"], ["github", "github.com"]]) {
+    const raw = { [provider]: { activeProfileId: "a", profiles: [{ id: "a", host: "", token: "tok-a" }] } }, config = withFound(normalizeForgeConfig(raw), found)[provider];
+    assert.equal(accountFor(config, provider, `${found[provider].host}/o/r`).token, "", provider);
+    assert.equal(accountFor(config, provider, `${home}/o/r`).token, "tok-a", provider);
+  }
+  assert.equal(withFound(normalizeForgeConfig({}), found).gitlab.host, "gitlab.corp", "an account without a token is still that of glab");
+  await cli.testForgeConnection("gitlab", { host: "", token: "tok-a", proxy: "http://127.0.0.1:9" }, { cwd: HOME });
+  assert.deepEqual(lines("calls").map((c) => [c.token, c.host]), [["tok-a", "gitlab.com"]]);
+});
+
+test("FA11c: a GitLab under a path is not supported, and that is said", async () => {
+  for (const host of ["corp.com/gitlab", "https://corp.com/gitlab/", "corp.com:8443/gitlab"]) assert.match(hostTrouble(host), /不能带路径.*装在子路径下的 GitLab 还不支持/, host);
+  for (const host of ["", "gitlab.com", "https://corp.com/", "corp.com:8443", null]) assert.equal(hostTrouble(host), "", String(host));
+  const said = await cli.testForgeConnection("gitlab", { host: "https://corp.com/gitlab", token: "tok-a" }, { cwd: HOME });
+  assert.deepEqual([said.ok, /还不支持/.test(said.detail)], [false, true]);
+  W.answer = () => ({ code: 1, stdout: "", stderr: "GET https://corp.com/api/v4/projects/gitlab%2Fg%2Fp/merge_requests: 404 {message: 404 Project Not Found}" });
+  await assert.rejects(cli.runCli("gitlab", ["mr", "list"], { cwd: HOME, repo: "corp.com/gitlab/g/p" }), /如果 corp\.com 的 GitLab 装在子路径下，面板还不支持它/);
+  await assert.rejects(cli.runCli("gitlab", ["mr", "list"], { cwd: HOME, repo: "gitlab.com/a/g/p" }), (e) => !/子路径/.test(e.message));
 });
 
 test("FA12: a token of the surroundings goes to the server that is named with it, whoever asks", { skip: NO_SH }, async (t) => {

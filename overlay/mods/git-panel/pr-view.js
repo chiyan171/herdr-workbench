@@ -9,6 +9,7 @@ import {
   deleteForgeProfile, extractForgeAttachments, filterForgeItems, filterForgeRepos,
   formatShortAge, maskForgeToken, normalizeForgeMarkdown, normalizeGithubPr, normalizeGitlabMr, resolveForgeRepoTarget,
   resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, resolveVerifiedRemoteEntry, shortRepoName,
+  hostTrouble,
   upsertForgeProfile,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
@@ -116,7 +117,7 @@ export class ForgeController {
     this.repoFilterInput = InputState.new({ placeholder: "搜索我的仓库…" });
     this.repoInput = InputState.new({ placeholder: provider === "gitlab" ? "自定义仓库（如 group/project 或 host/group/project）" : "自定义仓库（如 owner/repo）" });
     this.cfgName = InputState.new({ placeholder: provider === "gitlab" ? "配置名称（如 公司主账号 / 客户实例）" : "配置名称（如 个人账号 / 企业 GHE）" });
-    this.cfgHost = InputState.new({ placeholder: provider === "gitlab" ? "GitLab 域名（如 gitlab.com 或自建域名）" : "github.com（或 GHE 域名）" });
+    this.cfgHost = InputState.new({ placeholder: provider === "gitlab" ? "GitLab 域名（填了令牌又留空，就是 gitlab.com）" : "github.com（或 GHE 域名）" });
     this.cfgRepo = InputState.new({ placeholder: provider === "gitlab" ? "默认仓库（留空自动取 git remote）" : "默认仓库（留空自动取 git remote）" });
     this.cfgToken = InputState.new({ placeholder: provider === "gitlab" ? "可选：覆盖 GITLAB_TOKEN（留空用 glab 登录态）" : "可选：覆盖 GH_TOKEN（留空用 gh 登录态）" });
     this.cfgToken.set_masked?.(true);
@@ -401,6 +402,8 @@ export class ForgeController {
 
   saveConfig(ctx, cx) {
     if (this.busy) return;
+    const trouble = hostTrouble(this.cfgHost.value());
+    if (trouble) { this.testResult = { ok: false, detail: `没有保存。${trouble}` }; cx.notify(); return; }
     this.commitFormToLocalProfiles();
     const defHost = this.provider === "github" ? "github.com" : "";
     const activeId = this.cfgEditingId || this.cfgProfiles[0]?.id || "default";
