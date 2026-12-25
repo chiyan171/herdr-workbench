@@ -264,6 +264,32 @@ test("IN6: on Windows a program is found under each name it may have there, in t
   }
 });
 
+test("IN7: on Windows nobody gets a key of the Mac from us, and each key a person made stays; the health check names nothing that is for the Mac", async (t) => {
+  const SEED = 0x1007, ours = json(path.join(REPO, "overlay/keys.json")), macs = Object.entries(ours).flatMap(([scope, keys]) => Object.entries(keys).filter(([k]) => /(^|-)cmd(-|$)/.test(k)).map(([k, v]) => [scope, k, v]));
+  assert.ok(macs.length > 20);
+  for (let i = 0; i < 200; i++) {
+    const { rnd, pick, some } = chance(SEED + i), mine = {}, old = {};
+    // Keys of their own, some on a combination of ours, and some that an earlier install had put there.
+    if (rnd() < 0.9) for (const [scope, k] of some(macs, 0.1)) (mine[scope] ??= {})[k] = `mine.${k}`;
+    for (const k of some(["ctrl-shift-r", "ctrl-o", "f9", "alt-x"])) (mine.global ??= {})[k] = `mine.${k}`;
+    for (const [scope, k, v] of some(macs, rnd() < 0.5 ? 0.5 : 0)) if (!mine[scope]?.[k]) (old[scope] ??= {})[k] = v;
+    const cur = {}; for (const s of new Set([...Object.keys(mine), ...Object.keys(old)])) cur[s] = { ...old[s], ...mine[s] };
+    const out = lib.mergeKeys(Object.keys(cur).length ? cur : null, ours, { platform: "win32" }), what = `seed ${SEED + i}: ${JSON.stringify(cur)}`;
+    for (const [scope, keys] of Object.entries(out)) for (const [k, v] of Object.entries(keys)) if (/(^|-)cmd(-|$)/.test(k)) assert.equal(v, mine[scope]?.[k], `${what}: ${scope} ${k}`);
+    for (const [scope, keys] of Object.entries(mine)) for (const [k, v] of Object.entries(keys)) assert.equal(out[scope]?.[k], v, `${what}: ${k}`);
+  }
+  const dir = box(t, "doctor"), bins = ["node", "herdr-app", "rg", "terminal-browser", "pdftoppm", "soffice", "gh", "glab", "hb", "magick"];
+  for (let i = 0; i < 12; i++) {
+    const { some } = chance(SEED + i), bin = path.join(dir, String(i)); fs.mkdirSync(bin);
+    const has = some(bins); for (const b of has) put(path.join(bin, `${b}.exe`), "", 0o755);
+    const r = await runDoctor({ targetDir: path.join(dir, "none"), pathEnv: bin, extraDirs: [], platform: "win32", arch: "x64" });
+    for (const x of r.checks) {
+      assert.doesNotMatch(`${x.detail} ${x.fix ?? ""}`, /\bbrew\b|bash install\.sh|xcode-select/, `seed ${SEED + i}, with ${has}: ${x.id}`);
+      if (x.bin && bins.includes(x.bin)) assert.equal(Boolean(x.path), has.includes(x.bin), `seed ${SEED + i}: ${x.id}`);
+    }
+  }
+});
+
 test("IN8: the health check warns of old rubbish that can go and not of what can still be undone, through whatever path it is started", async (t) => {
   const SEED = 0x1008, MB = 1024 * 1024, dir = box(t, "disk"), seen = { warn: 0, ok: 0 };
   for (let i = 0; i < 24; i++) {
