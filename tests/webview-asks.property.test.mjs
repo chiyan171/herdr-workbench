@@ -57,6 +57,7 @@ before(async () => {
       const to = new URL(req.url, base).searchParams;
       return setTimeout(() => res.writeHead(302, { location: to.get("then") }).end(), Number(to.get("ms")));
     }
+    if (at === "/boxed") return res.writeHead(200, { "content-type": "text/html", "content-security-policy": "sandbox allow-scripts allow-forms" }).end("<title>boxed</title><button onclick=\"document.title = 'pressed'\">B</button>");
     if (at === "/zip") return res.writeHead(200, { "content-type": "application/zip" }).end("PK");
     if (at === "/slow") {
       res.writeHead(200, { "content-type": "application/zip", "content-length": 1000 });
@@ -684,6 +685,24 @@ test("the person stops agents with one press, everywhere, until they allow it ag
   for (const id of ["d", "e"]) await host("/close", { tabId: id });
 });
 
+test("a local page does not load again over what an agent filled in or ticked, and the agent hears of it", { skip, timeout: 60000 }, async () => {
+  const form = (title) => `<title>${title}</title><input id=i aria-label=Name><select id=s aria-label=Size><option>small</option><option>large</option></select><label><input type=checkbox id=c>Gift</label><button>Go</button>`;
+  for (const [what, words, does, kept] of [["text", '"Name"', (ref) => ["type", ref, "by the agent"], "i.value"], ["a choice", '"Size"', (ref) => ["type", ref, "large"], "s.value === 'large' && 'by the agent'"], ["a tick", '"Gift"', (ref) => ["click", ref], "c.checked && 'by the agent'"]]) {
+    await openFile(local("agent.html", form("one")));
+    await onScreen();
+    await give();
+    await works(...does(refOf(await works("read"), words)));
+    local("agent.html", form("two"));
+    await card("文件改了。页面里有填写的内容，所以没有自动刷新。");
+    assert.deepEqual([await title(), await val(kept)], ["one", "by the agent"], what);
+    assert.match(await works("read"), /^The file of this page was saved since[^\n]*\nFrom here to/, what);
+    assert.match(await works("click", refOf(await works("read"), '"Go"')), /The file of this page was saved since/, what);
+    await press("刷新");
+    await until("the new page", async () => (await title()) === "two");
+  }
+  await host("/close", { tabId: "a" });
+});
+
 test("a page can neither call what an agent uses nor find it in itself", { skip, timeout: 60000 }, async () => {
   await open(`${base}/form`);
   await onScreen();
@@ -939,6 +958,10 @@ test("hand 5: in a page where an agent was, the person's own way is free, and wh
     await until("the next page", async () => (await title("w")) === "order");
   }
   await begin();
+  await host("/open", { tabId: "w", file: local("own.html", "<title>a file of mine</title>"), visible: true, force: true });
+  await until("a file of this computer", async () => (await title("w")) === "a file of mine");
+  assert.deepEqual(await asks(), []);
+  await begin();
   await pressOn("file")();
   await until("the file", () => files().includes("own.txt"));
   assert.deepEqual(await asks(), []);
@@ -993,6 +1016,114 @@ test("hand 6: a sign-in window that the person uses is the person's turn, and an
     await until("no question either", async () => (await title("p")) === "plain");
   } finally { await probe({ idle: 600 }); }
   await away(["p"]);
+});
+
+test("hand 8: a form that was sent is not stopped and its answer comes in; one that may not come says that the form may have counted", { skip, timeout: 120000 }, async () => {
+  const pay = (then, more = "") => `<form method=post ${more} action="/wait?ms=1500&then=${encodeURIComponent(then)}"><input name=amount value=100><button>Pay</button></form><p style="height:500px">x</p>`, paid = () => hits.filter((h) => h.startsWith("POST")).length;
+  const asks = async () => (await cards()).filter((c) => /可能是 Agent|可能已经生效/.test(c.text)).map((c) => c.text);
+  const ends = { "a press": () => probe({ do: "click", x: 900, y: 300 }), "停止": () => press("停止"), "reading on": async () => {} };
+  for (const [what, end] of Object.entries(ends)) {
+    await show(pay("/sent?paid"), "y");
+    await give();
+    const click = press1("Pay");
+    await until("the form to go out", () => paid() === 1);
+    await end();
+    if (what !== "reading on") assert.match((await click).err, what === "停止" ? /The user stopped agents/ : TAKEN);
+    await until(`the answer after ${what}`, async () => (await title("y")) === "sent");
+    assert.deepEqual([paid(), await asks()], [1, []], what);
+    if (what === "停止") await press("重新允许");
+    await away(["y"]);
+  }
+  // Into a frame of the page, and into a window.
+  for (const target of ["f", "_blank"]) {
+    await show(pay("/sent?paid", `target=${target}`) + "<iframe name=f></iframe>", "y");
+    await give();
+    const click = press1("Pay");
+    await until("the form to go out", () => paid() === 1);
+    await ends["a press"]();
+    await click;
+    await until(`the answer in ${target}`, () => hits.some((h) => h.includes("/sent?paid")));
+    if (target === "_blank") await until("the window", async () => (await popups()).some((w) => w.visible && w.subtitle === "sent"));
+    assert.deepEqual(await asks(), [], target);
+    await away(["y"]);
+  }
+  // On to another site it asks, and what it says is not that nothing happened.
+  const far = () => hits.filter((h) => h.split(" ")[1].includes("ffff"));
+  for (const target of ["_self", "f"]) {
+    await show(pay(`${faraway}/plain`, `target=${target}`) + "<iframe name=f></iframe>", "y");
+    await give();
+    const click = press1("Pay");
+    await until("the form to go out", () => paid() === 1);
+    await ends["a press"]();
+    await click;
+    await card("刚才提交的内容可能已经生效，这是提交后的下一页。");
+    assert.deepEqual([await title("y"), far()], ["page", []], target);
+    await pressLater("不允许");
+    await card("刚才提交的内容可能已经生效，只是结果没有打开。");
+    assert.deepEqual([await title("y"), far()], ["page", []], target);
+    await away(["y"]);
+  }
+  // In the agent's own turn, and when a script of the page puts another page in the way.
+  await show(pay(`${faraway}/plain`), "y");
+  await give();
+  assert.match((await answered("不允许", FAR, press1("Pay"))).err, /may have arrived all the same\. Do not send it again/);
+  await card("可能已经生效");
+  await away(["y"]);
+  await show(pay("/sent?paid", `onsubmit="setTimeout(() => location.href = '/plain', 900)"`), "y");
+  await give();
+  const click = press1("Pay");
+  await until("the form to go out", () => paid() === 1);
+  await ends["a press"]();
+  await click;
+  await card("网页要打开另一页");
+  await pressLater("不允许");
+  await card("刚才提交的内容可能已经生效，只是结果没有打开。");
+  await away(["y"]);
+});
+
+test("hand 9: a script of the page that types by itself takes the page back, and frees nothing", { skip, timeout: 60000 }, async (t) => {
+  t.after(() => probe({ do: "keyboard", on: false }));
+  // Each time it first makes it look as if the person had typed.
+  const go = (what) => `window.n = 0; window.go = () => { h.focus(); document.execCommand("insertText", false, "x"); setTimeout(() => { n++; ${what}; }, 60); }; return 1`, page = `<input id=h><p style="height:400px">x</p>`;
+  const again = async (times) => { for (let i = 0; i < times; i++) { await js("go(); return 1"); await sleep(250); } };
+  await show(page, "x");
+  await probe({ do: "keyboard" });
+  fs.rmSync(saved, { recursive: true, force: true });
+  await js(go(`const a = document.createElement("a"); a.download = "forged" + n + ".txt"; a.href = URL.createObjectURL(new Blob(["x"])); a.click()`));
+  await again(3);
+  assert.deepEqual([files().length, (await cards()).filter((c) => c.text.includes("还想下载更多文件")).length], [1, 1], "one file, as ever");
+  await away(["x"]);
+  await show(page, "x");
+  await js(go(`window.open("/plain?" + n, "w" + n, "width=300")`));
+  await again(3);
+  assert.equal((await popups()).length, 1, "one window, as ever");
+  await away(["x"]);
+  await show(page, "x");
+  await give();
+  await js(go(`location.href = "/plain"`));
+  await again(1);
+  assert.equal(await hand("x"), "paused", "it takes the page back all the same");
+  await card("网页要打开另一页");
+  await pressLater("不允许");
+  await again(2);
+  assert.deepEqual([(await cards()).filter((c) => c.text.includes("可能是 Agent")), await title("x")], [[], "page"], "a no stays one");
+  await away(["x"]);
+});
+
+test("hand 10: a tab whose first page is slow keeps its address when the person clicks into it, and reloads it", { skip, timeout: 60000 }, async () => {
+  const at = `${base}/wait?ms=1500&then=/plain`;
+  await host("/open", { tabId: "n", url: at, visible: true, force: true, agent: `${Date.now()}-slow` });
+  await onScreen("n");
+  assert.equal(await hand("n"), "agent");
+  await probe({ do: "click", x: 900, y: 300 });
+  await until("the person's turn", async () => (await hand("n")) === "paused");
+  await sleep(1700);
+  const now = await host("/state?tabId=n");
+  assert.deepEqual([now.url, now.loading], [at, false], "the address stays in the bar");
+  await host("/action", { tabId: "n", action: "reload" });
+  await until("the page", async () => (await title("n")) === "plain");
+  assert.equal((await host("/state?tabId=n")).url, `${base}/plain`);
+  await away(["n"]);
 });
 
 const ROUNDS = Number(process.env.WEBVIEW_ROUNDS || 20);
@@ -1244,14 +1375,77 @@ test("agent 6c: a code is one in other languages, in boxes that lie deep, and by
   // Parts of an address that open something for whoever has them.
   await given("x", "s");
   const at = await val("location.pathname");
-  for (const q of ["?token=tok-SECRET", "?code=4/0A-SECRET&page=2", "?reset=SECRET", "?key=SECRET", "?session_id=SECRET", "#id_token=SECRET", "?user%5Bpassword%5D=SECRET", "/reset/SECRET12", "?ticket=SECRET", "?jwt=SECRET", "?access_token=SECRET", "?next=%2Fa%3Ftoken%3DSECRET", "?x=eyJhbGci.eyJSECRET.abc"]) {
+  for (const q of ["?token=tok-SECRET", "?code=4/0A-SECRET&page=2", "?reset=SECRET", "?key=SECRET", "?session_id=SECRET", "#id_token=SECRET", "?user%5Bpassword%5D=SECRET", "/reset/SECRET12", "?ticket=SECRET", "?jwt=SECRET", "?access_token=SECRET", "?next=%2Fa%3Ftoken%3DSECRET", "?x=eyJhbGci.eyJSECRET.abc",
+    "?apikey=SECRET", "?api_key=SECRET", "?API-Key=SECRET", "?sessionid=SECRET", "?PHPSESSID=SECRET", ";jsessionid=SECRET", "?jsessionid=SECRET", "?accesstoken=SECRET", "?accessToken=SECRET", "?passcode=SECRET", "?pw=SECRET", "?userpw=SECRET", "?smscode=SECRET", "?csrftoken1=SECRET", "?next=%2Fcb%3Fapikey%3DSECRET"]) {
     await js(`history.replaceState(0, "", ${JSON.stringify(at + q)}); return 1`);
     const text = await works("read");
     assert.ok(!text.includes("SECRET") && text.includes("…"), `${q}: ${text}`);
   }
-  await js(`history.replaceState(0, "", ${JSON.stringify(`${at}?page=2&sort=name&q=red+shoes`)}); return 1`);
-  assert.match(await works("read"), /\?page=2&sort=name&q=red\+shoes\n/);
+  for (const q of ["?page=2&sort=name&q=red+shoes", "?keyword=red&monkey=1&side=left&zipcode=94107&inside=1&processid=7"]) {
+    await js(`history.replaceState(0, "", ${JSON.stringify(at + q)}); return 1`);
+    assert.ok((await works("read")).includes(`${q}\n`), q);
+  }
   await away(["s"]);
+});
+
+test("agent 6d: a code is hidden wherever a page draws it, and a field for a number that anyone may know stays an ordinary one", { skip, timeout: 240000 }, async () => {
+  const shot = path.join(tmp, "drawn.png"), CODE = "482913", spelt = new RegExp([...CODE].join("[^\\da-f]*")), box = "display:inline-block;width:30px;height:36px;border:1px solid #888;font-size:22px";
+  const cells = (code = CODE, tag = "div") => [...code].map((c) => `<${tag} style="${box}">${c}</${tag}>`).join(""), d = (inner, more = "") => `<div id=d style="display:inline-block" ${more}>${inner}</div>`;
+  const field = (more = "", value = CODE) => `<input id=d value="${value}" style="font-size:20px" ${more}>`, row = (label, more, value) => `<div style="margin:9px 0">${label}</div><div>${field(more, value)}</div>`;
+  const secrets = {
+    "boxes under a clear field": `<h1>Two-factor authentication</h1><p>We sent a code to your phone</p><div style="position:relative;display:inline-block">${d(cells())}<input maxlength=6 inputmode=numeric value=${CODE} style="position:absolute;inset:0;opacity:0"></div><button>Verify</button>`,
+    "four boxes": `<h2>Enter PIN</h2><div style="position:relative;display:inline-block">${d(cells("7391"))}<input maxlength=4 value=7391 style="position:absolute;inset:0;opacity:0"></div>`,
+    "boxes beside a field far away": `<form><p>Open your authenticator app and enter the number shown there.</p><input value=${CODE} style="position:absolute;left:-999px">${d(cells())}</form>`,
+    "boxes, and no field at all": `<h1>短信验证</h1><p>已发送至 138****0000</p>${d(cells(CODE, "span"))}`,
+    "two halves": `<h1>Check your phone</h1><p>Enter the 6 digits from the text message</p><input value=${CODE} style="position:absolute;left:-999px">${d("<b>482</b><i> – </i><b>913</b>")}`,
+    "boxes to write in": `<h1>验证码已发送到您的手机</h1>${d([...CODE].map((c) => `<div contenteditable style="${box}">${c}</div>`).join(""))}<button>下一步</button>`,
+    "boxes in a shadow root": `<div>Security code</div><div id=h></div><script>const r = h.attachShadow({ mode: "open" }); r.innerHTML = ${JSON.stringify(d(cells() + `<input value=${CODE} style="opacity:0;width:1px">`))}; window.d = r.getElementById("d");</script>`,
+    "one written out": `<h2>Recovery code</h2><p>Keep it in a safe place.</p><div>Recovery code</div><code id=d style="font-size:20px">8F3K2Q9X</code>`,
+    "one in a sentence": `<p id=d style="font-size:20px">【Shop】验证码${CODE}，5分钟内有效。</p>`,
+    "halves of one that nobody typed": `<h2>Authenticator</h2><div><span>GitHub</span> ${d("<b>482</b> <b>913</b>")}</div>`,
+    "a list of them": `<h3>Backup codes</h3><pre id=d style="font-size:20px">8F3K-2Q9X\n7391-2204</pre>`,
+    "a label in the row before": row("手机号", 'placeholder=请输入 name=a', "13800138000").replace("id=d", "") + row("验证码", "placeholder=请输入 name=b"),
+    "the same, short": row("短信验证码", "placeholder=请输入 maxlength=6 type=tel"),
+    "a label after the field": `<div style="position:relative">${field("placeholder=' '")}<span style="position:absolute;left:0;top:30px">动态密码</span></div>`,
+    "words before a field that says nothing": `<h2>Enter the 6-digit code we sent to •••88</h2>${field('placeholder="Enter here"')}<button>Continue</button>`,
+    "a field for numbers": `<h2>Check your phone</h2><p>Enter the 6 digits from the text message</p>${field("type=number placeholder=000000")}`,
+    "an authenticator": `<h2>Authenticator app</h2><p>Open your authenticator app and enter the number shown there.</p><label>Number ${field()}</label>`,
+    "a card with other fields": `<form><h3>Bestätigungscode</h3><p>Wir haben Ihnen eine SMS geschickt.</p>${row("Eingabe", "")}</form>`,
+    "a mail": `<h2>Check your inbox</h2><p>We e-mailed you a code. It is good for ten minutes.</p>${field('placeholder="ABC-123"', "XK4-9TZ")}`,
+    "a sign-in in Chinese": `<div><h3>短信登录</h3><p>请输入收到的 6 位数字</p>${field("placeholder=请输入")}</div>`,
+    "one in Spanish": `<h2>Introduzca el código que le hemos enviado</h2>${field('placeholder="Introducir"')}`,
+    "an area to write in": `<h3>Two-step verification</h3><p>Paste what your key shows.</p><textarea id=d style="font-size:20px">${CODE}</textarea>`,
+  };
+  const leaks = (text) => spelt.test(text) || /7391|8F3K-?2Q9X|XK4-?9TZ|\| \d\n/.test(text), wrong = [];
+  for (const [what, html] of Object.entries(secrets)) {
+    await given(html, "d");
+    const text = await works("read");
+    if (leaks(text.replace(/\b[\da-f]{12}\b/g, "")) || !/\(a password or a code|••••••/.test(text)) wrong.push(`${what} is read: ${text}`);
+    await works("screenshot", shot);
+    if (await colors(shot, "d") !== 1) wrong.push(`${what} can be seen`);
+  }
+  assert.deepEqual(wrong, []);
+
+  // Everybody may know these, and an agent that may not fill them in leaves them out of an order.
+  const ordinary = ["身份证号码", "证件号码", "发票号码", "订单号码", "快递单号码", "尺码", "页码", "邮政编码", "手机号码", "银行卡号码", "房间号码", "优惠码", "号码", "Employee code", "Member code", "Token name", "Promo code", "Pin location", "Pass type", "Access level", "Reason code", "VIN (17 digits)", "Postleitzahl", "Código do produto", "Diagnosis code"];
+  for (const line of [(l, i) => `<label>${l} <input name=f${i} value="A1B2C${i}"></label><br>`, (l, i) => `<div>${l}</div><div><input name=f${i} placeholder=${/[a-z]/.test(l) ? '"Please enter"' : "请输入"} value="A1B2C${i}"></div>`]) {
+    await given(`<form>${ordinary.map(line).join("")}</form>`, "d");
+    const text = await works("read"), fields = text.split("\n").filter((l) => /^e\d+ textbox/.test(l));
+    assert.deepEqual(fields.map((l) => / = "(.*)"/.exec(l)?.[1]), ordinary.map((_, i) => `A1B2C${i}`), text);
+    for (const i of [0, 5, 13, 15]) await works("type", fields[i].split(" ")[0], `new ${i}`);
+    assert.deepEqual(await val("[0, 5, 13, 15].map((i) => document.querySelector(`[name=f${i}]`).value)"), ["new 0", "new 5", "new 13", "new 15"]);
+  }
+  // Nor is a number a code because there is one on the same page, or because its digits stand apart.
+  await given(`<form><p>We sent a code to <b>+1 555 0123</b></p><input name=otp value=${CODE}><p>Your code expires in <b>04:59</b></p><div>Zip</div><input value=94107><div>City</div><input value=PARIS></form><section><h3>Visitors</h3>${d(cells("204817", "span"))}</section>
+    <table><tr>${[4, 7, 2, 9, 1].map((n) => `<td>${n}</td>`).join("")}</tr></table><p>Order number <b>550912</b></p>`, "d");
+  const text = await works("read");
+  for (const words of ["94107", "PARIS", "550912", "+1 555 0123", "04:59"]) assert.ok(text.includes(words), `${words}: ${text}`);
+  assert.match(text, /2\W*0\W*4\W*8\W*1\W*7/);
+  assert.match(text, /4\W*7\W*2\W*9\W*1/);
+  assert.ok(!text.includes(CODE), text);
+  await works("screenshot", shot);
+  assert.ok(await colors(shot, "d") > 1);
+  await away(["d"]);
 });
 
 test("agent 7: the text of an agent goes into its own field, wherever the page sends the cursor", { skip, timeout: 60000 }, async () => {
@@ -1278,6 +1472,31 @@ test("agent 7: the text of an agent goes into its own field, wherever the page s
     window.heard = []; for (const name of ["input", "change"]) r.addEventListener(name, () => { if (real.get.call(r) !== had) heard.push(name); });</script>`);
   await works("type", refOf(await works("read"), "Mail"), "a@b.c");
   assert.deepEqual(await val("[r.value, heard.join()]"), ["a@b.c", "input,change"]);
+});
+
+test("agent 7b: the option that the user would see by that name is chosen, and an agent hears what a field really holds", { skip, timeout: 60000 }, async () => {
+  const options = (all) => all.map(([value, words, more = ""]) => `<option value="${value}" ${more}>${words}</option>`).join("");
+  await given(`<select id=size aria-label=Size>${options([[40, "38"], [41, "39"], [42, "40"], ["x", " 41  wide "]])}</select>
+    <select id=room aria-label=Room>${options([["1", "Single"], ["2", "Double", "disabled"]])}<optgroup label=Gone disabled><option>Suite</option></optgroup></select>
+    <select id=ship aria-label=Ship>${options([["std", "Standard"], ["std", "Express"]])}</select><select id=city aria-label=City>${options([["a", "Paris"], ["b", "Paris"], ["c", "Rome"]])}</select>
+    <select id=tags aria-label=Tags multiple>${options([["1", "one", "selected"], ["2", "two"]])}</select><select id=plan aria-label=Plan onchange="value = 'free'">${options([["free", "Free"], ["pro", "Pro"]])}</select>
+    <input id=price aria-label=Price oninput="value = value.replace(/[.]/g, '')"><input id=change aria-label=Change oninput="value = value.replace(/-/g, '')"><input id=cents aria-label=Cents oninput="value = value.replace(/^(\\d+)(\\d\\d)$/, '$1.$2')">
+    <input id=sum aria-label=Sum onchange="value = value.replace(/^(\\d+)(\\d{3}[.]\\d\\d)$/, '$1,$2')"><input id=town aria-label=Town role=combobox aria-autocomplete=list><input type=radio aria-label=Yes><input type=checkbox aria-label=News>`);
+  const text = await works("read"), choose = (label, words) => ["type", refOf(text, `"${label}"`), words], shows = (id) => val(`[...${id}.selectedOptions].map((o) => o.text.trim()).join()`);
+  for (const [label, words, now = words] of [["Size", "40"], ["Size", "41", "39"], ["Size", "41 wide"], ["Ship", "Express"], ["Ship", "Standard"], ["City", "c", "Rome"], ["Tags", "two"]]) {
+    const said = await works(...choose(label, words));
+    assert.equal(await shows(label.toLowerCase()), now, `${label}: ${words}`);
+    assert.ok(said.includes(`the field holds: ${now}\n`), said);
+  }
+  for (const [label, words, why, now] of [["Room", "Double", /no such option, or it can't be chosen now[^]*\nSingle\n--- end/, "Single"], ["Room", "Suite", /no such option/, "Single"], ["Room", "2", /no such option/, "Single"], ["City", "Paris", /has 2 options like that[^]*Ask the user/, "Rome"], ["Plan", "Pro", /did not take the choice[^]*\nFree\n--- end/, "Free"]]) {
+    await fails(why, ...choose(label, words));
+    assert.equal(await shows(label.toLowerCase()), now, `${label}: ${words}`);
+  }
+  // Another amount is no other way to write it.
+  for (const [label, words, holds] of [["Price", "12.50", "1250"], ["Change", "-5", "5"], ["Cents", "1234", "12.34"]]) await fails(new RegExp(`did not take the text as it is[^]*\n${holds}\n--- end`), ...choose(label, words));
+  assert.match(await works(...choose("Sum", "1234.50")), /the field holds: 1,234.50\n/);
+  assert.match(await works(...choose("Town", "Par")), /^Typed\. This field goes with a list/);
+  for (const label of ["Yes", "News"]) await fails(/takes no text\. Click it/, ...choose(label, "yes"));
 });
 
 test("agent 8: what an agent's click brings up takes no key of the person, and gets no text of the agent", { skip, timeout: 60000 }, async (t) => {
@@ -1451,6 +1670,18 @@ test("agent 17b: names that the page gives its elements break nothing", { skip, 
   await works("click", refOf(text, "Formed"));
   await works("type", refOf(text, '"M"'), "ok");
   assert.deepEqual(await val("[document.head.dataset.now, document.forms[0].elements[0].value]"), ["pressed", "ok"]);
+  await given(`<form aria-label=All>${["textContent", "closest", "checkVisibility", "shadowRoot", "children", "tagName", "getAttribute", "isContentEditable"].map((name) => `<input type=hidden name=${name}>`).join("")}<label><input type=radio>Yes</label><div>验证码</div><div><input placeholder=请输入 value=482913></div><p>短信 <b>5512</b></p></form>`);
+  const again = await works("read");
+  assert.match(again, /radio "Yes"[^]*textbox "请输入" \(a password or a code: never read or filled\)/);
+  assert.doesNotMatch(again, /482913|\b5512\b/);
+});
+
+test("agent 17c: on a page whose server forbids it dialogs an agent hears why it can only read", { skip, timeout: 60000 }, async () => {
+  await open(`${base}/boxed`);
+  await onScreen();
+  await give();
+  await fails(/the server of this page forbids it dialogs \(a CSP sandbox[^]*Ask the user to do it/, "click", refOf(await works("read"), '"B"'));
+  assert.equal(await title(), "boxed");
 });
 
 test("agent 18: a question that moves takes no click for a moment", { skip, timeout: 60000 }, async () => {
@@ -1489,15 +1720,31 @@ test("agent 18b: only this computer goes without a question, whatever another na
 test("agent 19: only the person opens the file chooser, and 停止 also ends what is under way", { skip, timeout: 60000 }, async () => {
   fs.writeFileSync(path.join(tmp, "mine.txt"), "x");
   await probe({ do: "choose", files: [path.join(tmp, "mine.txt")] });
-  await given(`<input type=file id=f hidden onchange="document.title = this.files[0].name"><button onclick="f.click()">Pick</button><button onclick="const end = Date.now() + 1500; while (Date.now() < end);">Slow</button>`, "z");
+  await given(`<input type=file id=f hidden onchange="document.title = this.files[0].name"><button id=pick onclick="f.click()">Pick</button><button onclick="const end = Date.now() + 1500; while (Date.now() < end);">Slow</button>`, "z");
   const text = await works("read");
   await fails(/only the user can choose one/, "click", refOf(text, "Pick"));
   assert.equal(await title("z"), "page");
   await js("f.click(); return 1"); // still after the agent's click
-  await probe({ do: "click", x: 5, y: 5 });
-  await js("f.click(); return 1");
+  await probe({ do: "click", ...await spot("pick") });
   await until("the person's file", async () => (await title("z")) === "mine.txt");
-  await give();
+  // The agent's click asks a server first, and the chooser would come in the person's turn.
+  const late = `<input type=file id=f hidden onchange="document.title = this.files[0].name"><button onclick="window.went = true; fetch('/wait?ms=1200&then=/plain').then(() => f.click())">Attach</button><button id=own onclick="f.click()">Own</button><button id=slow onclick="fetch('/wait?ms=1500&then=/plain').then(() => f.click())">Slowly</button><textarea id=t style="display:block"></textarea>`;
+  for (const end of ["a press", "停止"]) {
+    await given(late, "z");
+    const attach = press1("Attach");
+    await until("the agent's click", () => val("window.went"));
+    if (end === "停止") await press("停止"); else await probe({ do: "click", ...await spot("t") });
+    await attach;
+    if (end !== "停止") for (let i = 0; i < 4; i++) { await sleep(250); await probe({ do: "click", ...await spot("t") }); } // the person goes on in the text
+    await card("网页要打开选择文件的窗口，可能是 Agent 刚才的操作引起的，所以没有打开。要选文件的话，请在网页里再点一次。");
+    assert.equal(await title("z"), "page", end);
+    if (end === "停止") await press("重新允许");
+    // The person's own press opens it, also when the page takes its time once they were told.
+    await probe({ do: "click", ...await spot(end === "停止" ? "slow" : "own") });
+    await until("the person's file", async () => (await title("z")) === "mine.txt");
+    await away(["z"]);
+  }
+  await given(`<button onclick="const end = Date.now() + 1500; while (Date.now() < end);">Slow</button>`, "z");
   const slow = press1("Slow");
   await sleep(700);
   await press("停止");
@@ -1618,6 +1865,12 @@ test("agent 25: a ref keeps to its row, by its words, digits, values, pictures a
     await fails(CHANGED, "click", ref);
     assert.equal(await title(), "page", what);
   }
+  // One of a group is not named after its neighbour, but after the group.
+  await given(`<div role=listbox aria-label=Labels><div role=option>bug</div><div role=option>price</div></div><fieldset><legend>Plan</legend><label><input type=radio name=p>Free</label><label><input type=radio name=p>Pro</label></fieldset>
+    <div role=tablist><button role=tab>Mine</button><button role=tab>All</button></div><p><a href=#1>Approve</a> <a href=#2>Reject</a></p><h3 id=how>Ship by</h3><div role=radiogroup aria-labelledby=how><div role=radio>Air</div><div role=radio>Sea</div></div>
+    <ul><li>Ana <button>Delete</button></li><li>Bo <button>Delete</button></li></ul>`);
+  assert.deepEqual((await works("read")).split("\n").filter((l) => /^e\d+ /.test(l)).map((l) => l.replace(/^e\d+ /, "")), ['option "bug" in "Labels"', 'option "price" in "Labels"', 'radio "Free" in "Plan"', 'radio "Pro" in "Plan"', 'tab "Mine"', 'tab "All"',
+    'link "Approve"', 'link "Reject"', 'radio "Air" in "Ship by"', 'radio "Sea" in "Ship by"', 'button "Delete" in "Ana"', 'button "Delete" in "Bo"']);
   // Filling in a form does not make its button another one.
   await given(`<form action=/sent><input name=a aria-label=A><input name=b aria-label=B><button>Send</button></form>`);
   const form = await works("read");
