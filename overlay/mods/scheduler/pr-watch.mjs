@@ -48,7 +48,8 @@ const programOf = (term) => path.basename(term.foreground?.name || term.argv?.[0
 export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
   const dir = path.join(dataRoot, "watches"), appHome = path.resolve(dataRoot, "../..");
   const watches = new Map(), looks = new Map(), busy = new Map(), pausedUntil = new Map(), logins = new Map(), starting = new Map(), searched = new Map(), damaged = [];
-  let closing = false;
+  const stops = new Map(); // how often each was stopped while a round of it went on
+  let closing = false, ticked = 0;
 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   for (const name of fs.readdirSync(dir)) if (name.endsWith(".json")) {
@@ -208,6 +209,7 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
     if (r.code === 0) sent(w);
     // Certainly not sent. Anything else is for settle().
     else if (/"kind":"(status_mismatch|unread|unavailable)"/.test(r.stderr)) w.sending = null;
+    if (r.code !== 0) try { const { said, message } = JSON.parse(r.stderr).error; w.note = `${w.sending ? "还不确定它收到没有" : "没有告诉它"}：${said ?? message}`; } catch {}
     if (r.code === 0) w.agent.session = await terminal(address).then(({ term }) => term && sessionOf(term)) || w.agent.session;
   }
 
@@ -233,7 +235,13 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
   }
 
   function tick() {
+    const now = Date.now();
+    // The clock was ahead and has been set right. What was noted by it would hold everything up until then.
+    if (now < ticked - MIN) for (const by of [pausedUntil, logins, starting, searched]) by.clear();
+    ticked = now;
     for (const w of watches.values()) {
+      for (const at of ["lookedAt", "changedAt", "endedAt"]) if (w[at] > now) w[at] = now;
+      if (w.sending?.at > now) w.sending.at = now;
       if (busy.has(w.id)) continue;
       if (!w.on && !w.sending && Date.now() - w.endedAt > KEEP_ENDED) { stop(w.id); continue; }
       turnOf(w.id, () => step(w)).catch((e) => {
@@ -246,6 +254,8 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
   async function save({ provider, repo, number, terminal: address, name, onPass }) {
     if (!["github", "gitlab"].includes(provider) || !/^[\w.:-]*\w[\w.:-]*(\/[\w.-]*\w[\w.-]*)+$/.test(repo) || !Number.isInteger(number) || number < 1) throw refuse("没有说清是哪个 PR");
     const id = encodeURIComponent(`${provider}:${repo.toLowerCase()}:${number}`);
+    const before = stops.get(id);
+    const wanted = () => { if (stops.get(id) !== before) throw refuse("没有盯它：你刚刚停止了"); };
     return turnOf(id, async () => {
       const old = watches.get(id);
       let agent = old?.agent;
@@ -255,6 +265,7 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
         agent = { terminal: term.address.includes("/") ? term.address : String(address), name: String(name || term.title || address), app: term.status?.app ?? null, program: programOf(term), session: await sessionOf(term) };
       }
       if (!agent) throw refuse("请选一个 Agent");
+      wanted();
       if (old?.on) {
         if (onPass && !old.onPass) old.told.passed = looks.get(id)?.passed ?? old.told.passed;
         Object.assign(old, { agent, onPass: onPass ?? old.onPass });
@@ -265,6 +276,7 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
       const w = { id, provider, repo, number, title: "", agent, onPass: Boolean(onPass), on: true, why: "", told: null, sending: null, byTalk: 0, failures: 0, lookedAt: 0, changedAt: 0, error: "", note: "", warned: "", woke: null };
       looks.delete(id);
       await look(w);
+      wanted();
       if (!w.told) throw refuse(`没有开始盯：${w.error}`);
       if (looks.get(id).item.state !== "open") throw refuse("没有开始盯：它已经合并或关闭了");
       watches.set(id, w);
@@ -274,6 +286,7 @@ export function createPrWatch({ dataRoot, run, write, notice, restarting }) {
   }
 
   function stop(id) {
+    if (busy.has(id)) stops.set(id, (stops.get(id) ?? 0) + 1);
     watches.delete(id);
     looks.delete(id);
     fs.rmSync(path.join(dir, `${path.basename(String(id))}.json`), { force: true });
