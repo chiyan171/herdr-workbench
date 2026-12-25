@@ -3299,11 +3299,13 @@ let BOOT_JS = #"""
   const byIds = (el, ids) => { const root = el.getRootNode() === document ? doc : el.getRootNode(); return (ids ?? "").split(/\s+/).map((id) => (id && root.getElementById?.(id)) || null); };
   own.byIds = byIds;
   const secrets = new Set(), swapped = new Set();
+  // What a code looks like, as "ABC-123" and "XXXX". A label in capitals is none.
+  const LIKE = /\d|^(.)\1+$|^ABC/;
   const line = (el) => el instanceof HTMLInputElement && /^(text|tel|number|search)$/.test(el.type), slim = (el) => el.getBoundingClientRect().width < 80;
   /** What a field is called: by its own label, and else by what stands with it or before it. */
   const called = (el) => {
     const at = (name) => el.getAttribute?.(name) ?? "", labels = [...(el.labels ?? [])];
-    const label = [at("aria-label"), at("placeholder"), at("title"), ...byIds(el, at("aria-labelledby")).map((l) => l && inner(l)), ...labels.map(inner)].filter((s) => s?.trim()), clear = label.filter((s) => !blank(s) && !odd(s));
+    const label = [at("aria-label"), at("placeholder"), at("title"), ...byIds(el, at("aria-labelledby")).map((l) => l && inner(l)), ...labels.map(inner)].filter((s) => s?.trim()), clear = label.filter((s) => !blank(s) && !(odd(s) && LIKE.test(bare(s))));
     return { ids: [at("name"), at("id")], label, clear, near: clear.length ? "" : beside(el) || before(el, labels) };
   };
   /** The few words around a field that has them for itself. An editor has none: they are what was written in it. */

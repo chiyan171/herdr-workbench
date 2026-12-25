@@ -8,16 +8,17 @@ const split = (s, sep) => { // at `sep`, but not inside brackets
   return out.map((x) => x.trim()).filter(Boolean);
 };
 const IDENT = "(?:[\\w-]|[^\\x00-\\x7f]|\\\\.)+", plain = (s) => s.replace(/\\(.)/g, "$1");
-const PART = new RegExp(`^(?:(\\*|${IDENT})|#(${IDENT})|\\.(${IDENT})|\\[([\\w-]+)(?:=["']?([^\\]"']*)["']?)?\\]|:(not|is|nth-of-type)\\(((?:[^()]|\\([^()]*\\))*)\\))`);
+const PART = new RegExp(`^(?:(\\*|${IDENT})|#(${IDENT})|\\.(${IDENT})|\\[([\\w-]+)(?:=["']?([^\\]"']*)["']?)?\\]|:(not|is|nth-of-type)\\(((?:[^()]|\\([^()]*\\))*)\\)|:(checked|disabled))`);
 function fits(el, one) {
   for (let s = one, m; s; s = s.slice(m[0].length)) {
     m = PART.exec(s);
     if (!m) throw new Error(`selector ${one}`);
-    const [, tag, id, cls, attr, value, fn, arg] = m;
+    const [, tag, id, cls, attr, value, fn, arg, state] = m;
     if (tag && tag !== "*" && tag.toLowerCase() !== el.localName) return false;
     if (id && el.id !== plain(id)) return false;
     if (cls && ![...el.classList].includes(plain(cls))) return false;
     if (attr && (value === undefined ? !el.hasAttribute(attr) : el.getAttribute(attr) !== value)) return false;
+    if (state && !(el[state] || (state === "disabled" && el.closest("fieldset[disabled]")))) return false;
     if (fn === "not" && matches(el, arg)) return false;
     if (fn === "is" && !matches(el, arg)) return false;
     if (fn === "nth-of-type" && [...el.parentNode.children].filter((x) => x.localName === el.localName).indexOf(el) !== arg - 1) return false;
@@ -26,7 +27,7 @@ function fits(el, one) {
 }
 function matches(el, css) {
   return split(css, ",").some((path) => {
-    const steps = path.split(/\s*(>)\s*|\s+/).filter(Boolean);
+    const steps = path.replace(/,\s+/g, ",").split(/\s*(>)\s*|\s+/).filter(Boolean);
     const from = (at, i) => {
       if (!fits(at, steps[i])) return false;
       if (i === 0) return true;
@@ -73,13 +74,15 @@ export class Event_ {
 export const does = (target, type, init = {}) => { const ev = new Event_(type, { bubbles: true, composed: true, ...init }); deliver(target, ev, true); return ev; };
 
 export class Node_ extends EventTarget_ {
-  static TEXT_NODE = 3;
-  childNodes = []; parentNode = null;
+  static TEXT_NODE = 3; static ELEMENT_NODE = 1;
+  nodes = []; parentNode = null;
+  get childNodes() { return this.nodes; } set childNodes(all) { this.nodes = all; }
   get nodeType() { return 1; }
   get parentElement() { return this.parentNode instanceof HTMLElement ? this.parentNode : null; }
   get children() { return this.childNodes.filter((n) => n instanceof HTMLElement); }
   get firstChild() { return this.childNodes[0] ?? null; }
   get firstElementChild() { return this.children[0] ?? null; }
+  get nodeName() { return this.tagName ?? "#text"; }
   get textContent() { return this.childNodes.map((n) => n.textContent).join(""); }
   set textContent(s) { for (const c of this.childNodes) c.parentNode = null; this.childNodes = []; if (s) this.appendChild(new Text(String(s))); }
   getRootNode() { let n = this; while (n.parentNode) n = n.parentNode; return n; }
@@ -107,7 +110,9 @@ export class HTMLElement extends Node_ {
   constructor(tag) { super(); this.localName = tag; this.tagName = tag.toUpperCase(); }
   getAttribute(k) { return this.attrs.get(k) ?? null; }
   hasAttribute(k) { return this.attrs.has(k); }
-  setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === "style") this.page?.broke("style attribute"); }
+  setAttribute(k, v) { const was = this.getAttribute(k); this.attrs.set(k, String(v)); if (k === "style") this.page?.broke("style attribute"); this.page?.renamed(this, k, was); }
+  get attributes() { return [...this.attrs].map(([name, value]) => ({ name, value })); }
+  get title() { return this.getAttribute("title") ?? ""; } get placeholder() { return this.getAttribute("placeholder") ?? ""; } get alt() { return this.getAttribute("alt") ?? ""; } get src() { return this.getAttribute("src") ?? ""; }
   removeAttribute(k) { this.attrs.delete(k); }
   get id() { return this.getAttribute("id") ?? ""; } set id(v) { this.setAttribute("id", v); }
   get className() { return this.getAttribute("class") ?? ""; } set className(v) { this.setAttribute("class", v); }
@@ -118,7 +123,11 @@ export class HTMLElement extends Node_ {
     return all;
   }
   get hidden() { return this.hasAttribute("hidden"); } set hidden(v) { if (v) this.setAttribute("hidden", ""); else this.removeAttribute("hidden"); }
-  get innerText() { return this.childNodes.map((n) => (n instanceof HTMLElement ? n.innerText : n.textContent)).join(""); }
+  get inline() { return (this.css.display ?? this.page?.getComputedStyle(this).display ?? "block").startsWith("inline"); }
+  get innerText() {
+    if (this.css.display === "none" || /^(script|style|input|select|textarea)$/.test(this.localName)) return "";
+    return this.childNodes.map((n) => (!(n instanceof HTMLElement) ? n.textContent : n.localName === "br" ? "\n" : n.inline ? n.innerText : `\n${n.innerText}\n`)).join("").replace(/\n{2,}/g, "\n").replace(/^\n|\n$/g, "");
+  }
   get isContentEditable() { for (let n = this; n instanceof HTMLElement; n = n.parentNode) if (isOn(n.getAttribute("contenteditable"))) return true; return false; }
   get outerHTML() { return `<${this.localName}${[...this.attrs].map(([k, v]) => ` ${k}="${v}"`).join("")}>${this.textContent}</${this.localName}>`; }
   get ownerDocument() { return this.page?.document ?? null; }
@@ -127,6 +136,7 @@ export class HTMLElement extends Node_ {
   attachShadow({ mode }) { this.shadow = new ShadowRoot(this, mode); return this.shadow; }
   getBoundingClientRect() { const { left = 0, top = 0, width = 0, height = 0 } = this.rect ?? {}; return { left, top, width, height, x: left, y: top, right: left + width, bottom: top + height }; }
   checkVisibility() { for (let n = this; n; n = outOf(n)) if (n.css?.display === "none") return false; return true; }
+  getClientRects() { return this.rect ? [this.getBoundingClientRect()] : []; }
   matches(css) { return matches(this, css); }
   closest(css) { for (let n = this; n instanceof HTMLElement; n = n.parentNode) if (matches(n, css)) return n; return null; }
   click() { this.dispatchEvent(new Event_("click", { bubbles: true, composed: true })); }
@@ -190,7 +200,8 @@ const KINDS = { input: HTMLInputElement, textarea: HTMLTextAreaElement, select: 
 export const create = (tag) => new (KINDS[tag] ?? HTMLElement)(tag);
 
 export class Document extends Node_ {
-  adoptedStyleSheets = []; readyState = "complete"; title = "A page"; activeElement = null;
+  sheets = []; get adoptedStyleSheets() { return this.sheets; } set adoptedStyleSheets(all) { this.sheets = all; }
+  readyState = "complete"; activeElement = null;
   constructor(win) { super(); this.defaultView = win; }
   get nodeType() { return 9; }
   get documentElement() { return this.children[0] ?? null; }
@@ -198,6 +209,7 @@ export class Document extends Node_ {
   createElement(tag) { return create(tag.toLowerCase()); }
   getElementsByTagName(tag) { return this.querySelectorAll(tag); }
   hasFocus() { return true; }
+  get title() { return this.name ?? "A page"; } set title(s) { this.name = s; }
   createRange() { let el; return { selectNodeContents(n) { el = n; }, getBoundingClientRect: () => el.getBoundingClientRect() }; }
   createTreeWalker(root) {
     return { currentNode: root, previousNode() {
@@ -218,10 +230,11 @@ export function makePage({ url = "http://127.0.0.1:3425/a/", parent = null, ...m
     window: win, document: doc, innerWidth: 1200, innerHeight: 800, location: new URL(url), problems: [],
     top: parent?.top ?? win, parent: parent ?? win, postMessage: post(win), outside: { postMessage: post(win) }, hearFrom: (from, data) => post(from)(data),
     broke: (what) => win.problems.push(what),
-    added: (to, n) => { for (const o of observers) o.fn([{ target: to, addedNodes: [n] }]); }, observing: () => observers.size,
-    MutationObserver: class { constructor(fn) { this.fn = fn; } observe() { observers.add(this); } disconnect() { observers.delete(this); } },
-    CSSStyleSheet: class { replaceSync(t) { this.text = t; } }, CSS: { escape }, Event: Event_, AbortController, URL, console,
-    getComputedStyle: (el) => ({ display: /^(span|b|i|a|label|strong|em)$/.test(el.localName) ? "inline" : "block", visibility: "visible", overflow: "visible", cursor: "auto", fontFamily: "", webkitTextFillColor: "rgb(0, 0, 0)", backgroundImage: "none", paddingRight: "0px", paddingLeft: "0px", paddingTop: "0px", ...el.css }),
+    added: (to, n) => { for (const o of observers) if (!o.names) o.fn([{ target: to, addedNodes: [n] }]); },
+    renamed: (target, name, oldValue) => { for (const o of observers) if (o.names?.includes(name)) o.fn([{ target, oldValue }]); }, observing: () => observers.size,
+    MutationObserver: class { constructor(fn) { this.fn = fn; } observe(_, how) { this.names = how?.attributeFilter; observers.add(this); } disconnect() { observers.delete(this); } },
+    CSSStyleSheet: class { replaceSync(t) { this.text = t; } }, CSS: { escape }, Event: Event_, InputEvent: Event_, MouseEvent: Event_, PointerEvent: Event_, AbortController, URL, console,
+    getComputedStyle: (el) => ({ display: /^(span|b|i|a|label|strong|em)$/.test(el.localName) ? "inline" : "block", visibility: "visible", overflow: "visible", cursor: "auto", fontFamily: "", webkitTextFillColor: "rgb(0, 0, 0)", backgroundImage: "none", backgroundColor: "rgba(0, 0, 0, 0)", opacity: "1", content: "none", paddingRight: "0px", paddingLeft: "0px", paddingTop: "0px", ...el.css }),
     setTimeout: () => 0, clearTimeout() {}, requestAnimationFrame: (f) => { queueMicrotask(f); return 0; },
     Node: Node_, Element: HTMLElement, HTMLElement, HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLFormElement, Document, ShadowRoot, EventTarget: EventTarget_, NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
     ...more,
