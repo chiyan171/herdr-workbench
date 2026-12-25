@@ -455,6 +455,7 @@ export default class PromptManager extends View {
         if (res.staleReceipt) return;
         const revOk = !Number.isSafeInteger(res.revision) || res.revision >= this.diskRevision;
         if (this.saveEpoch === epoch && revOk && !checking()) {
+          if (cacheState.store?.revision < res.revision) cacheState.store = this.store; // another view had read the file before this save
           cacheState.rev = Math.max(this.rev, cacheState.rev || 0) + 1;
           this.rev = cacheState.rev;
           setShared("prompt-manager.rev", { rev: cacheState.rev, at: Date.now(), saved: true });
@@ -513,13 +514,14 @@ export default class PromptManager extends View {
       try {
         const node = await findNode();
         if (!node) { this.error = "未找到 Node.js 运行时"; return; }
+        await this.saveQueue; // else the file is read without what is just being saved
         const r = await exec(node, ["--no-warnings", storeScriptPath(), "load", "--store", storeJsonPath()], { timeout: 10000 });
         if (r.code !== 0) { this.error = r.stderr || "加载失败"; return; }
         const data = JSON.parse(r.stdout || "{}");
         if (data?.ok && data.store) {
           const incomingRev = Number(data.store.revision) || 0;
           // Drop stale load results if a save/conflict/sync happened while loading or disk revision is older!
-          if (this.saveEpoch !== loadStartEpoch || this.saveSeq !== loadStartSaveSeq || incomingRev < (Number(this.diskRevision) || 0)) {
+          if (this.saveEpoch !== loadStartEpoch || this.saveSeq !== loadStartSaveSeq || incomingRev < Math.max(Number(this.diskRevision) || 0, cacheState.store?.revision || 0)) { // another view can have saved meanwhile
             return;
           }
           this.saveEpoch++;
