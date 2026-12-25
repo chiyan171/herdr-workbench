@@ -475,7 +475,7 @@ test("DN17: waiting for the document daemon starts no program for the time that 
       const at = `${W.app}/data/docview/daemon.json`;
       // The daemon is up after `wait` pauses: it is the one of these tests.
       W.exec = async (cmd, args, o) => { started++; const line = [cmd, ...args].join(" "); if (line.includes("boot.lock")) return { code: 0, stdout: "", stderr: "" }; return real(cmd, args, o); };
-      const nap = async (ms) => { if (ms <= 100 && ++naps >= wait && !fs.existsSync(at)) fs.writeFileSync(at, JSON.stringify(state)); await sleep(ms > 100 ? ms : 0); };
+      const nap = async (ms) => { if (ms <= 100 && ++naps >= wait && !fs.existsSync(at)) fs.writeFileSync(at, JSON.stringify(state)); await new Promise((r) => { const t = setTimeout(r, ms > 100 ? ms : 0); if (ms > 100) t.unref(); }); }; // a limit nobody reached must not hold the process
       const engine = await import(`${new URL("file-editor/docview-engine.js", mods).href}?start=${seed}`);
       let got = null; await engine.loadPreview({ path: file, on: null }, { alive: () => true, fresh: true, sleep: nap, update: (next) => { got = next; } });
       assert.equal(got?.loaded?.[0]?.rows[0][0].text, "one", `seed ${seed}: ${got?.message}`);
