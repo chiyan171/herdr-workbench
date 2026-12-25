@@ -81,9 +81,9 @@ test("GL2: whichever Git command fails, the panel never mixes two repositories n
     const p = await panel();
     await read(p);
     let at = one;
-    for (const what of ["log", "status", "--show-toplevel", d.one(["for-each-ref", "stash", "worktree", "remote"])]) {
-      const r = at = lead(d.one(checkouts.filter((x) => x !== at))), where = `seed ${seed}, ${on ?? "here"}: git ${what} fails in ${checkouts.indexOf(r)}`;
-      const moved = r !== tree && d.chance(0.6);
+    for (const [what, stays] of [["log", true], ["log"], ["status"], ["--show-toplevel"], [d.one(["for-each-ref", "stash", "worktree", "remote"])]]) {
+      const r = at = stays ? at : lead(d.one(checkouts.filter((x) => x !== at))), where = `seed ${seed}, ${on ?? "here"}: git ${what} fails in ${checkouts.indexOf(r)}`;
+      const moved = stays || (r !== tree && d.chance(0.6));
       if (moved) { r.commit("more"); r.put("base.txt", where); }
       const mend = breaks(what);
       try { await read(p); } finally { mend(); }

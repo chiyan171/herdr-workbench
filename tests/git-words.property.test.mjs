@@ -196,7 +196,7 @@ test("GW5: each changed file is in the list once, is marked as viewed as long as
     await draw();
     let head = r.git("rev-parse", "HEAD"), notes = 0, counts = null;
     const of = (path) => v.all().find((f) => f.path === path), now = (path) => `${head} ${r.git("hash-object", "--", path)}`;
-    for (let step = 0; step < 16; step++) {
+    for (let step = 0; step < (seed === 5 ? 40 : 16); step++) {
       const name = d.one(names), what = d.one(["open", "open", "mark", "mark", "write", "read", "commit", "note"]);
       said.push(`${what} ${name}`);
       const f = of(name);

@@ -241,7 +241,7 @@ test("GV8: whichever command fails, the diff and the two lists to pick from stil
         command(back ? "picker-prev" : "picker-next");
         want = (want + (back ? 3 : 1)) % 4;
       }
-      await settle();
+      await assert.doesNotReject(settle(), `${where}: it stops listening`);
       command = W.command; W.command = null;
       assert.equal(what === "diff" ? diff.wrap : list.at, want, where);
     }
