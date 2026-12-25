@@ -143,9 +143,9 @@ export function openWorkspaceFile({ path, on = null, select = null, forceEditor 
   setShared("herdr.fileOpenQueue", [...curQ, {
     space: sp?.id ?? null, path, on: on ?? null, select: select ?? null, forceEditor: Boolean(forceEditor), at: now,
   }]);
-  const pend = shared("herdr.pendingFilesWorkspace");
-  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < PENDING_WORKSPACE_MS) return;
-  if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
+  const pending = `herdr.pendingFilesWorkspace.${sp?.id}`;
+  if (sp?.id && now - (shared(pending) ?? 0) < PENDING_WORKSPACE_MS) return;
+  if (sp?.id) setShared(pending, now);
   run("tab.new", { name: "Files", space: sp?.id, mod: "file-editor", props: { workspace: sp?.id ?? null } });
 }
 

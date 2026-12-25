@@ -16,7 +16,7 @@ const TEXT = "one\ntwo\nthree\n";
 // Every element and handle: any call on it gives itself back. The words it was given are in `said`.
 W.said = new Set();
 W.el = new Proxy(() => W.el, {
-  get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : k === "when" ? (yes, then) => (yes ? then(W.el) : W.el) : W.el),
+  get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : k === "on_item_click" ? (fn) => { W.clickItem = fn; return W.el; } : k === "when" ? (yes, then) => (yes ? then(W.el) : W.el) : W.el),
   apply: (_t, _self, args) => { for (const word of args) if (typeof word === "string") W.said.add(word); return W.el; },
 });
 W.theme = new Proxy({}, { get: () => "#808080" });
@@ -57,12 +57,12 @@ const head = "const W = globalThis.__filesRestart, no = () => null, el = W.el;";
 const kit = `${head}
   export class View {}
   export { el as div, el as svg, el as image, el as v_flex, el as h_flex, el as v_virtual_list, el as PathBuilder, el as Input, el as Textarea, el as Editor,
-    el as TextView, el as Checkbox, el as Scrollbar, el as VirtualListScrollHandle, el as ScrollHandle };
+    el as TextView, el as Checkbox, el as Button, el as Scrollbar, el as VirtualListScrollHandle, el as ScrollHandle };
   export const InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
 const herdr = `${head}
   export const props = () => W.props, spaces = () => W.spaces, panes = () => W.panes, exec = (...a) => W.exec(...a), run = (...a) => W.run(...a);
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
-  export const focused = () => ({ space: "s1", tab: "t1" }), layout = () => ({}), settings = layout, keys = () => [], terminals = keys, machines = keys;
+  export const focused = () => ({ space: "s1", tab: "t1" }), layout = () => ({}), layoutOptions = layout, settings = layout, keys = () => [], terminals = keys, machines = keys;
   export const theme = () => W.theme, checking = () => false, home = () => "/home/me", appHome = () => "/no/such/folder", window = () => ({ active: true, visible: true, platform: "macos" });
   export const readTextFile = async (path, o) => { await W.disk; return W.files.get(W.at(path, o?.on)) ?? null; }, writeTextFile = async (path, text, was) => { if (was !== undefined && (W.files.get(W.at(path)) ?? null) !== was) throw new Error("The file changed"); W.files.set(W.at(path), text); };
   export const nextCommand = () => new Promise(() => {}), watchFolder = nextCommand, openOverlay = no, closeOverlay = no, notify = no, hc = no;`;
@@ -98,6 +98,8 @@ const { default: GoToFile } = await import(`${mods}/go-to-file/main.js`);
 const { default: ProjectSearch } = await import(`${mods}/project-search/main.js`);
 const { default: GitPanel } = await import(`${mods}/git-panel/main.js`);
 const { ForgeController } = await import(`${mods}/git-panel/pr-view.js`);
+const { default: Tabs } = await import(`${mods}/tabs-names/main.js`);
+const { default: Scheduler } = await import(`${mods}/scheduler/main.js`);
 const { handleLink } = await import(`${mods}/editor-links/link.js`);
 const { decideToolAction } = await import(`${mods}/tabs-names/tab-tools.js`);
 
@@ -140,14 +142,14 @@ const shows = (e, path, on) => {
 // Each way to ask for /w/a.js (`go`), and what is selected in it then, or where the cursor is.
 const LINE2 = { line: 2, start: 0, end: 3 };
 const openers = {
-  "the file tree": { go: (on) => openWorkspaceFile({ path: "/w/a.js", on }) },
-  "the file tree, at a line": { go: (on) => openWorkspaceFile({ path: "/w/a.js", on, select: LINE2, forceEditor: true }), selected: "two" },
-  "Go to File": { go: (on) => Object.assign(new GoToFile(), { root: "/w", on, project: "w", input: W.Text.new({ value: "a.js" }) }).pick({ path: "a.js" }) },
-  "Go to File, at a line": { go: (on) => Object.assign(new GoToFile(), { root: "/w", on, project: "w", input: W.Text.new({ value: "a.js:2:2" }) }).pick({ path: "a.js" }), cursor: 5 },
-  "project search": { go: (on) => Object.assign(new ProjectSearch(), { result: { root: "/w", on }, query: W.Text.new({}) }).open({ path: "a.js" }, { id: "m", ...LINE2 }), selected: "two" },
-  "the Git panel": { go: (on) => Object.assign(new GitPanel(), { root: "/w", on }).edit("a.js") },
-  "a link in a pull request": { go: (on) => Object.create(ForgeController.prototype).openRichLink("/w/a.js", [], { root: "/w", on }, cx) },
-  "a link in a terminal": { go: (on) => handleLink({ link: { kind: "file", raw: "/w/a.js:2:2" }, source: { tab: "t1", cwd: "/w", machine: on } }), cursor: 5 },
+  "the file tree": { go: (on, name = "a.js") => openWorkspaceFile({ path: `/w/${name}`, on }) },
+  "the file tree, at a line": { go: (on, name = "a.js") => openWorkspaceFile({ path: `/w/${name}`, on, select: LINE2, forceEditor: true }), selected: "two" },
+  "Go to File": { go: (on, name = "a.js") => Object.assign(new GoToFile(), { root: "/w", on, project: "w", input: W.Text.new({ value: name }) }).pick({ path: name }) },
+  "Go to File, at a line": { go: (on, name = "a.js") => Object.assign(new GoToFile(), { root: "/w", on, project: "w", input: W.Text.new({ value: `${name}:2:2` }) }).pick({ path: name }), cursor: 5 },
+  "project search": { go: (on, name = "a.js") => Object.assign(new ProjectSearch(), { result: { root: "/w", on }, query: W.Text.new({}) }).open({ path: name }, { id: "m", ...LINE2 }), selected: "two" },
+  "the Git panel": { go: (on, name = "a.js") => Object.assign(new GitPanel(), { root: "/w", on }).edit(name) },
+  "a link in a pull request": { go: (on, name = "a.js") => Object.create(ForgeController.prototype).openRichLink(`/w/${name}`, [], { root: "/w", on }, cx) },
+  "a link in a terminal": { go: (on, name = "a.js") => handleLink({ link: { kind: "file", raw: `/w/${name}:2:2` }, source: { tab: "t1", cwd: "/w", machine: on } }), cursor: 5 },
 };
 
 for (const on of [null, "box"]) {
@@ -409,4 +411,50 @@ test("FR11: whoever opened the file and whatever is typed, saved, undone, change
   }
   Date.now = clock;
   assert.ok(restarts > 3 && loaded > 3 && large > 0, `${restarts} restarts, ${loaded} changes of others, ${large} large`);
+});
+
+test("FR12: files opened in several Spaces, however fast the person goes from one to another, make one Files tab in each, and every file gets there", async () => {
+  const clock = Date.now; let now = clock(), again = 0, closed = 0; Date.now = () => now;
+  const ways = { ...openers, "a run of the scheduler": { go: (_on, name) => {
+    Object.assign(new Scheduler(), { jobs: [{ id: "j", name: "j", schedule: {} }], runs: [{ ts: 1, output: `/w/${name}` }] }).runsPane(W.theme, true); W.clickItem("1-0");
+  } } };
+  const button = () => Object.assign(new Tabs(), { lastReturnTab: new Map(), pendingTools: new Map() }).openToolTab("editor", null, cx);
+  try {
+    for (let seed = 1; seed <= 30; seed++) {
+      const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], did = [], say = () => `seed ${seed}: ${did.join("; ")}`;
+      space(null); now += 60000;
+      W.spaces = ["s1", "s2", "s3"].map((id) => ({ id, active: false, folder: "/w", machine: null, tabs: [{ id: `${id} zsh`, name: "zsh" }] })); W.panes = [];
+      const asked = {}, wanted = { s1: [], s2: [], s3: [] }, tabs = {};
+      const inTab = async (sp, act) => { W.props = tabs[sp].props; await act(tabs[sp].e); await settle(); };
+      // Herdr makes the tab a while after it was asked to, and draws it.
+      const arrive = async (sp) => {
+        const { props, name } = asked[sp], id = `${sp} files ${did.length}`; delete asked[sp]; did.push(`the tab of ${sp} is there`);
+        W.spaces.find((s) => s.id === sp).tabs.push({ id, name }); W.panes.push({ pane: id, tab: id, mod: "file-editor" });
+        tabs[sp] = { props, id, e: new FileEditor() }; await inTab(sp, (e) => { e.init({}, cx); e.render(cx); });
+      };
+      for (let step = 0; step < 12; step++) {
+        const sp = pick(W.spaces), who = pick(Object.keys(ways)), file = `f${step}.js`; for (const s of W.spaces) s.active = s === sp;
+        W.files.set(at(`/w/${file}`), TEXT); W.runs = []; did.push(`${who}, ${file} in ${sp.id}`);
+        // A tab that did not come for long is asked for again.
+        const late = asked[sp.id] && now - asked[sp.id].at >= 1500; if (late) again++;
+        if (!tabs[sp.id] && int(4) === 0) { button(); did.push("by the Files button"); } else { ways[who].go(null, file); wanted[sp.id].push(`/w/${file}`); }
+        await settle();
+        const made = W.runs.filter(([name]) => name === "tab.new").map(([, a]) => a);
+        assert.deepEqual(made.map((a) => [a.space, a.mod]), tabs[sp.id] || (asked[sp.id] && !late) ? [] : [[sp.id, "file-editor"]], say());
+        if (made.length) asked[sp.id] = { ...made[0], at: now };
+        for (const id of Object.keys(tabs)) await inTab(id, (e) => { e.render(cx); });
+        now += int(8) ? 1 + int(150) : 1600;
+        if (int(3) === 0) for (const id of Object.keys(asked)) if (int(2)) await arrive(id);
+        const shut = pick(Object.keys(tabs)); // one that is closed is made again at once
+        if (shut && int(6) === 0) {
+          did.push(`the tab of ${shut} is closed`); closed++; await inTab(shut, (e) => e.close());
+          for (const s of W.spaces) s.tabs = s.tabs.filter((t) => t.id !== tabs[shut].id); W.panes = W.panes.filter((p) => p.tab !== tabs[shut].id); delete tabs[shut];
+        }
+      }
+      for (const id of Object.keys(asked)) await arrive(id);
+      for (const [id, { e }] of Object.entries(tabs)) assert.deepEqual(e.docs.map((d) => d.path).sort(), wanted[id].sort(), `the files of ${id}, ${say()}`);
+      for (const id of Object.keys(tabs)) await inTab(id, (e) => e.close());
+    }
+  } finally { Date.now = clock; }
+  assert.ok(again > 5 && closed > 5, `${again} again, ${closed} closed`);
 });

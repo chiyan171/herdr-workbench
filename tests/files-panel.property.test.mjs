@@ -250,8 +250,7 @@ test("FPN6: files opened in any quick order make one Files tab for each Space, a
     let late = []; W.panes = [];
     W.run = (name, a) => { if (name === "tab.new") { made[a.space] = (made[a.space] ?? 0) + 1; late.push(a.space); } };
     for (let i = 0; i < 8; i++) {
-      // The person goes to another Space once the tab is there.
-      const sp = late.length ? W.spaces.find((x) => x.active) : W.spaces[g.int(2)]; for (const s of W.spaces) s.active = s === sp;
+      const sp = W.spaces[g.int(2)]; for (const s of W.spaces) s.active = s === sp;
       const path = `/w/${g.pick(["one", "two", "three"])}/${g.pick(["a.md", "b.ts", "c.pdf", "d.csv"])}`; did.push(`${sp.id} ${path}`);
       ops.openWorkspaceFile({ path, on: null }); asked.push(`${sp.id} ${path}`);
       const q = W.shared["herdr.fileOpenQueue"] ?? [], o = W.shared["file-editor.open"];
