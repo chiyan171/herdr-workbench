@@ -39,6 +39,7 @@ export function makeDesk({ sendMs = 5200, clearFails = false, gone = new Set() }
     if (t.fg) {
       if (t.fg.doomed && t.fg.doomed-- === 1) { quit(t, []); return look(t); }
       if (t.fg.boot > 0) { t.fg.boot--; return show(t, t.fg, null); }
+      if (t.quiet) return show(t, t.fg, null); // its hooks are not installed: it tells no state
       return show(t, t.fg, { app: AGENTS[t.fg.agent]?.app, state: t.fg.busy ? "working" : "idle" });
     }
     if (t.left && t.lag > 0) { t.lag--; return show(t, t.left, { app: AGENTS[t.left.agent]?.app, state: "idle" }); }
@@ -73,7 +74,11 @@ export function makeDesk({ sendMs = 5200, clearFails = false, gone = new Set() }
     if (t.fg.locked && list.includes("q")) quit(t, []);
     else if (t.fg.deaf || c < 2) {}
     else if (t.fg.busy) t.fg.busy = false;
-    else quit(t, goodbye(t.fg));
+    else {
+      quit(t, goodbye(t.fg));
+      // What was typed after the keys that ended it is for the shell.
+      if (list.at(-1) === "ctrl+d") t.closed = true;
+    }
   }
   /** What the shell does with a line somebody ended with Enter. */
   function enter(t, line) {

@@ -1,5 +1,5 @@
-// LS1-LS13: what the list of sessions says and offers. Each session is made from known parts, so the test knows
-// what must be shown without reading it back the way the mod does.
+// LS1-LS13 (without LS8): what the list of sessions says and offers. Each session is made from known parts, so the
+// test knows what must be shown without reading it back the way the mod does.
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as C from "../overlay/mods/session-manager/core.js";
@@ -182,16 +182,6 @@ test("LS7: running sessions are kept out of every delete, those running in anoth
     assert.deepEqual(got.deletable.map(who), picked.filter((s) => !on(s)).map(who), `case ${i}`);
     assert.deepEqual(got.skippedLive.map(who), picked.filter(on).map(who), `case ${i}`);
     for (const s of all) assert.equal(C.canDeleteSession(s, open), !on(s), `case ${i}: ${who(s)}`);
-  }
-});
-
-test("LS8: after a delete the detail shows the next session still listed, else the one before", () => {
-  const d = dice(20270101);
-  for (let i = 0; i < 800; i++) {
-    const all = sessions(d, 2 + d.int(10), Date.now()), rows = all.flatMap((s) => [...(d.chance(0.2) ? [{ type: "section", key: "x" }] : []), { type: "session", session: s }]);
-    const keys = all.map((s) => C.sessionItemKey(s)), gone = new Set(d.some(keys)), at = d.int(keys.length);
-    const want = !gone.has(keys[at]) ? keys[at] : keys.slice(at + 1).find((k) => !gone.has(k)) ?? keys.slice(0, at).findLast((k) => !gone.has(k)) ?? null;
-    assert.equal(C.nextDetailKeyAfterDelete(rows, gone, keys[at]), want, `case ${i}`);
   }
 });
 

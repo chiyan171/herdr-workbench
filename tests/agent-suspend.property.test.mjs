@@ -1,11 +1,11 @@
-// SU1-SU7: a suspend and a resume bring every conversation back once, where it was, and nothing a person typed is run,
+// SU1-SU9: a suspend and a resume bring every conversation back once, where it was, and nothing a person typed is run,
 // whatever the agents are, however slow their shells are and wherever it was cut short.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { collectSuspendCandidates, resolveSuspendedEntryAction } from "../overlay/mods/session-manager/core.js";
+import { collectSuspendCandidates, pendingSuspendSnapshot, resolveSuspendedEntryAction } from "../overlay/mods/session-manager/core.js";
 import { runSendBatchAction, runSettleAction, runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
 import { AGENTS, NAMES, makeDesk, noTime } from "./agent-desk.mjs";
 import { dice } from "./fuzz-rng.mjs";
@@ -24,7 +24,7 @@ function fill(desk, d, machine, more = () => ({})) {
     const agent = d.pick(NAMES), a = AGENTS[agent], id = d.chance(0.85) ? d.uuid() : "", old = d.chance(0.4) ? d.uuid() : "", skip = agent === "claude" && d.chance(0.5);
     const above = d.chance(0.4) ? ["% " + a.bin, ...a.exit(d.uuid())] : [];
     const t = desk.add({ address: `${machine ? `${machine}/` : ""}t${i}`, agent, argv: [a.bin, ...(skip ? [SKIP] : []), ...(old ? a.resume(old) : [])], id, above, busy: d.chance(0.3), rc: d.int(4), lag: d.int(2), prompt: d.pick(["% ", "$ ", "me@box app % ", "~/app main*\n❯ "]), ...more(i) });
-    return Object.assign(t, { agent, old, was: id || old, skip });
+    return Object.assign(t, { agent, old, was: id || old, skip, listed: Boolean(id && !old && d.chance(0.6)) }); // listed: known from the list of sessions, not by its command
   });
 }
 async function layout(desk, machine) {
@@ -38,13 +38,15 @@ async function layout(desk, machine) {
 const file = (seed) => path.join(HOME, String(seed), "suspended.json");
 const queue = (seed, machine) => { try { return JSON.parse(fs.readFileSync(file(seed), "utf8")).byMachine[machine]?.entries ?? []; } catch { return []; } };
 async function suspend(desk, seed, machine, more = {}) {
-  const payload = { ...collectSuspendCandidates({ machine, ...await layout(desk, machine) }) };
+  const lay = await layout(desk, machine), listed = [...desk.tabs.values()].filter((t) => t.listed && t.fg), key = (t) => (machine ? `${machine}:${t.fg.id}` : t.fg.id);
+  const sessions = listed.map((t) => ({ id: t.fg.id, agent: t.agent, machine, resume_command: [AGENTS[t.agent].bin, ...AGENTS[t.agent].resume(t.fg.id)] })), liveMap = new Map(listed.map((t) => [key(t), lay.terminalsList.find((x) => x.address === t.address)]));
+  const payload = { ...collectSuspendCandidates({ machine, ...lay, sessions, liveMap }) };
   return runSuspendAction({ suspendedPath: file(seed), payload, homeDir: HOME, runner: desk.runner, killFn: desk.kill, ...more });
 }
 
 test("SU1: a suspend leaves the shells, ends the agents, and queues for each the conversation that was on its screen", async () => {
   await cases(60, 20273000, async (seed, d) => {
-    const machine = d.pick(["", "box"]), desk = makeDesk(), all = fill(desk, d, machine, () => ({ direct: d.chance(0.15), blink: machine ? d.pick([0, 0, 4]) : 0 }));
+    const machine = d.pick(["", "box"]), desk = makeDesk(), all = fill(desk, d, machine, () => ({ direct: d.chance(0.15), blink: machine ? d.pick([0, 0, 4]) : 0, rc: d.pick([0, 1, 3, 30]) }));
     const res = await suspend(desk, seed, machine), told = `seed ${seed}: ${JSON.stringify(res.failedExit)}`;
     assert.equal(res.failedCount, 0, told);
     const got = new Map(queue(seed, machine).map((e) => [e.address, e]));
@@ -76,7 +78,7 @@ test("SU2: wherever a suspend is cut short, each agent it had stopped is in the 
     for (let last = -1, same = 0; same < 4 && !ended; same = steps === last ? same + 1 : 0, last = steps) await new Promise((r) => setTimeout(r, 30));
     const told = `seed ${seed}, cut at step ${stop}`, before = queue(seed, machine);
     // One whose session is known from its launch is there at any moment.
-    for (const t of all) if (!t.fg && t.old && t.agent !== "pi") assert.ok(before.some((e) => e.address === t.address), `${told}: ${t.address} (${t.agent}) is lost`);
+    for (const t of all) if (!t.fg && (t.old || t.listed) && t.agent !== "pi") assert.ok(before.some((e) => e.address === t.address), `${told}: ${t.address} (${t.agent}) is lost`);
     const lay = await layout(desk, machine), running = all.filter((t) => t.fg).map((t) => t.address);
     for (const e of before) {
       const t = desk.tabs.get(e.address);
@@ -106,7 +108,8 @@ test("SU4: a resume starts each conversation once in its own terminal, only wher
     for (const t of all) {
       t.sent.length = t.ran.length = 0;
       t.boot = d.int(3);
-      t.fate = d.pick(["", "", "", "typed", "typed", "other", "agent", "live", "closed", "slow"]);
+      t.fate = d.pick(["", "", "", "typed", "typed", "other", "agent", "live", "closed", "slow", ...(t.agent === "pi" ? [] : ["quiet"])]);
+      t.quiet = t.fate === "quiet";
       if (t.fate === "typed") t.typed = d.pick(["rm -rf notes ", "git push", "echo 'half\n> ", "x"]);
       if (t.fate === "other") t.other = { pid: 5, name: "vim", argv: ["vim"] };
       if (t.fate === "agent") desk.runner.hcExec(["send", t.address, `codex resume ${d.uuid()}`]);
@@ -118,10 +121,12 @@ test("SU4: a resume starts each conversation once in its own terminal, only wher
       t.ranBefore = t.ran.length;
     }
     const items = entries.map((e) => ({ address: e.address, command: `cd /w/app && ${e.resumeCommand}`, sessionId: e.sessionId, agent: e.agent, title: e.title, prompt: e.prompt }));
-    const { results } = await runSendBatchAction({ payload: { items }, runner: desk.runner });
+    const at = Date.now(), { results } = await runSendBatchAction({ payload: { items }, runner: desk.runner });
+    // The core answers a send only after 5.2 s; an agent that tells its state is seen before that.
+    if (!all.some((t) => t.quiet)) assert.ok(Date.now() - at < 5000, `seed ${seed}: took ${Date.now() - at} ms`);
     for (const [i, r] of results.entries()) {
       const t = desk.tabs.get(items[i].address), told = `seed ${seed}, ${t.address}: ${t.agent}, ${t.fate || "as it was"}: ${r.reason}`, ran = t.ran.slice(t.ranBefore);
-      if (!t.fate || t.fate === "slow") {
+      if (!t.fate || t.fate === "slow" || t.quiet) {
         assert.equal(r.ok, true, told);
         assert.deepEqual([ran.length, t.fg?.id], [1, t.was], told);
         assert.equal(r.reason, "started", told);
@@ -159,14 +164,53 @@ test("SU6: with its terminal gone a conversation opens in a new tab, by a comman
   }
 });
 
-test("SU7: with a damaged queue a suspend ends no agent and leaves the file as it is", async () => {
+test("SU7: with a queue that is damaged or can't be written a suspend says so, ends no agent and leaves the file as it is", async () => {
   await cases(30, 20273700, async (seed, d) => {
     const desk = makeDesk(), all = fill(desk, d, ""), good = JSON.stringify({ version: 2, byMachine: { box: { machine: "box", entries: [{ address: "box/t9", sessionId: d.uuid(), resumeCommand: "claude --resume x" }] } } });
-    const bad = d.pick([good.slice(0, 1 + d.int(good.length - 1)), "", "[]", "null", "\0\0"]), told = `seed ${seed}: ${JSON.stringify(bad.slice(0, 60))}`;
+    const locked = d.chance(0.3) && process.platform !== "win32", bad = locked ? good : d.pick([good.slice(0, 1 + d.int(good.length - 1)), "", "[]", "null", "\0\0"]), told = `seed ${seed}: ${locked ? "a folder that can't be written" : JSON.stringify(bad.slice(0, 60))}`;
     fs.mkdirSync(path.dirname(file(seed)), { recursive: true });
     fs.writeFileSync(file(seed), bad);
-    await assert.rejects(suspend(desk, seed, ""), (e) => e.message.includes(file(seed)), told);
+    if (locked) fs.chmodSync(path.dirname(file(seed)), 0o500);
+    try { await assert.rejects(suspend(desk, seed, ""), (e) => locked || e.message.includes(file(seed)), told); } finally { fs.chmodSync(path.dirname(file(seed)), 0o700); }
     assert.ok(all.every((t) => t.fg && !t.keys.length), told);
     assert.equal(fs.readFileSync(file(seed), "utf8"), bad, told);
   });
+});
+
+test("SU8: a Pi, which hides its command, is known as resumed by its own terminal and title, and by nothing less", () => {
+  for (let i = 0; i < 400; i++) {
+    const seed = 20273700 + i, d = dice(seed), title = d.pick(["Fix the login", "修复解析器", "Review"]), entry = { sessionId: d.uuid(), agent: "pi", address: "t1", title, resumeCommand: "pi" };
+    const run = d.pick(["pi", "pi", "pi", "claude", "shell"]), named = run === "pi" ? d.pick(["", "", "this", "other"]) : run === "claude" ? "other" : "", at = d.pick(["t1", "t1", "t2"]), shows = d.pick([title, `π - ${title} - app`, "Another thing", ""]);
+    const argv = run === "shell" ? ["/bin/zsh", "-il"] : [run, ...(named ? [run === "pi" ? "--session" : "--resume", named === "this" ? entry.sessionId : d.uuid()] : run === "pi" ? ["", ""] : [])];
+    const term = { address: at, state: "live", pid: 9, argv: ["/bin/zsh", "-il"], title: shows, foreground: { pid: run === "shell" ? 9 : 10, name: run === "shell" ? "zsh" : run, argv }, status: run === "shell" ? null : { app: run === "pi" ? "pi" : "claude-code", state: "idle" }, program: { key: run === "shell" ? "zsh" : run } };
+    const same = named ? named === "this" : run === "pi" && at === "t1" && shows.includes(title);
+    assert.equal(pendingSuspendSnapshot({ entries: [entry] }, [term]) === null, same, `seed ${seed}: ${JSON.stringify({ argv, at, shows, title })}`);
+  }
+});
+
+test("SU9: a resume types only into the terminal its session was in, and into none when that session runs again somewhere on its machine", () => {
+  for (let i = 0; i < 400; i++) {
+    const seed = 20273800 + i, d = dice(seed), agent = d.pick(["claude", "codex", "opencode"]), a = AGENTS[agent], id = d.uuid(), panes = [], terms = [];
+    // Tabs as they are after a while: some with several panes, some of the same name, with shells and agents in them.
+    const tabs = Array.from({ length: 1 + d.int(4) }, (_, t) => {
+      for (let k = d.pick([1, 1, 2, 3]); k > 0; k--) {
+        const n = terms.length, runs = d.pick(["shell", "shell", "other", "this"]), once = runs === "this" && terms.some((x) => x.runs === "this") ? "shell" : runs, argv = [a.bin, ...a.resume(once === "this" ? id : d.uuid())];
+        panes.push({ pane: `p${n}`, tab: `T${t}`, terminal: `t${n}` });
+        terms.push({ runs: once, address: `t${n}`, state: "live", pid: 100 + n, argv: ["/bin/zsh", "-il"], cwd: "/w/app", status: once === "shell" ? null : { app: a.app, state: "idle" }, foreground: once === "shell" ? { pid: 100 + n, name: "zsh", argv: ["/bin/zsh", "-il"], cwd: "/w/app" } : { pid: 500 + n, name: a.bin, argv, cwd: "/w/app" } });
+      }
+      return { id: `T${t}`, name: d.pick(["work", "work", "notes"]) };
+    });
+    // It was in one of these panes, or in one that is gone, as after a restart of the core, which gives new ids.
+    const was = d.chance(0.5) ? d.pick(panes) : null, alone = was ? panes.filter((p) => p.tab === was.tab).length === 1 : d.chance(0.5);
+    const entry = { address: was?.terminal ?? "t99", pane: was?.pane ?? "p99", tab: was?.tab ?? "T99", tabName: was ? tabs.find((t) => t.id === was.tab).name : "work", panesInTab: alone ? 1 : 2, space: "s1", spaceName: "app", machine: "", cwd: "/w/app", agent, sessionId: id, resumeArgv: [a.bin, ...a.resume(id)], resumeCommand: [a.bin, ...a.resume(id)].join(" ") };
+    const spacesList = [{ id: "s1", name: "app", folder: "/w/app", machine: "", tabs }], act = resolveSuspendedEntryAction(entry, { spacesList, panesList: panes, terminalsList: terms });
+    const live = terms.find((t) => t.runs === "this"), to = panes.find((p) => p.terminal === act.address), told = `seed ${seed}: ${JSON.stringify({ was, alone, terms: terms.map((t) => t.runs), panes, act })}`;
+    assert.equal(act.action === "already-live", Boolean(live), told);
+    assert.equal(pendingSuspendSnapshot({ entries: [entry] }, terms) === null, Boolean(live), told);
+    if (live) { assert.equal(act.address, live.address, told); continue; }
+    if (act.action !== "in-place") continue;
+    assert.equal(terms.find((t) => t.address === act.address).runs, "shell", told);
+    // Beside other panes only its own will do; a tab that held nothing else is known by its name too.
+    if (act.address !== entry.address) assert.ok(alone && tabs.find((t) => t.id === to.tab).name === entry.tabName, told);
+  }
 });

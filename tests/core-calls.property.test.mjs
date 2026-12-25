@@ -19,10 +19,11 @@ let n = 0;
  * connection closes. `fate(text)`: what becomes of a request. Beside it an `hc` that types what it is told.
  */
 async function core(fate) {
-  const sock = path.join(DIR, `c${++n}.sock`), log = path.join(DIR, `hc${n}.log`), hc = path.join(DIR, `hc${n}`), typed = [];
+  const sock = path.join(DIR, `c${++n}.sock`), log = path.join(DIR, `hc${n}.log`), hc = path.join(DIR, `hc${n}`), typed = [], conns = new Set();
   fs.writeFileSync(log, "");
   fs.writeFileSync(hc, `#!/bin/sh\nfor last; do :; done\nprintf '%s|%s\\n' "$HC_TERMINAL_ID$HC_SCOPE$HC_TERMINAL_SOCKET" "$last" >> '${log}'\n`, { mode: 0o755 });
   const server = net.createServer((conn) => {
+    conns.add(conn);
     let line = Promise.resolve(), buf = "", open = true;
     conn.on("close", () => { open = false; }).on("error", () => {}).on("data", (chunk) => {
       buf += chunk;
@@ -44,7 +45,7 @@ async function core(fate) {
   });
   await new Promise((r) => server.listen(sock, r));
   const runner = createFastHcRunner({ hcBin: hc, socketPath: sock, env: { PATH: process.env.PATH, HC_TERMINAL_ID: "t7", HC_SCOPE: "space", HC_TERMINAL_SOCKET: "/x" } });
-  return { runner, typed, byHc: () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => l.split("|")), close: () => { runner.close(); server.close(); } };
+  return { runner, typed, byHc: () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => l.split("|")), close: () => { runner.close(); for (const c of conns) c.destroy(); server.close(); } };
 }
 
 test("CR1: a text or key is typed once, or it failed and is never typed later", posix, async () => {
