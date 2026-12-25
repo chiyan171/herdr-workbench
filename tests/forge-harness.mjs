@@ -31,7 +31,7 @@ W.exec = (cmd, args, opts = {}) => {
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
-    child.on("close", (code) => { resolve({ code, stdout, stderr }); });
+    child.on("error", (e) => resolve({ code: 127, stdout, stderr: e.message })).on("close", (code) => { resolve({ code, stdout, stderr }); });
   });
 };
 // An element that remembers its children and handlers, so a test can press a button by its id.
@@ -68,7 +68,7 @@ W.Text = class Text {
 };
 export const cx = W.cx = {
   bind_keys() {}, notify() {}, stop_propagation() {}, open_url() {}, write_to_clipboard(text) { W.clipboard = text; }, focus_handle: () => ({ focus() {}, is_focused: () => true }),
-  sleep: () => new Promise((r) => setTimeout(r, 0)), timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) },
+  sleep: () => new Promise((r) => { if (!W.over) setTimeout(r, 0); }), timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) },
   spawn: (fn) => { W.jobs++; Promise.resolve().then(() => fn(cx)).catch((e) => { W.broke = e; }).finally(() => { W.jobs--; }); },
 };
 // As in Herdr: the cx of a click or a draw is dead once the call is over. A task has one of its own.
@@ -93,7 +93,7 @@ const herdr = `const W = globalThis.__prReview, no = () => null, none = () => []
    openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = () => { W.closed = true; };
   export const nextCommand = () => { W.loops++; return new Promise((ok) => { W.command = (c) => { W.loops--; ok(c); }; }); }, // W.command: gives it to the view that began to wait last
    watchFolder = (dir) => { if (W.watch) return W.watch(dir); W.loops++; return new Promise(() => {}); }, home = () => W.home, appHome = home, window = () => ({ active: true, visible: true, platform: W.platform });
-  export const readTextFile = async () => null, writeTextFile = async () => {};`;
+  export const readTextFile = async (...a) => W.text?.(...a) ?? null, writeTextFile = async () => {};`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
 export const kept = new Map();
