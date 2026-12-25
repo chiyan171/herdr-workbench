@@ -1,0 +1,7 @@
+#!/bin/sh
+# Runs on every ref update, so node starts only when a branch goes, or moves while there are branches on record.
+[ "$1" = prepared ] || exit 0
+moves=$(grep ' refs/heads/') || exit 0
+command -v node >/dev/null || exit 0
+printf '%s\n' "$moves" | grep -q '^[0-9a-f]* 0*  *refs/' || git config --get-regexp '^branch\..*\.finishowner$' >/dev/null || exit 0
+printf '%s\n' "$moves" | node "$(dirname "$0")/../scripts/finish-work.mjs" hook-refs

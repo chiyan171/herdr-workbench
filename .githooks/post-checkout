@@ -1,0 +1,4 @@
+#!/bin/sh
+# Puts a branch an agent just made on record. Never fails a checkout.
+[ "$3" = 1 ] && command -v node >/dev/null && node "$(dirname "$0")/../scripts/finish-work.mjs" hook-created "$@"
+exit 0
