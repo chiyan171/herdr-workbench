@@ -328,6 +328,7 @@ async function openHost(home) {
     execFileSync("/usr/bin/swiftc", ["-Onone", SWIFT, "-o", path.join(tmp, "herdr-webview"), "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 60000 });
     hostBin = path.join(tmp, "herdr-webview");
   }
+  fs.rmSync(state, { force: true }); // of the host before this one
   const child = spawn(hostBin, [state, root], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: home } }); // its web data stays out of the person's Library
   const close = async () => { child.kill(); await new Promise((r) => (child.exitCode === null && child.signalCode === null ? child.once("exit", r) : r())); };
   try {
