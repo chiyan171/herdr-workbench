@@ -2,7 +2,7 @@
 // The box is this machine through a fake `hc` that cuts output at 8 MB and still exits 0, as the real one does.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { registerHooks } from "node:module";
@@ -109,8 +109,8 @@ async function until(e, want, ms = 8000) {
   assert.fail(`the preview shows ${JSON.stringify(shown(e.doc()))}, not ${want}`);
 }
 
-const ask = async (ep, body) => {
-  const { port, token } = JSON.parse(fs.readFileSync(`${root}/daemon.json`, "utf8"));
+const ask = async (ep, body, at = root) => {
+  const { port, token } = JSON.parse(fs.readFileSync(`${at}/daemon.json`, "utf8"));
   const r = await fetch(`http://127.0.0.1:${port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-docview-token": token }, body: JSON.stringify(body) });
   return { ok: r.ok, ...(await r.json()) };
 };
@@ -397,20 +397,56 @@ test("DN12: whatever happens to the files, here and on the box, the pane soon sh
 });
 
 test("DN13: a document, a picture and a text of any size come whole from the box, and one that fits a call costs one call", posix, async () => {
-  const limit = 8 * 1024 * 1024;
-  for (let seed = 1; seed <= 3; seed++) {
-    const g = rnd(seed), size = [g.int(5000), limit + 1 + g.int(3), limit + g.int(3e6)][seed - 1], name = `${tmp}/${g.pick(["a b", "中文", "it's $(x)", "-n"])} ${seed}`;
-    const bytes = randomBytes(size), doc = `${name}.${g.pick(["docx", "pdf"])}`; fs.writeFileSync(doc, bytes);
-    const from = calls(), got = await ask("/fetch", { path: doc, on: "box", fresh: true });
-    assert.ok(got.ok && fs.readFileSync(got.local).equals(bytes), `seed ${seed}, a document of ${size} bytes: ${got.error ?? `${fs.statSync(got.local).size} came`}`);
-    if (size < 7.9e6) assert.equal(calls() - from, 1, `seed ${seed}: calls for ${size} bytes`);
-    const line = `${g.pick(["一行", "x", "😀"])},${g.int(1e9)}\n`, words = line.repeat(Math.ceil((size + 1) / Buffer.byteLength(line))), text = `${name}.csv`; fs.writeFileSync(text, words);
-    const read = await previews.readLargeText(text, "box");
-    assert.ok(read === words, `seed ${seed}: ${read.length} of ${words.length} letters came`);
-    const side = 1 + Math.floor(Math.sqrt(size / 3)), pic = `${name}.png`; fs.writeFileSync(pic, png(side));
-    const media = await previews.readMedia(pic, "box", "image", await previews.stamp(pic, "box"), null, 1);
-    assert.deepEqual([media.width, media.height], [side, side], `seed ${seed}`);
-  }
+  // All is 32 times smaller than it is, so that it is quick: the limit of a call, and what the programs take for it. DN5 to DN8 have the real sizes.
+  const limit = 8 * 1024 * 1024 / 32, less = `${tmp}/less`, hc2 = `${less}/.local/bin/hc`, real = W.exec; fs.mkdirSync(path.dirname(hc2), { recursive: true });
+  fs.writeFileSync(hc2, fs.readFileSync(hc, "utf8").replace("head -c 8388608", `head -c ${limit}`), { mode: 0o755 });
+  fs.writeFileSync(`${less}/small.mjs`, `import { registerHooks } from "node:module";
+    registerHooks({ load(url, ctx, next) { const r = next(url, ctx); return /\\/(hc-stream|docview-daemon)\\.mjs$/.test(url) ? { ...r, source: String(r.source).replace("const PIECE = 2 * 1024 * 1024;", "const PIECE = 131072;").replace(/800000(?=[01]\\b)/g, "25000") } : r; } });`);
+  const env2 = { ...env, HOME: less, USERPROFILE: less, HERDR_HC_BIN: hc2, PATH: `${path.dirname(hc2)}${path.delimiter}${process.env.PATH}`, NODE_OPTIONS: `--import=${less}/small.mjs`, DOCVIEW_NO_NATIVE: "1" };
+  W.exec = (cmd, args, { on } = {}) => new Promise((done) => execFile(on ? hc2 : cmd, on ? ["exec", "--on", on, "--", cmd, ...args] : args, { env: env2 }, (e, stdout, stderr) => done({ code: e ? (typeof e.code === "number" ? e.code : 127) : 0, stdout, stderr })));
+  const daemon2 = spawn(process.execPath, [fileURLToPath(new URL("docview/docview-daemon.mjs", mods)), `${less}/daemon.json`, less], { stdio: "ignore", env: env2 });
+  try {
+    for (let i = 0; i < 200 && !fs.existsSync(`${less}/daemon.json`); i++) await sleep(50);
+    for (let seed = 1; seed <= 3; seed++) {
+      const g = rnd(seed), size = [g.int(5000), limit + 1 + g.int(3), limit + g.int(1e5)][seed % 3], name = `${tmp}/${g.pick(["a b", "中文", "it's $(x)", "-n"])} ${seed}`;
+      const bytes = randomBytes(size), doc = `${name}.${g.pick(["docx", "pdf"])}`; fs.writeFileSync(doc, bytes);
+      const from = calls(), got = await ask("/fetch", { path: doc, on: "box", fresh: true }, less);
+      assert.ok(got.ok && fs.readFileSync(got.local).equals(bytes), `seed ${seed}, a document of ${size} bytes: ${got.error ?? `${fs.statSync(got.local).size} came`}`);
+      if (size < 2.4e5) assert.equal(calls() - from, 1, `seed ${seed}: calls for ${size} bytes`);
+      const line = `${g.pick(["一行", "x", "😀"])},${g.int(1e9)}\n`, words = line.repeat(Math.ceil((size + 1) / Buffer.byteLength(line))), text = `${name}.csv`; fs.writeFileSync(text, words);
+      const read = await previews.readLargeText(text, "box");
+      assert.ok(read === words, `seed ${seed}: ${read.length} of ${words.length} letters came`);
+      const side = 1 + Math.floor(Math.sqrt(size / 3)), pic = `${name}.png`; fs.writeFileSync(pic, png(side));
+      const media = await previews.readMedia(pic, "box", "image", await previews.stamp(pic, "box"), null, 1);
+      assert.deepEqual([media.width, media.height], [side, side], `seed ${seed}`);
+    }
+  } finally { W.exec = real; daemon2.kill("SIGKILL"); }
+});
+
+test("DN20: a picture of a page or a diagram whose size was cut in the writing is made again, and one that is whole is not", posix, async () => {
+  const state = `${W.app}/data/file-editor-preview/html-daemon.json`; let made = [], damaged = 0;
+  const maker = http.createServer(async (req, res) => {
+    let body = ""; for await (const part of req) body += part;
+    if (req.url === "/health") return res.end("{}");
+    const { outPath, code } = JSON.parse(body), key = outPath ?? code; made.push(key);
+    const side = key.length, size = { width: side * 2, height: side + 900, displayWidth: side, displayHeight: side + 450 }, file = outPath ?? `${W.app}/data/file-editor-preview/mermaid-cache/${createHash("sha256").update(`v1\0${0}\0${code}`).digest("hex").slice(0, 32)}.png`;
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, "picture");
+    if (code) fs.writeFileSync(file.replace(/png$/, "json"), JSON.stringify(size));
+    res.end(JSON.stringify({ ok: true, ...(code ? { file } : {}), ...size }));
+  }).listen(0, "127.0.0.1");
+  await new Promise((r) => maker.once("listening", r));
+  fs.mkdirSync(path.dirname(state), { recursive: true }); fs.writeFileSync(state, JSON.stringify({ v: 3, host: "127.0.0.1", port: maker.address().port, token: "x" }));
+  try {
+    for (let seed = 1; seed <= 60; seed++) {
+      const g = rnd(seed), page = seed % 2 === 0, file = `${tmp}/page ${seed}.html`; fs.writeFileSync(file, "<p>x".repeat(1 + g.int(50)));
+      const show = async () => { const { cached, ...p } = page ? await previews.readTextPreview("html", file, null, "") : await previews.renderMermaidDiagram(`graph TD; a${seed}-->b`); return p; };
+      made = []; const first = await show(); assert.equal(made.length, 1, `seed ${seed}`); assert.ok(first.width > 0 && first.height > 0);
+      assert.deepEqual(await show(), first, `seed ${seed}`); assert.equal(made.length, 1, `made again for nothing, seed ${seed}`);
+      const meta = `${W.app}/${first.asset}`.replace(/\.\w+$/, ".json"), text = fs.readFileSync(meta, "utf8"), cut = g.int(text.length); fs.writeFileSync(meta, text.slice(0, cut)); damaged++;
+      assert.deepEqual(await show(), first, `seed ${seed}, a ${page ? "page" : "diagram"}, cut at ${cut}`); assert.equal(made.length, 2, `seed ${seed}`);
+    }
+  } finally { maker.close(); maker.closeAllConnections(); }
+  assert.equal(damaged, 60);
 });
 
 test("DN14: a long CSV of any shape is read in short stretches, and each page shows the rows of the file", posix, async () => {

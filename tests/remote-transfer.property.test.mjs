@@ -26,7 +26,7 @@ function makeFakeHc(tmp, extraEnv = {}) {
   fs.mkdirSync(bin, { recursive: true });
   const hc = path.join(bin, "hc");
   // Fake `hc exec`: runs the command here, with paths under /remote moved to a mirror folder, and has the real one's
-  // limits (measured on hc 0.1.23): output over 8 MB is cut and exits 0, input over 8 MB is refused.
+  // limits (measured on hc 0.1.23): output over 8 MB is cut and exits 0, input over 8 MB is refused. FAKE_HC_LIMIT: another limit.
   // FAKE_HC_CUT=N: the line is lost on call N and stays lost. FAKE_HC_STEP=N + FAKE_HC_DO: runs DO before call N.
   fs.writeFileSync(hc, `#!/bin/sh
 [ -n "$FAKE_HC_FAIL" ] && { echo "fake hc failed" >&2; exit "$FAKE_HC_FAIL"; }
@@ -38,7 +38,7 @@ while [ "$1" != "--" ]; do
   shift
 done
 shift
-[ "$(($(wc -c < "$in")))" -gt 8388608 ] && { echo '{"error":{"kind":"invalid_params","message":"at most 8 MB piped in"}}' >&2; exit 6; }
+[ "$(($(wc -c < "$in")))" -gt "\${FAKE_HC_LIMIT:-8388608}" ] && { echo '{"error":{"kind":"invalid_params","message":"at most 8 MB piped in"}}' >&2; exit 6; }
 [ "$call" -ge "\${FAKE_HC_CUT:-999}" ] && { echo '{"error":{"kind":"unavailable","message":"lost the line to box during the call"}}' >&2; exit 5; }
 for a do
   shift
@@ -46,7 +46,7 @@ for a do
   set -- "$@" "$a"
 done
 "$@" < "$in" > "$io/out"; code=$?
-head -c 8388608 "$io/out"
+head -c "\${FAKE_HC_LIMIT:-8388608}" "$io/out"
 exit $code
 `, { mode: 0o755 });
   const remoteRoot = path.join(tmp, "remote-mirror");
@@ -309,18 +309,21 @@ test("RT9: a transfer too slow for one exec says so and removes its temp file", 
 });
 
 // RT10: sizes on both sides of what one call carries, any names, a line lost at any call, and files of the person beside it.
+// All is smaller than it is, so that it is quick: a call carries 256 KB, and the two programs send 128 KB at a time.
 test("RT10: a transfer of any size and name brings the whole file or none, and touches no other file", { skip: process.platform === "win32" && "POSIX fake hc", timeout: 120000 }, async () => {
   // Herdr lets a mod write with `fs/promises` only in its own data folder.
   const refuse = async (p) => { throw new Error(`'${p}' is outside every granted write root`); }, real = { ...fs.promises };
   for (const k of ["mkdir", "writeFile", "appendFile", "rename", "copyFile", "open"]) fs.promises[k] = refuse;
   syncBuiltinESMExports();
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rt10-")), limit = 8 * 1024 * 1024, noise = randomBytes(limit + 3e6);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rt10-")), limit = 8 * 1024 * 1024 / 32, noise = randomBytes(limit + 1e5), small = path.join(tmp, "small.mjs");
+  fs.writeFileSync(small, `import { registerHooks } from "node:module";
+    registerHooks({ load(url, ctx, next) { const r = next(url, ctx); return url.endsWith("/hc-stream.mjs") ? { ...r, source: String(r.source).replace("const PIECE = 2 * 1024 * 1024;", "const PIECE = 131072;") } : r; } });`);
   try {
     let lost = 0, whole = 0;
     for (let seed = 1; seed <= 16; seed++) {
       const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], opts = platforms(tmp)[(seed >> 3) & 1];
-      const up = seed % 2 === 0, size = [() => int(4000), () => limit + 1 + int(3e6 - 1), () => limit - int(3), () => limit + 1 + int(3e6 - 1)][(seed >> 1) % 4](), bytes = noise.subarray(0, size);
-      const name = `${pick(["a", "-n", "报告", "it's $(x)", "b c", ...(opts.platform === "macos" ? ["p\\q"] : [])])}${seed}${pick(["", ".tar.gz", ".log"])}`, cut = seed % 5 ? 999 : 1 + int(6);
+      const up = seed % 2 === 0, size = [() => int(4000), () => limit + 1 + int(1e5 - 1), () => limit - int(3), () => limit + 1 + int(1e5 - 1)][(seed >> 1) % 4](), bytes = noise.subarray(0, size);
+      const name = `${pick(["a", "-n", "报告", "it's $(x)", "b c", ...(opts.platform === "macos" ? ["p\\q"] : [])])}${seed}${pick(["", ".tar.gz", ".log"])}`, cut = seed % 5 ? 999 : 1 + int(4);
       const say = `seed ${seed}, ${opts.platform}, ${up ? "to" : "from"} the machine, ${size} bytes, ${JSON.stringify(name)}, cut at call ${cut}`;
       const there = path.join(tmp, `remote-mirror/remote/${seed}`), home = path.join(tmp, "home"), here = path.join(home, "Downloads"), out = path.join(tmp, "mine", String(seed));
       for (const d of [there, out]) fs.mkdirSync(d, { recursive: true });
@@ -329,7 +332,8 @@ test("RT10: a transfer of any size and name brings the whole file or none, and t
       const [from, to] = up ? [out, there] : [there, here], beside = {};
       if (up || seed % 7 !== 3) { fs.mkdirSync(to, { recursive: true }); for (const end of [".tmp", ".herdr-up", ".herdr-dl", ".part", ...(up || seed % 3 ? [] : [""])]) { beside[name + end] = `mine ${end}`; fs.writeFileSync(path.join(to, name + end), beside[name + end]); } }
       fs.writeFileSync(path.join(from, name), bytes);
-      const { localExec } = makeFakeHc(tmp, { FAKE_HC_CUT: String(cut) }); let got = null, error = null;
+      const { localExec: exec } = makeFakeHc(tmp, { FAKE_HC_CUT: String(cut), FAKE_HC_LIMIT: String(limit), NODE_OPTIONS: `--import=${small}` }); let got = null, error = null;
+      const localExec = (cmd, args, o) => exec(cmd, args.map((a) => a.replaceAll("2097152", "131072")), o);
       try { got = up ? path.join(to, (await uploadLocalFile(path.join(from, name), "box", `/remote/${seed}`, localExec, opts)).name) : await downloadRemoteToDownloads("box", `/remote/${seed}/${name}`, localExec, home, opts); } catch (e) { error = e.message; }
       const now = Object.fromEntries((fs.existsSync(to) ? fs.readdirSync(to) : []).map((n) => [n, n in beside ? fs.readFileSync(path.join(to, n), "utf8") : "new"]));
       if (got) { whole++; assert.ok(fs.readFileSync(got).equals(bytes), `whole, ${say}`); assert.deepEqual(now, { ...beside, [path.basename(got)]: "new" }, say); if (up || !(name in beside)) assert.equal(path.basename(got), name, say); }

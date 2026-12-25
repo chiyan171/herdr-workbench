@@ -27,7 +27,7 @@ W.el = (kind) => {
       else if (k === "child") node.kids.push(a[0]);
       else if (k === "children") node.kids.push(...a[0]);
       else if (k === "when") { if (a[0]) a[1](self); }
-      else if (k === "hover") a[0](W.el("style"));
+      else if (k === "hover") { const under = W.el("style"); a[0](under); node.hover = under.node; }
       else if (k.startsWith("on_")) node.on[k] = a.at(-1);
       else node.said[k] = a;
       return self;
@@ -41,7 +41,7 @@ W.find = (el, id) => { const n = el?.node ?? el; if (n?.id === id) return n; for
 W.Text = class { static new(o) { return Object.assign(new W.Text(), { text: o?.value ?? "", heard: {} }); } on(e, f) { this.heard[e] = f; } value() { return this.text; } set_value(t) { this.text = t; } type(t) { this.text = t; this.heard.change?.({}, W.cx); } set_selected_range() {} focus() {} release() {} };
 const kit = `const W = globalThis.__filesPanel; export class View {}
   export const div = () => W.el("div"), svg = () => W.el("svg"), image = svg, v_flex = div, h_flex = div, v_virtual_list = W.list, PathBuilder = {};
-  export const Input = { new: svg }, Textarea = Input, Editor = Input, TextView = { markdown: svg }, Checkbox = Input, Scrollbar = { vertical: svg, horizontal: svg };
+  export const Input = { new: svg }, Textarea = Input, Editor = Input, TextView = { markdown: svg }, Checkbox = Input, Scrollbar = { vertical: (id) => W.el("scrollbar").id(id), horizontal: (id) => W.el("scrollbar").id(id) };
   export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) }, ScrollHandle = VirtualListScrollHandle, InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
 // The panel warms up a daemon for documents: a real one would outlive these tests.
 const herdr = `const W = globalThis.__filesPanel, none = () => [];
@@ -403,4 +403,17 @@ test("FPN14: whatever ripgrep does, or if it never ends, Docs lists every docume
     assert.ok(indexed > 0, `seed ${seed}`); assert.deepEqual([f.doc.index.items.map((x) => x[0] ?? x.path).sort(), f.doc.error], [[...names].sort(), null], `seed ${seed}: ripgrep ${rg}`);
     f.close();
   }
+});
+
+test("FPN15: every scrollbar of the panel and its menus is a thin, faint one over what scrolls, and shows itself under the pointer", posix, async () => {
+  const seen = new Set();
+  const look = (el, over, say) => { const n = el?.node ?? el; for (const k of n?.kids ?? []) { const c = k?.node ?? k; if (c?.kind === "scrollbar") { seen.add(c.id); assert.ok(n.said.opacity?.[0] <= 0.5 && n.said.w?.[0] <= 12 && n.said.absolute && n.hover.said.opacity[0] > 0.5, `${c.id}: ${JSON.stringify(n.said)}, ${say}`); } look(k, n, say); } };
+  for (let seed = 1; seed <= 4; seed++) {
+    const g = rnd(seed), root = `${tmp}/bars ${seed}`, count = 1 + g.int(80); fs.mkdirSync(root);
+    for (let i = 0; i < count; i++) fs.writeFileSync(`${root}/${i}.${g.pick(["md", "js"])}`, "x");
+    world(root); const f = start(); draw(f); await settle();
+    for (const mode of ["files-mode-docs", "files-mode-tree"]) { click(f, mode); await settle(); look(draw(f), null, `seed ${seed}, ${count} files, ${mode}`); }
+    f.close();
+  }
+  assert.deepEqual([...seen].sort(), ["files-docs-list", "files-tree-vlist"]);
 });

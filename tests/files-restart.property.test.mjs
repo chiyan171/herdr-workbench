@@ -14,9 +14,9 @@ const at = W.at = (path, on) => `${on ?? ""}\n${path}`;
 const TEXT = "one\ntwo\nthree\n";
 
 // Every element and handle: any call on it gives itself back. The words it was given are in `said`.
-W.said = new Set();
+W.said = new Set(); W.ids = []; W.wrote = [];
 W.el = new Proxy(() => W.el, {
-  get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : k === "on_item_click" ? (fn) => { W.clickItem = fn; return W.el; } : k === "when" ? (yes, then) => (yes ? then(W.el) : W.el) : W.el),
+  get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : k === "id" ? (id) => { W.ids.push(id); return W.el; } : k === "on_item_click" ? (fn) => { W.clickItem = fn; return W.el; } : k === "when" ? (yes, then) => (yes ? then(W.el) : W.el) : W.el),
   apply: (_t, _self, args) => { for (const word of args) if (typeof word === "string") W.said.add(word); return W.el; },
 });
 W.theme = new Proxy({}, { get: () => "#808080" });
@@ -61,7 +61,7 @@ const kit = `${head}
   export const InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
 const herdr = `${head}
   export const props = () => W.props, spaces = () => W.spaces, panes = () => W.panes, exec = (...a) => W.exec(...a), run = (...a) => W.run(...a);
-  export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
+  export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { if (W.drawing) W.wrote.push(k); W.shared[k] = v; };
   export const focused = () => ({ space: "s1", tab: "t1" }), layout = () => ({}), layoutOptions = layout, settings = layout, keys = () => [], terminals = keys, machines = keys;
   export const theme = () => W.theme, checking = () => false, home = () => "/home/me", appHome = () => "/no/such/folder", window = () => ({ active: true, visible: true, platform: "macos" });
   export const readTextFile = async (path, o) => { await W.disk; return W.files.get(W.at(path, o?.on)) ?? null; }, writeTextFile = async (path, text, was) => { if (was !== undefined && (W.files.get(W.at(path)) ?? null) !== was) throw new Error("The file changed"); W.files.set(W.at(path), text); };
@@ -127,6 +127,13 @@ async function start(props, name = "Files") {
   e.init({}, cx); e.render(cx);
   await settle();
   return e;
+}
+// The ids of one draw, which says nothing to others: Herdr would draw them all again, and so on without end.
+function draw(e, say = "") {
+  W.ids = []; W.wrote = []; W.drawing = true; try { e.render(cx); } finally { W.drawing = false; }
+  assert.deepEqual(W.wrote, [], `said to others by a draw, ${say}`);
+  assert.deepEqual(W.ids.filter((id, i) => W.ids.indexOf(id) !== i), [], `ids drawn twice, ${say}`);
+  return W.ids;
 }
 async function restart(e, name) {
   await e.close(); await settle();
@@ -430,7 +437,7 @@ test("FR12: files opened in several Spaces, however fast the person goes from on
       const arrive = async (sp) => {
         const { props, name } = asked[sp], id = `${sp} files ${did.length}`; delete asked[sp]; did.push(`the tab of ${sp} is there`);
         W.spaces.find((s) => s.id === sp).tabs.push({ id, name }); W.panes.push({ pane: id, tab: id, mod: "file-editor" });
-        tabs[sp] = { props, id, e: new FileEditor() }; await inTab(sp, (e) => { e.init({}, cx); e.render(cx); });
+        tabs[sp] = { props, id, e: new FileEditor() }; await inTab(sp, (e) => { e.init({}, cx); draw(e, say()); });
       };
       for (let step = 0; step < 12; step++) {
         const sp = pick(W.spaces), who = pick(Object.keys(ways)), file = `f${step}.js`; for (const s of W.spaces) s.active = s === sp;
@@ -442,7 +449,7 @@ test("FR12: files opened in several Spaces, however fast the person goes from on
         const made = W.runs.filter(([name]) => name === "tab.new").map(([, a]) => a);
         assert.deepEqual(made.map((a) => [a.space, a.mod]), tabs[sp.id] || (asked[sp.id] && !late) ? [] : [[sp.id, "file-editor"]], say());
         if (made.length) asked[sp.id] = { ...made[0], at: now };
-        for (const id of Object.keys(tabs)) await inTab(id, (e) => { e.render(cx); });
+        for (const id of Object.keys(tabs)) await inTab(id, (e) => { draw(e, say()); });
         now += int(8) ? 1 + int(150) : 1600;
         if (int(3) === 0) for (const id of Object.keys(asked)) if (int(2)) await arrive(id);
         const shut = pick(Object.keys(tabs)); // one that is closed is made again at once
@@ -457,4 +464,29 @@ test("FR12: files opened in several Spaces, however fast the person goes from on
     }
   } finally { Date.now = clock; }
   assert.ok(again > 5 && closed > 5, `${again} again, ${closed} closed`);
+});
+
+test("FR13: whichever files are shown on the two sides, each side has one status bar and one bar of links, the same from file to file", async () => {
+  let two = 0, links = 0;
+  for (let seed = 1; seed <= 25; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), did = [], say = () => `seed ${seed}: ${did.join("; ")}`;
+    space(null); const names = Array.from({ length: 5 }, (_, i) => `${i}.${["js", "svg"][int(2)]}`);
+    for (const n of names) W.files.set(at(`/w/${n}`), `<svg><a href="https://${n}.example.com/">x</a></svg>\n`);
+    openWorkspaceFile({ path: `/w/${names[0]}` }); const e = await start(made().props);
+    for (let step = 0; step < 14; step++) {
+      const name = names[int(5)], aside = int(3) === 0; did.push(`${name}${aside ? " on the other side" : ""}`);
+      W.shared["file-editor.open"] = { space: "s1", tab: "t2", path: `/w/${name}`, on: null, aside, at: Date.now() + seed * 100 + step };
+      e.render(cx); await settle();
+      const shown = e.sides.map((side) => [side.k, e.doc(side) ?? null]);
+      // The picture of an SVG is there: its links stand over it.
+      for (const [, d] of shown) if (d?.path.endsWith("svg")) { d.preview = true; d.media = { asset: "x.svg", width: 9, height: 9 }; d.mediaError = null; }
+      const ids = draw(e, say()), bars = (what) => ids.filter((id) => id.startsWith(what)).sort();
+      assert.deepEqual(bars("fe-status-"), shown.map(([k]) => `fe-status-${k}`).sort(), say());
+      const linked = shown.filter(([, d]) => d?.path.endsWith("svg")).map(([k]) => `fe-source-links-${k}`).sort(); links += linked.length;
+      assert.deepEqual(bars("fe-source-links-"), linked, say());
+      if (shown.length > 1) two++;
+    }
+    await e.close();
+  }
+  assert.ok(two > 50 && links > 50, `${two} with two sides, ${links} bars of links`);
 });
