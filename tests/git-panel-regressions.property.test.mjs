@@ -902,8 +902,8 @@ async function using(kind) {
 }
 
 test("GIT-6c: a text goes with the pull request it was written for and the commit that shows, and is there until it is sent", async () => {
-  for (let seed = 1; seed <= 9; seed++) {
-    const d = dice(seed), kind = d.of(["github", "github", "gitlab"]), at = (await places()).filter((c) => (kind === "github" ? c.remotes.github : c.remotes.gitlab)), wrote = new Map();
+  for (let seed = 1; seed <= 15; seed++) {
+    const d = dice(seed), kind = seed > 9 ? "gitlab" : d.of(["github", "github", "gitlab"]), at = (await places()).filter((c) => (kind === "github" ? c.remotes.github : c.remotes.gitlab)), wrote = new Map();
     let during = async () => {}, down = "", n = 0;
     const hub = server(d, { hold: async (what) => { if (what === "comment" || what === "review") { const go = during; during = async () => {}; await go(); } }, refuse: (what) => what === down }), w = await using(kind), f = w.f;
     let ctx = d.of(at);
@@ -914,10 +914,13 @@ test("GIT-6c: a text goes with the pull request it was written for and the commi
     const choose = async () => { ctx = d.of(at); w.draw(ctx); await read(); if (d.yes(0.3)) { f.selectRepoScope(ctx, d.of(["all", "current"]), "", w.live); await read(); } f.loadDetail(ctx, d.of(f.items).key, w.live); await read(); w.draw(ctx); };
     const write = () => { const text = d.yes(0.15) ? "" : `text ${++n}`; wrote.set(id(), text); f.commentInput.type(text); };
     await choose();
+    let last = "";
     for (let step = 1; step <= 9; step++) {
       const said = `step ${step}`;
       right(said);
-      const what = d.of(["choose", "write", "send-cm", "rev-ap", "rev-rc", "rev-ap", "push", "list"]);
+      // A push matters to who looks at the old commit, so an approval often comes next.
+      const what = last === "push" && d.yes(0.7) ? "rev-ap" : d.of(["choose", "write", "send-cm", "rev-ap", "rev-rc", "rev-ap", "push", "list"]);
+      last = what;
       if (what === "choose") await choose();
       else if (what === "write") write();
       else if (what === "push") hub.push(...id().split(" "));
@@ -926,7 +929,7 @@ test("GIT-6c: a text goes with the pull request it was written for and the commi
         if (d.yes(0.5)) write();
         const [repo, number] = id().split(" "), whose = id(), text = wrote.get(whose) ?? "", seen = f.detail?.headSha, moved = seen !== hub.head(repo, number);
         if (what !== "send-cm") assert.ok(text === f.commentInput.value() && find(w.draw(ctx), `fg-${what}-${f.selectedKey}`).kids.map(String).join("").includes(what === "rev-ap" ? seen.slice(0, 7) : ""), `seed ${seed}, ${said}: the button names the commit`);
-        down = d.yes(0.3) ? d.of(["comment", "review"]) : "";
+        down = d.yes(0.4) ? d.of(["comment", "comment", "review"]) : "";
         during = d.yes() ? async () => { await choose(); if (d.yes()) write(); } : async () => {};
         hub.sent.length = 0; W.notes = [];
         const later = () => wrote.get(whose) ?? "";
@@ -1013,6 +1016,38 @@ test("GIT-20: whatever the order of the answers, only what belongs to the shown 
     right("the end");
     const want = !ctx.remotes[kind] && f.explicitCurrent ? [] : [3, 4, 5, 6, 7].filter((n) => f.state === "all" || { 6: "merged", 7: "closed" }[n] === f.state || (n < 6 && f.state === "open"));
     assert.deepEqual([f.loading, [...new Set(f.items.map((x) => x.number))].sort()], [false, want], `seed ${seed}: the end`);
+  }
+});
+
+test("GIT-26: what was begun for one pull request ends with it: after a click on anything else no page is still being read, and no diff of another one is shown", async (t) => {
+  t.after(() => forgeCli.saveForgeConfig({}));
+  for (let seed = 1; seed <= 12; seed++) {
+    const d = dice(seed * 9973), kind = d.of(["github", "gitlab"]), at = (await places()).filter((c) => c.remotes[kind]), held = [];
+    let slow = false;
+    server(d, { hold: (what) => (slow && what === "view" ? new Promise((go) => { held.push(go); }) : null) });
+    // Only what an account with a token has seen is kept, and shows at once. The proxy: asked by the program, not by fetch.
+    const own = (host) => ({ activeProfileId: "a", profiles: [{ id: "a", host, token: `tok-${seed}`, proxy: "http://127.0.0.1:9" }] });
+    await forgeCli.saveForgeConfig({ github: own("github.com"), gitlab: own("gitlab.com") });
+    const w = await using(kind), f = w.f, tab = (s) => w.press(ctx, `fg-${kind}-st-${s}`), all = ["open", "merged", "closed", "all"];
+    let ctx = d.of(at);
+    // Every list was seen before, so each shows at once.
+    w.draw(ctx); await w.calm();
+    for (const s of all) { tab(s); await w.calm(); w.draw(ctx); await w.calm(); }
+    for (let step = 1; step <= 6; step++) {
+      const key = d.of(f.items)?.key, begun = d.of(["page", "diff"]), then = d.of(["tab", "tab", "account", "scope", "place"]), said = `seed ${seed}, step ${step}: ${begun}, then ${then}`;
+      f.loadDetail(ctx, key, w.live); await w.calm();
+      if (begun === "diff") { f.subTab = "files"; w.press(ctx, `fg-load-diff-${key}`); await w.calm(); assert.ok(f.diffPreview, said); f.subTab = "overview"; }
+      else { slow = true; w.press(ctx, `fg-${kind}-ref`); await w.calm(() => held.length); assert.equal(held.length, 1, said); }
+      if (then === "tab") tab(d.of(all.filter((s) => s !== f.state)));
+      else if (then === "account") f.showAs(ctx, w.live, { [kind]: f.cfg });
+      else if (then === "scope") f.selectRepoScope(ctx, d.of(["all", "current"]), "", w.live);
+      else ctx = d.of(at);
+      slow = false; w.draw(ctx);
+      for (const go of held.splice(0)) go();
+      await w.calm(); w.draw(ctx);
+      assert.equal(f.detailLoading, false, `${said}: a page is still being read`);
+      if (f.diffPreview) assert.equal(f.diffPreview, `diff of ${f.items.find((x) => x.key === f.selectedKey)?.title}`, said);
+    }
   }
 });
 
@@ -1119,8 +1154,8 @@ test("PRA6: a pull request goes to an agent of its repository or to nobody, the 
   const app = repo("https://github.com/o/app.git"), other = repo("https://github.com/o/other.git"), fork = repo("https://github.com/me/app.git"), dirs = [app.root, `${app.root}-tree`, fork.root, other.root, tmp];
   fork.git("remote", "add", "upstream", "https://github.com/o/app.git");
   app.git("worktree", "add", "-q", "--detach", dirs[1]);
-  for (let seed = 1; seed <= 10; seed++) {
-    const d = dice(seed), at = Array.from({ length: d.n(5) }, () => ({ root: d.of(dirs), on: d.yes(0.2) ? "box" : null, shell: d.yes(0.25) }));
+  for (let seed = 1; seed <= 14; seed++) {
+    const d = dice(seed * 9973), at = Array.from({ length: d.n(5) }, () => ({ root: d.of(dirs), on: d.yes(0.2) ? "box" : null, shell: d.yes(0.25) }));
     const w = await withAgents(app, pull, at), inner = W.exec, gone = new Set(at.map((_, i) => `x${i}`).filter(() => d.yes(0.25)));
     // As agent-send.mjs: the list of panes can be old, and a pane whose agent has quit is a shell by now.
     W.exec = async (cmd, args, opts) => (args[0]?.endsWith("agent-send.mjs") && gone.has(args[4]) && args[3] ? { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "no_agent", said: "Agent 已退出" } }) } : inner(cmd, args, opts));
