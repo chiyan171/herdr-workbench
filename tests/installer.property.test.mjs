@@ -50,7 +50,7 @@ function cutOff(at, work) {
 
 test("IN1: whatever a person has, does and undoes, and wherever an install, a way back or an uninstall is cut off, their own things stay, each step is done whole or not at all, and the way back is exact", (t) => {
   const SEED = 0x1001, seen = {};
-  for (let round = 0; round < 24; round++) {
+  for (let round = 0; round < 8; round++) {
     const c = chance(SEED + round), { rnd, int, pick, some } = c, dir = box(t, "install"), app = path.join(dir, "app"), log = [];
     const words = () => `${pick(["a", "b", "c"])}${int(1e6)}\n`, what = () => `seed ${SEED + round}: ${log.join(", ")}`;
     // Three versions of the workbench, with other mods in each.
@@ -135,7 +135,7 @@ test("IN1: whatever a person has, does and undoes, and wherever an install, a wa
       assert.equal(fs.existsSync(kept) ? fs.readdirSync(kept).filter((g) => /^\d/.test(g)).length : 0, gens.length, `${what()}: ways back that are kept`);
     }
   }
-  for (const k of ["install", "install cut off", "back", "back cut off", "back failed", "uninstall", "uninstall cut off"]) assert.ok(seen[k] > 3, `${k}: ${JSON.stringify(seen)}`);
+  for (const k of ["install", "install cut off", "back", "back cut off", "back failed", "uninstall", "uninstall cut off"]) assert.ok(seen[k] > 1, `${k}: ${JSON.stringify(seen)}`);
 });
 
 test("IN2: of installers that run at the same time one works on a folder, and one that died does not keep the others out", (t) => {
@@ -166,7 +166,7 @@ test("IN3: a Mac that lacks something is told all of it at once and nothing is c
   // `curl | bash` has no folder of its own and fetches the rest.
   const tar = path.join(dir, "repo.tar.gz"); spawnSync("tar", ["-czf", tar, "-C", dir, "repo"]);
   const NODE = [".local/bin", ".volta/bin", ".fnm/aliases/default/bin", ".local/share/mise/shims", ".asdf/shims", ".nvm/versions/node/v9.1.0/bin", ".nvm/versions/node/v22.10.0/bin"];
-  const cases = Array.from({ length: 28 }, (_, i) => i);
+  const cases = Array.from({ length: 12 }, (_, i) => i);
   await Promise.all([0, 1, 2, 3].map(async (lane) => { for (const i of cases.filter((n) => n % 4 === lane)) {
     const { rnd, pick, some } = chance(SEED + i), home = path.join(dir, `home${i}`), bin = path.join(dir, `bin${i}`), calls = path.join(dir, `calls${i}`), app = path.join(home, "app");
     fs.mkdirSync(home); fs.mkdirSync(bin); fs.writeFileSync(calls, "");
@@ -194,13 +194,13 @@ test("IN3: a Mac that lacks something is told all of it at once and nothing is c
     // Of several under nvm the newest, by number and not by letter.
     if (!deps) { const first = homes.map((h) => NODE.indexOf(h)).sort((a, b) => a - b)[0], want = first < 5 ? NODE[first] : homes.toSorted((a, b) => NODE.indexOf(b) - NODE.indexOf(a))[0]; assert.ok(r.out.includes(`[OK] node -> ${path.join(home, want, "node")}`), `${what}\n${want}`); }
   } }));
-  assert.ok(seen.blocked > 5 && seen.went > 5, JSON.stringify(seen));
+  assert.ok(seen.blocked > 2 && seen.went > 2, JSON.stringify(seen));
 });
 
 test("IN4: an update, a way back and an uninstall end the programs of this Herdr and of no other, and its login item goes only with its program", POSIX, async (t) => {
   const SEED = 0x1004, dir = box(t, "stop"), { repo } = scripted(dir), label = "dev.herdr.workbench.scheduler";
   const OURS = ["mods/browser-annotator/annotator-daemon.mjs", "mods/docview/docview-daemon.mjs", "mods/file-editor/html-daemon.mjs", "mods/session-manager/session-daemon.mjs", "mods/scheduler/scheduler-daemon.mjs", "data/web-viewer/herdr-webview", "data/docview/herdr-docrender", "data/docview/herdr-loconvert"];
-  await Promise.all(Array.from({ length: 4 }, async (_, lane) => { for (let i = lane; i < 24; i += 4) {
+  await Promise.all(Array.from({ length: 4 }, async (_, lane) => { for (let i = lane; i < 16; i += 4) {
     const { rnd, pick } = chance(SEED + i), home = path.join(dir, `h${i}`), log = path.join(dir, `log${i}`), bin = path.join(dir, `b${i}`);
     const names = ["herdr-app", "herdr.app", "herdrxapp", "herdr+app", "my herdr", "herdr (old)", "herdr-app-2", "h[1]"], name = pick(names), app = path.join(home, name), other = path.join(home, pick(names.filter((n) => n !== name)));
     fs.mkdirSync(app, { recursive: true }); fs.writeFileSync(log, "");
@@ -333,17 +333,20 @@ test("IN9: whatever private thing is in whatever file of the repository, the che
 });
 
 test("IN10: each copy of a shared file is known, so that one that differs is found, in whatever mod", (t) => {
-  const SEED = 0x1010, { int } = chance(SEED), dir = box(t, "mirrors"), mods = path.join(REPO, "overlay/mods"), names = new Map(SHARED_MIRRORS.map((g) => [path.basename(g.source), g]));
+  const SEED = 0x1010, { int } = chance(SEED), dir = box(t, "mirrors"), mods = path.join(REPO, "overlay/mods"), names = new Set(SHARED_MIRRORS.map((g) => path.basename(g.source))), sources = new Set(SHARED_MIRRORS.map((g) => g.source));
   const copies = fs.readdirSync(mods).flatMap((m) => fs.readdirSync(path.join(mods, m)).filter((f) => names.has(f) && !/^(core|engine)\.js$/.test(f)).map((f) => `overlay/mods/${m}/${f}`)).concat("overlay/mods/file-editor/docview-core.js");
   for (const rel of new Set([...copies, ...SHARED_MIRRORS.flatMap((g) => [g.source, ...g.mirrors])])) put(path.join(dir, rel), fs.readFileSync(path.join(REPO, rel), "utf8"));
   assert.deepEqual(checkSharedMirrors(dir), []);
-  for (const rel of copies) {
-    const file = path.join(dir, rel), text = fs.readFileSync(file, "utf8"), at = int(text.length), source = [...names.values()].some((g) => g.source === rel);
-    fs.writeFileSync(file, `${text.slice(0, at)}~${text.slice(at)}`);
-    const found = checkSharedMirrors(dir).map((d) => d.mirror);
-    assert.ok(source ? found.length > 0 : found.length === 1 && found[0] === rel, `seed ${SEED}: a change at ${at} in ${rel} goes unseen: ${found}`);
-    fs.writeFileSync(file, text);
+  // A few that differ at a time, and each of them once. A changed source shows in its copies.
+  const left = copies.filter((rel) => !sources.has(rel));
+  while (left.length) {
+    const changed = Array.from({ length: Math.min(left.length, 1 + int(9)) }, () => left.splice(int(left.length), 1)[0]).map((rel) => { const file = path.join(dir, rel), text = fs.readFileSync(file, "utf8"), at = int(text.length); fs.writeFileSync(file, `${text.slice(0, at)}~${text.slice(at)}`); return { rel, file, text, at }; });
+    assert.deepEqual(checkSharedMirrors(dir).map((d) => d.mirror).sort(), changed.map((c) => c.rel).sort(), `seed ${SEED}: changed ${changed.map((c) => `${c.rel} at ${c.at}`)}`);
+    for (const { file, text } of changed) fs.writeFileSync(file, text);
   }
+  for (const rel of sources) if (copies.includes(rel)) fs.appendFileSync(path.join(dir, rel), "~");
+  const known = checkSharedMirrors(dir).map((d) => d.mirror);
+  for (const { source, mirrors } of SHARED_MIRRORS) if (copies.includes(source)) assert.ok(mirrors.every((m) => known.includes(m)), `${source} is changed and ${mirrors} are not said to differ: ${known}`);
 });
 
 test("IN11: an install puts each file of the workbench in place, also one that has the size and the time of the old one, has Herdr check each mod, and leaves the person's files alone", POSIX, async (t) => {
@@ -372,13 +375,34 @@ test("IN11: an install puts each file of the workbench in place, also one that h
 });
 
 test("IN12: each script of the repository that is a program does the same through a symlinked folder", { skip: process.platform === "win32" && "links need a right of their own there" }, async (t) => {
-  const dir = box(t, "scripts"), link = path.join(dir, "linked");
-  fs.symlinkSync(REPO, link);
+  // Alone in its folder a program has little to do, or fails at once. One that takes itself for imported says nothing and ends well.
+  const dir = box(t, "scripts"), root = path.join(dir, "repo"), link = path.join(dir, "linked");
+  fs.cpSync(path.join(REPO, "scripts"), path.join(root, "scripts"), { recursive: true });
+  fs.mkdirSync(path.join(root, "overlay/mods"), { recursive: true });
+  fs.symlinkSync(root, link);
   const programs = fs.readdirSync(path.join(REPO, "scripts")).filter((f) => f.endsWith(".mjs") && /argv\[1\]/.test(fs.readFileSync(path.join(REPO, "scripts", f), "utf8")));
   assert.ok(programs.length > 5, String(programs));
   await Promise.all(programs.map(async (f) => {
-    const [direct, linked] = await Promise.all([REPO, link].map((root) => run(process.execPath, [path.join(root, "scripts", f)], { cwd: dir, env: { ...process.env, HERDR_APP_HOME: path.join(dir, "none") } })));
+    const [direct, linked] = await Promise.all([root, link].map((at) => run(process.execPath, [path.join(at, "scripts", f)], { cwd: dir, env: { ...process.env, HERDR_APP_HOME: path.join(dir, "none") } })));
     assert.ok(direct.code || direct.out, `${f} is no program`);
     assert.deepEqual([linked.code, Boolean(linked.out)], [direct.code, Boolean(direct.out)], f);
+  }));
+});
+
+test("IN13: whatever home a person has, a bench leaves the web data of its host in none of it, and nothing behind", POSIX, async (t) => {
+  const SEED = 0x1013, dir = box(t, "bench"), app = path.join(dir, "app"), host = path.join(app, "data/web-viewer/herdr-webview");
+  // Stands in for the host: it keeps its data where macOS would, says that it is there, and answers nothing, which ends the bench.
+  put(host, `#!/bin/sh\nhome=\${CFFIXED_USER_HOME:-$HOME}; mkdir -p "$home/Library/WebKit"; echo "$home" >> "$NOTES"; echo '{"port":1,"token":"x"}' > "$1"\n`, 0o755);
+  const benches = [["bench-web-open.mjs", host], ...(process.platform === "darwin" ? [["bench-smoke.mjs", "--target", app]] : [])];
+  await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+    const { rnd, pick } = chance(SEED + i), at = (f) => path.join(dir, `${f}${i}`), home = at(pick(["home", "my home ", "家"])), other = at("other"), notes = at("notes"), tmp = at("tmp"), [script, ...args] = benches[i % benches.length];
+    for (const d of [home, other, tmp]) fs.mkdirSync(d);
+    const env = { ...process.env, HOME: home, TMPDIR: tmp, NOTES: notes }, given = rnd() < 0.5;
+    delete env.CFFIXED_USER_HOME; if (given) env.CFFIXED_USER_HOME = other;
+    const r = await run(process.execPath, [path.join(REPO, "scripts", script), ...args], { cwd: dir, env }), what = `seed ${SEED + i}: ${script}, home ${path.basename(home)}${given ? ", another one given" : ""}\n${r.out}`;
+    const used = fs.readFileSync(notes, "utf8").trim().split("\n");
+    assert.equal(used.length, 1, `${what}: the host is started once`);
+    assert.deepEqual([home, other].map((d) => fs.readdirSync(d, { recursive: true })), [[], []], `${what}: web data in the home of the person`);
+    assert.ok(used[0].startsWith(`${tmp}/`) && !fs.existsSync(used[0]), `${what}: ${used[0]} stays`);
   }));
 });

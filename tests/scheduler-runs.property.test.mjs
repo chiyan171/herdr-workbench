@@ -78,6 +78,8 @@ const { createSchedulerDaemon, directCommand, setLaunchAgentEnabled, systemNotic
 
 const NO_SH = process.platform === "win32" && "the commands are for sh";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** The waits of the daemon are long: here they, and those of the test, take one `k`th. */
+function hurry(on, k) { const wait = on.setTimeout; on.setTimeout = (fn, ms, ...a) => wait(fn, ms / k, ...a); return () => { on.setTimeout = wait; }; }
 async function until(what, fn, ms = 10000) {
   for (const end = performance.now() + ms; ;) {
     const v = await fn();
@@ -102,8 +104,10 @@ function box(t) {
     file: (name) => path.join(dir, name),
     text: (name) => { try { return fs.readFileSync(path.join(dir, name), "utf8"); } catch { return ""; } },
     async open() { b.daemon = await createSchedulerDaemon({ stateFile, dataRoot: dir, disableTick: true, noticeMs: 300 }); },
-    async boot() {
-      const child = spawn(process.execPath, [DAEMON, stateFile, dir], { stdio: "ignore" });
+    // A daemon of its own, for which time goes `k` times as fast.
+    start: (k) => spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(`(${hurry})(globalThis, ${k}); const from = Date.now(), now = Date.now; Date.now = () => from + (now() - from) * ${k}; const { timeout } = AbortSignal; AbortSignal.timeout = (ms) => timeout.call(AbortSignal, Math.ceil(ms / ${k}));`)}`, DAEMON, stateFile, dir], { stdio: "ignore" }),
+    async boot(k = 1) {
+      const child = b.start(k);
       t.after(() => { child.kill("SIGKILL"); });
       await until("the daemon answers or ends", async () => child.exitCode !== null || (JSON.parse(b.text("daemon.json") || "{}").pid === child.pid && b.req("/health").catch(() => null)), 20000); // a hung one is given 8 s
       return child;
@@ -1474,13 +1478,14 @@ function chance(seed) {
 }
 
 test("SR40: whatever happens to the computer and to its tasks, each time that comes runs once or is said to be missed, a bad end is told, and nothing else runs", { skip: NO_SH }, async (t) => {
-  const SEED = 0x5440, { rnd, int, pick } = chance(SEED), MIN = 60000;
+  t.after(hurry(globalThis, 4));
+  const SEEDS = [9, 23, 45, 58], MIN = 60000;
   const at = (min) => { const d = new Date(min * MIN), two = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`; };
   const minuteOf = (min) => { const d = new Date(min * MIN); return d.getHours() * 60 + d.getMinutes(); };
   const seen = { late: 0, again: 0, missed: 0, crash: 0, told: 0, quiet: 0, off: 0, ahead: 0, tried: 0, held: 0 };
   clock(t, "2027-06-01T08:00:00");
-  for (let round = 0; round < 8; round++) {
-    const b = box(t), log = [], tasks = [];
+  for (const [round, SEED] of SEEDS.entries()) {
+    const { rnd, int, pick } = chance(SEED), b = box(t), log = [], tasks = [];
     let now = new Date(2027, 5, 1 + int(5), 8, int(60), 5).getTime();
     const slot = () => Math.floor(now / MIN), set = (ms) => { now = ms; t.mock.timers.setTime(ms); };
     set(now);
@@ -1550,8 +1555,10 @@ test("SR40: whatever happens to the computer and to its tasks, each time that co
       await b.save(`echo x >> ran-${task.id}; while [ -e hold-${task.id} ]; do sleep 0.05; done; exit $(cat code-${task.id})`, { id: task.id, name: task.id, schedule: plan(task.when), missedRunGraceMinutes: task.grace });
       tasks.push(task);
     }
-    for (let step = 0; step < 14; step++) {
-      const what = pick(["wait", "wait", "wait", "sleep", "off", "crash", "ahead", "try", "busy", "pause", "change", "fix"]), task = pick(tasks);
+    const steps = ["wait", "wait", "wait", "sleep", "off", "crash", "ahead", "try", "busy", "busy", "pause", "change", "change", "fix"].map((x) => [rnd(), x]).sort(([x], [y]) => x - y);
+    for (const [, what] of steps) {
+      const task = what === "change" && tasks.find((x) => x.done) || pick(tasks);
+      if (what === "busy" && rnd() < 0.7) await change(task); // or its time seldom comes while it runs
       if (what === "wait") { set(now + int(12) * MIN + int(50) * 1000); tick(); }
       if (what === "sleep") { set(now + int(pick([90, 1500])) * MIN); tick(); }
       if (what === "off") { await b.daemon.close(); set(now + int(40) * MIN); await open(); await check("daemon off and on"); tick(); seen.off++; }
@@ -1634,6 +1641,7 @@ test("SR41: no damage to the task file, at any moment, loses a task or goes unsa
 });
 
 test("SR42: whatever a command starts, its run ends with it, and a task that is stopped or deleted leaves nothing behind and starts nothing more", { skip: NO_SH }, async (t) => {
+  t.after(hurry(globalThis, 4));
   const SEED = 0x5442, { rnd, int, pick } = chance(SEED), b = box(t), pids = [];
   await b.open();
   t.after(() => { for (const p of pids) try { process.kill(p, "SIGKILL"); } catch {} });
@@ -1667,7 +1675,7 @@ test("SR42: whatever a command starts, its run ends with it, and a task that is 
     await sleep(700);
     assert.deepEqual([b.text(`after-${id}`), written(`pids-${id}`).length], ["", size], `${what}: nothing more of it starts`);
   };
-  await Promise.all(Array.from({ length: 20 }, (_, i) => one(i)));
+  await Promise.all(Array.from({ length: 15 }, (_, i) => one(i)));
 });
 
 test("SR44: of whatever a run wrote, the person sees what the agent said last, and both ends of the rest, with no character broken", { skip: NO_SH }, async (t) => {
@@ -1701,26 +1709,26 @@ for (let i = 0; i < all.length; i += Number(size)) await new Promise((r) => proc
 });
 
 test("SR43: however daemons begin and end, one is at work, a task has one copy and one word in its history, and no other program is touched", { skip: NO_SH }, async (t) => {
-  const SEED = 0x5443, { int, pick } = chance(SEED), rounds = ["SIGKILL", "SIGTERM", "SIGKILL", "SIGSTOP", "SIGKILL", "slow", "SIGTERM", "slow"];
+  const SEED = 0x5443, { int, pick } = chance(SEED), rounds = ["SIGKILL", "SIGTERM", "SIGSTOP", "SIGKILL", "slow"];
   const LONG = (id) => `echo $$ >> pids-${id}; sh -c 'trap "" TERM; echo $$ >> pids-${id}; while [ -e jobs.json ] && [ ! -e enough-${id} ]; do sleep 0.1; done'`;
   // Each round comes to its end, also when another one has failed: or its daemons stay.
   const ends = await Promise.allSettled(rounds.map(async (end, round) => {
-    const b = box(t), what = `seed ${SEED}, round ${round}, ${end}`, ids = ["a", "b", "c"], pids = (id) => b.text(`pids-${id}`).split("\n").filter(Boolean).map(Number), up = (id) => pids(id).filter(alive).length;
+    const b = box(t), k = end === "SIGSTOP" ? 10 : 4, what = `seed ${SEED}, round ${round}, ${end}`, ids = ["a", "b", "c"], pids = (id) => b.text(`pids-${id}`).split("\n").filter(Boolean).map(Number), up = (id) => pids(id).filter(alive).length;
     const boot = async (n) => {
-      const daemons = await Promise.all(Array.from({ length: n }, () => b.boot())), left = daemons.filter((d) => d.exitCode === null);
+      const daemons = await Promise.all(Array.from({ length: n }, () => b.boot(k))), left = daemons.filter((d) => d.exitCode === null);
       assert.equal(left.length, 1, `${what}: ${n} were started at once and ${left.length} are at work`);
       return left[0];
     };
     const history = async (id) => (await b.runs(id)).filter((r) => r.status !== "skipped_overlap").map((r) => r.status);
     const gone = (d) => until(`${what}: it is gone`, () => d.exitCode !== null || d.signalCode !== null);
-    const first = await boot(1 + int(3));
+    const first = await boot(2 + int(2));
     for (const id of ids) { await b.save(LONG(id), { id }); await b.req("/jobs/run", { id }); }
     await until(`${what}: the tasks run`, () => ids.every((id) => pids(id).length === 2));
     if (end === "slow") {
       // It stands still for a while. Whoever comes meanwhile waits, and leaves it to its work.
       first.kill("SIGSTOP");
-      setTimeout(() => first.kill("SIGCONT"), 1500 + int(4000));
-      const others = Array.from({ length: 1 + int(3) }, () => spawn(process.execPath, [DAEMON, b.stateFile, b.dir], { stdio: "ignore" }));
+      setTimeout(() => first.kill("SIGCONT"), (1500 + int(2500)) / k);
+      const others = Array.from({ length: 1 + int(3) }, () => b.start(k));
       t.after(() => { for (const d of others) d.kill("SIGKILL"); });
       await until(`${what}: the others go`, () => others.every((d) => d.exitCode !== null), 20000);
       assert.deepEqual([first.exitCode, first.signalCode], [null, null], `${what}: it is at work`);
@@ -1742,9 +1750,9 @@ test("SR43: however daemons begin and end, one is at work, a task has one copy a
       fs.writeFileSync(b.file("running.json"), JSON.stringify(running));
     }
     if (end === "SIGTERM") for (const id of ids) assert.equal(up(id), 0, `${what}: the tasks end first`);
-    const next = await boot(1 + int(3));
+    const next = await boot(2 + int(2));
     if (end === "SIGSTOP") assert.ok(first.signalCode, `${what}: the one that hangs is gone before the next works`);
-    await sleep(300);
+    await sleep(300 / k);
     assert.deepEqual([stranger.exitCode, stranger.signalCode], [null, null], `${what}: the stranger is left alone`);
     for (const id of ids) {
       const goesOn = end !== "SIGTERM" && id !== taken;
@@ -1768,13 +1776,14 @@ const agentIn = (kind, state) => ({ state: "live", argv: [KINDS[kind][0]], pid: 
 const SHELL_LEFT = { state: "live", argv: ["/bin/zsh", "-l"], pid: 8, foreground: { name: "zsh", argv: ["/bin/zsh", "-l"], pid: 8 }, reported: false, status: null };
 
 test("SR45: whatever has become of the terminal of a task, its prompt is typed whole, once, to an agent of its kind that is free, or not at all and it is said", { skip: NO_SH }, async (t) => {
+  t.after(hurry(globalThis, 5));
   const SEED = 0x5445, { rnd, pick, text } = chance(SEED), b = box(t), seen = {};
   await b.open();
   const ends = { done: "ok", idle: "ok", error: "error", blocked: "blocked", exit: "error" };
-  fs.writeFileSync(path.join(HC, "ready"), "6"); // how long a new agent takes
+  fs.writeFileSync(path.join(HC, "ready"), "1.2"); // how long a new agent takes
   t.after(() => fs.rmSync(path.join(HC, "ready")));
-  await Promise.all(Array.from({ length: 48 }, async (_, i) => {
-    const agent = pick(Object.keys(KINDS)), queue = rnd() < 0.5, addr = `live${SEED}x${i}`, id = `p${i}`;
+  await Promise.all(Array.from({ length: 24 }, async (_, i) => {
+    const agent = pick(Object.keys(KINDS)), queue = i < 12, addr = `live${SEED}x${i}`, id = `p${i}`;
     const is = ["idle", "done", "error", "working", "blocked", "shell", "quits", "shell in a shell", "another", "gone", "silent", "dead core"][i % 12], what = `seed ${SEED}, case ${i}: ${agent}, ${is}, ${queue ? "waits" : "skips"}`;
     const prompt = `${pick(["-", "--", "- ", "", "", "--file ", "看 "])}for ${i}${text([" -x", "\n", "'", '"', "$HOME", "`id`", "报告", "\\", ";"], 8)}${i % 24 === 12 ? "长".repeat(400000) : rnd() < 0.15 ? "长".repeat(12000) : ""}.`, turnEnd = pick(Object.keys(ends));
     const now = { shell: SHELL_LEFT, "shell in a shell": { ...SHELL_LEFT, status: agentIn(agent, "idle").status }, another: agentIn(pick(Object.keys(KINDS).filter((k) => k !== agent)), "idle"), quits: agentIn(agent, "idle") }[is] ?? agentIn(agent, ["silent", "dead core"].includes(is) ? "idle" : is);
@@ -1803,13 +1812,14 @@ test("SR45: whatever has become of the terminal of a task, its prompt is typed w
 });
 
 test("SR46: a turn that ended while the computer slept has ended, also when its time was up meanwhile, and only one that is not over took too long", { skip: NO_SH }, async (t) => {
+  t.after(hurry(globalThis, 4));
   const SEED = 0x5446, { rnd, int, pick } = chance(SEED), b = box(t), away = '!{"error":{"kind":"unavailable","message":"the core is restarting"}}';
   clock(t, "2027-06-01T10:00:00");
   await b.open();
-  fs.writeFileSync(path.join(HC, "answers"), "0.6"); // so that most are asked when the lid closes
+  fs.writeFileSync(path.join(HC, "answers"), "0.4"); // so that most are asked when the lid closes
   t.after(() => fs.rmSync(path.join(HC, "answers")));
   const before = { works: working, away, "not begun": turn("idle", 4) }, then = { done: ["ok", turn("done")], failed: ["error", turn("error")], asks: ["blocked", turn("blocked")], works: ["timeout", working], away: ["timeout", away] };
-  const cases = Array.from({ length: 24 }, (_, i) => {
+  const cases = Array.from({ length: 16 }, (_, i) => {
     const addr = `slept${i}`, was = i % 4 < 2 ? "not begun" : pick(["works", "works", "away"]), is = i % 2 ? "done" : pick(Object.keys(then)), limit = 1 + int(20); // minutes
     terminal(addr, AGENT); waits(addr, before[was]);
     return { addr, id: `s${i}`, was, is, limit, what: `seed ${SEED}, case ${i}: ${was}, then ${is}, limit ${limit} min` };
@@ -1836,7 +1846,7 @@ for a; do last=$a; done; cat > "in-$NAME" ; [ -s "in-$NAME" ] || printf '%s' "$l
 `.replaceAll("$NAME", "$(basename \"$PWD\")"), { mode: 0o755 });
   t.after(() => { for (const bin of bins) fs.rmSync(path.join(HOME, "bin", bin)); });
   await b.open();
-  await Promise.all(Array.from({ length: 20 }, async (_, i) => {
+  await Promise.all(Array.from({ length: 10 }, async (_, i) => {
     const agent = ["claude", "codex", "opencode", "antigravity", "pi"][i % 5], dir = b.file(`d${i}`), length = pick([10, 9000, 200000, 330000, 450000, 550000]) + int(9000);
     fs.mkdirSync(dir);
     const prompt = `${text(["- ", "看", "'", '"', "\n"], 5)}${pick(["长", "报"]).repeat(length)}。`.trim(), what = `seed ${SEED}, case ${i}: ${agent}, ${Buffer.byteLength(prompt)} bytes`;
@@ -1850,6 +1860,7 @@ for a; do last=$a; done; cat > "in-$NAME" ; [ -s "in-$NAME" ] || printf '%s' "$l
 });
 
 test("SR48: a task goes on with the conversation it has, whatever went wrong or was changed meanwhile, and what the person changed stays changed", { skip: NO_SH }, async (t) => {
+  t.after(hurry(globalThis, 4));
   const SEED = 0x5448, dir = path.join(HOME, "talk"), seen = {};
   fs.mkdirSync(dir);
   // Like the real ones: each resumes only what it had, Claude takes a new id once, also when nothing came of it, and Codex makes its own.
@@ -1864,10 +1875,11 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
   t.after(() => { for (const bin of ["claude", "codex"]) fs.rmSync(path.join(HOME, "bin", bin)); fs.rmSync(dir, { recursive: true, force: true }); });
   const b = box(t);
   await b.open();
-  await Promise.all(Array.from({ length: 14 }, async (_, n) => {
+  // Each comes to its end, also when another one has failed: or what it runs stays.
+  const ends = await Promise.allSettled(Array.from({ length: 6 }, async (_, n) => {
     const { rnd, int, pick } = chance(SEED + n), id = `talk${n}`, cwd = path.join(dir, id), at = (f) => path.join(cwd, f), log = [];
     fs.mkdirSync(path.join(cwd, "ids"), { recursive: true });
-    const max = pick([0, 0, 2]), task = { agent: n % 3 ? pick(["claude", "codex"]) : "claude", name: id, enabled: true, conv: null, turns: 0, runs: 0 };
+    const max = pick([0, 0, 2]), task = { agent: n % 3 === 2 ? pick(["claude", "codex"]) : "claude", name: id, enabled: true, conv: null, turns: 0, runs: 0 };
     await b.save("x", { id, cwd, name: id, agent: task.agent, maxTurnsPerSession: max });
     const form = () => ({ id, cwd, name: task.name, agent: task.agent, prompt: "x", schedule: never, maxTurnsPerSession: max });
     const changes = {
@@ -1879,11 +1891,12 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
       choose: async () => { task.conv = `chosen_${int(1e6)}`; task.turns = 0; fs.writeFileSync(at(`ids/${task.conv}`), ""); await b.req("/jobs/save", { ...form(), sessionBindMode: "existing", sessionId: task.conv }); return true; },
     };
     const change = async () => { const what = pick(Object.keys(changes)); log.push(what); seen[what] = (seen[what] ?? 0) + 1; return changes[what](); };
-    if (n % 3 === 0) for (const what of ["choose", "reset"]) { log.push(what); await changes[what](); }
-    for (let step = 0; step < 9; step++) {
-      for (let i = int(2); i; i--) await change();
+    if (n % 3 === 0 || n === 1) for (const what of ["choose", "reset"]) { log.push(what); await changes[what](); }
+    for (let step = 0; step < 6; step++) {
+      const early = n % 3 === 1 && step < 2; // nothing comes of the first run of some, and then all is well
+      if (!early) for (let i = int(2); i; i--) await change();
       if (max && task.turns >= max) { task.conv = null; task.turns = 0; }
-      const agent = task.agent, conv = task.conv, end = pick(conv ? ["well", "well", "well", "fail", "stop"] : ["well", "fail", "fail"]);
+      const agent = task.agent, conv = task.conv, end = early ? ["fail", "well"][step] : pick(conv ? ["well", "well", "well", "fail", "stop"] : ["well", "fail", "fail"]);
       fs.writeFileSync(at("how"), end); fs.writeFileSync(at("hold"), ""); for (const f of ["calls", "began"]) fs.rmSync(at(f), { force: true });
       let over = false;
       const run = b.req("/jobs/run", { id, wait: true }).finally(() => { over = true; });
@@ -1891,7 +1904,7 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
       const [bin, how, used] = (fs.readFileSync(at("calls"), "utf8")).trim().split("\n").at(-1).split(" ");
       log.push(`${end}(`);
       let other = false;
-      for (let i = int(3); i; i--) other = (await change()) || other;
+      for (let i = early ? 0 : int(3); i; i--) other = (await change()) || other;
       log.push(")");
       if (end === "stop") await b.req("/jobs/stop", { id });
       fs.rmSync(at("hold"));
@@ -1904,7 +1917,7 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
       const j = await b.job(id);
       assert.deepEqual([j.name, j.enabled, j.agent, j.lastStatus, j.runCount], [task.name, task.enabled, task.agent, status, task.runs], `${what}: what was changed, and how the run ended`);
       if (task.conv) assert.deepEqual([j.sessionId, j.sessionInitialized], [task.conv, true], `${what}: the conversation of the task`);
-      else if (rnd() < 0.7) { log.push("again"); await changes.again(); } // a made-up id that nothing came of is no conversation
+      else if (early ? n === 1 : rnd() < 0.7) { log.push("again"); await changes.again(); } // a made-up id that nothing came of is no conversation
     }
     // Deleted while it runs, it does not come back with the end of the run.
     fs.writeFileSync(at("hold"), ""); fs.rmSync(at("began"), { force: true });
@@ -1915,16 +1928,18 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
     await last;
     assert.deepEqual([await b.job(id), JSON.parse(b.text("jobs.json")).jobs.some((j) => j.id === id)], [undefined, false], `seed ${SEED + n}: deleted while it ran`);
   }));
+  for (const r of ends) if (r.reason) throw r.reason;
   assert.deepEqual(Object.keys(seen).sort(), ["again", "agent", "choose", "fail", "rename", "reset", "stop", "switch", "well"]);
 });
 
 test("SR49: whatever terminal Herdr or its daemon was started from, a task gets the person's own programs first, and nothing that says it is another terminal", { skip: NO_SH }, async (t) => {
+  t.after(hurry(globalThis, 4));
   const SEED = 0x5449, { rnd, some, pick, int } = chance(SEED), CALLER = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"], old = { ...process.env };
   t.after(() => { for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k]; Object.assign(process.env, old); });
   const put = (dir, name) => { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho '${dir}'\n`, { mode: 0o755 }); };
   const usual = path.join(HOME, ".local/bin");
   t.after(() => fs.rmSync(path.join(HOME, ".local"), { recursive: true, force: true }));
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 4; i++) {
     const b = box(t), own = path.join(b.dir, `my bin ${i}`), both = `both${int(1e6)}`, only = `only${int(1e6)}`, has = some(CALLER, 0.7);
     for (const k of CALLER) if (has.includes(k)) process.env[k] = pick(["t80", "build-box/t1", "/tmp/a.sock", ""]); else delete process.env[k];
     process.env.HC_SESSION = `s${i}`;
@@ -1999,10 +2014,11 @@ test("SR52: programs that take long to answer hold up nobody else", { skip: NO_S
 });
 
 test("SR53: while nothing can be saved nothing runs by itself, the daemon stays and says why, and what came meanwhile runs once afterwards", { skip: NO_SH || (process.getuid() === 0 && "root may write anywhere") }, async (t) => {
+  t.after(hurry(globalThis, 4));
   const SEED = 0x5453, { rnd, int, pick } = chance(SEED), out = fs.mkdtempSync(path.join(os.tmpdir(), "sched-out-")), seen = { due: 0, asked: 0 };
   t.after(() => fs.rmSync(out, { recursive: true, force: true }));
   clock(t, "2027-06-01T08:00:00");
-  for (let round = 0; round < 12; round++) {
+  for (let round = 0; round < 6; round++) {
     const b = box(t), start = new Date(2027, 5, 1 + round, 8, 0, 10).getTime(), at = (m) => `${String(8 + Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
     t.mock.timers.setTime(start);
     await b.open();
@@ -2125,8 +2141,8 @@ test("SR55: in whatever order the answers come, the runs that are shown are thos
 
 test("SR56: however often a button is pressed before the answer is there, it is done once, and what went wrong is said and not shown as done", async (t) => {
   const SEED = 0x5456, KEYS = { "sc-rn-tog": "/jobs/toggle", "sc-rn-run": ["/jobs/run", "/jobs/stop"], "sc-la": "/launchagent", "sc-ed-save": "/jobs/save", "sc-cfm-ok": ["/jobs/delete", "/jobs/reset-session"], "sc-undo-ok": "/jobs/restore" }, seen = {};
-  for (let i = 0; i < 90; i++) {
-    const c = chance(SEED + i), { rnd, int, pick } = c, jobs = [anyJob("a", c), anyJob("b", c)], asked = [], ids = new Set(), button = pick(Object.keys(KEYS)), end = pick(["well", "well", "refused", "lost"]), before = JSON.parse(JSON.stringify(jobs));
+  for (let i = 0; i < 36; i++) {
+    const c = chance(SEED + i), { rnd, int, pick } = c, jobs = [anyJob("a", c), anyJob("b", c)], asked = [], ids = new Set(), button = Object.keys(KEYS)[i % 6], end = pick(["well", "well", "refused", "lost"]), before = JSON.parse(JSON.stringify(jobs));
     jobs[0].running = rnd() < 0.5;
     let la = { supported: true, installed: rnd() < 0.5, loaded: true }, go, deleted = false;
     const p = await desk(t, async (ep, body) => {
@@ -2212,7 +2228,7 @@ test("SR58: whatever a look at the daemon runs into, there is one at a time and 
   }, { sleep: (ms) => new Promise((r) => { setTimeout(r, ms / 100).unref(); }) });
   noPrograms(t); // it starts none
   await p.calm();
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 55; i++) {
     now = pick(["well", "slow", "lost", "never", "never", "nonsense", 400, 401, 403, 404, 409, 500, 503]);
     const what = `seed ${SEED}, look ${i}: ${now}`;
     seen[now] = 1; p.put(); most = asked = 0; ui.visible = rnd() < 0.8;

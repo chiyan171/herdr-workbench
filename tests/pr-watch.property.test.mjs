@@ -555,58 +555,50 @@ test("PW24: news longer than a command line arrives whole, and no file of it sta
 });
 
 test("PW25: whatever comes between, each comment made while it is watched is told once, none after it was stopped, and a send that failed says why", { skip: NO_SH }, async (t) => {
-  const SEED = 0x9025, rnd = mulberry32(SEED), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)], id = encodeURIComponent("github:o/r:7");
-  for (let round = 0; round < 3; round++) {
-    t.mock.timers.reset();
-    const b = await box(t), log = [], owed = [];
-    let on = true, n = 0;
-    await b.watch();
-    // Asked for and stopped in one breath: the last word counts.
-    const words = async (end) => {
-      const last = [];
-      for (let i = 1 + int(4) + (end === undefined ? 0 : 1); i; i--) { on = i > 1 || end === undefined ? rnd() < 0.5 || i === 2 && end === false : end; last.push(on ? b.watch() : b.req("/watches/stop", { id })); log.push(on ? "start" : "stop"); await b.req("/health"); }
-      await Promise.all(last);
-      assert.deepEqual([Boolean(await b.one()), fs.readdirSync(path.join(b.dataRoot, "watches")).length], [on, on ? 1 : 0], `seed ${SEED}, round ${round}, ${log}: watched`);
-    };
-    const comment = () => { b.comment(++n); if (on) owed.push(`comment ${n}`); return n; };
-    const steps = ["comment", "refused", "restart", "ahead", "words", "busy"].map((x) => [rnd(), x]).sort((x, y) => x[0] - y[0]);
-    for (const [step, [, what]] of steps.entries()) {
-      log.push(what);
-      if (what === "words") { await words(); if (on) await b.later(16); }
-      if (what === "comment") comment();
-      if (what === "refused" && on) {
-        await b.later(16);
-        const kind = pick(["held_up", "unread", "not_found", "unavailable"]), before = b.typed().length;
-        fs.writeFileSync(at("hc/t1.breaks"), kind);
-        comment();
-        await b.later(16);
-        const { note, sending } = await b.one();
-        assert.deepEqual([b.typed().length, sending, note.startsWith("没有发出：")], [before, null, true], `seed ${SEED}, round ${round}, ${log}, ${kind}: ${note}`);
-        // The person writes to the agent meanwhile. That turn is no sign that the text arrived.
-        b.agent({ turn: 50 + step });
-      }
-      if (what === "restart") { await b.daemon.close(); await b.open(); }
-      if (what === "ahead") { // the clock is wrong for a while, and somebody tells it to wait
-        const days = (1 + int(700)) * 1440;
-        b.forge.mode = pick(["limit", ""]); b.set({});
-        await b.later(days);
-        if (rnd() < 0.5) { await b.daemon.close(); await b.open(); }
-        b.forge.mode = ""; b.set({});
-        t.mock.timers.setTime(b.now -= days * MIN);
-        await b.later(0.1);
-        if (on) comment();
-      }
-      if (what === "busy") { b.is("working"); comment(); await b.later(16); b.is("idle"); }
-      if (rnd() < 0.4) await b.later(16);
+  const SEED = 0x9025, rnd = mulberry32(SEED), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)], id = encodeURIComponent("github:o/r:7"), b = await box(t), log = [];
+  let on = true, n = 0;
+  await b.watch();
+  const comment = () => { b.comment(++n); return n; }, what = () => `seed ${SEED}, ${log}`;
+  const told = () => Array.from({ length: n }, (_, i) => b.typed().join("\n").split("\n").filter((l) => l.endsWith(`comment ${i + 1}`)).length);
+  for (const act of ["comment", "refused", "restart", "ahead", "busy"].map((x) => [rnd(), x]).sort((x, y) => x[0] - y[0]).map(([, x]) => x)) {
+    log.push(act);
+    if (act === "comment") comment();
+    if (act === "refused") {
+      await b.later(16);
+      const kind = pick(["held_up", "not_found", "unavailable"]), before = b.typed().length;
+      fs.writeFileSync(at("hc/t1.breaks"), kind);
+      comment();
+      await b.later(16);
+      const { note, sending } = await b.one();
+      assert.deepEqual([b.typed().length, sending, note.startsWith("没有发出：")], [before, null, true], `${what()}, ${kind}: ${note}`);
+      // The person writes to the agent meanwhile. That turn is no sign that the text arrived.
+      b.agent({ turn: 50 });
     }
-    for (let i = 0; i < 3; i++) await b.later(16);
-    const told = b.typed().join("\n"), times = Array.from({ length: n }, (_, i) => told.split(`comment ${i + 1}\n`).length - 1 + (told.endsWith(`comment ${i + 1}`) ? 1 : 0));
-    const want = Array.from({ length: n }, (_, i) => (owed.includes(`comment ${i + 1}`) ? 1 : 0));
-    // Stopped and asked for again, it begins with what is new then.
-    if (!log.includes("stop")) assert.deepEqual(times, want, `seed ${SEED}, round ${round}, ${log}: how often each was told\n${told}`);
-    else assert.ok(times.every((x, i) => x <= want[i]), `seed ${SEED}, round ${round}, ${log}: told ${times}, made while it was watched ${want}`);
-    for (const last of [false, true, false]) await words(last);
-    await b.daemon.close();
+    if (act === "restart") { await b.daemon.close(); await b.open(); }
+    if (act === "ahead") { // the clock is wrong for a while, and somebody tells it to wait
+      const days = (1 + int(700)) * 1440;
+      b.forge.mode = pick(["limit", ""]); b.set({});
+      await b.later(days);
+      if (rnd() < 0.5) { await b.daemon.close(); await b.open(); }
+      b.forge.mode = ""; b.set({});
+      t.mock.timers.setTime(b.now -= days * MIN);
+      await b.later(0.1);
+      comment();
+    }
+    if (act === "busy") { b.is("working"); comment(); await b.later(16); b.is("idle"); }
+  }
+  for (let i = 0; i < 2; i++) await b.later(16);
+  assert.deepEqual(told(), Array(n).fill(1), `${what()}: how often each was told\n${b.typed().join("\n")}`);
+  // Asked for and stopped in one breath: the last word counts.
+  for (const end of [false, false, true]) {
+    const last = [];
+    for (let i = 2 + int(2); i; i--) { on = i > 1 ? rnd() < 0.5 || i === 2 && !end : end; last.push(on ? b.watch() : b.req("/watches/stop", { id })); log.push(on ? "start" : "stop"); await b.req("/health"); }
+    await Promise.all(last);
+    assert.deepEqual([Boolean(await b.one()), fs.readdirSync(path.join(b.dataRoot, "watches")).length], [on, on ? 1 : 0], `${what()}: watched`);
+    if (on) continue;
+    comment();
+    await b.later(16);
+    assert.equal(told().at(-1), 0, `${what()}: told after it was stopped`);
   }
 });
 
