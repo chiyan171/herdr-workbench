@@ -9,7 +9,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 10
+let DAEMON_VERSION = 11
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -700,6 +700,7 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
     arrive()
     underWay = false
+    sentTo = nil
     if webView.url?.host != lastHost && maySaveMore == true { maySaveMore = nil }
     lastHost = webView.url?.host
   }
@@ -828,6 +829,11 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     guard chooser == nil, !leaving else { completionHandler(nil); return }
     // It would open over what the person does, and take their keys.
     if let tab = tab, tab.agentHas() { tab.agentBarred = no(AGENT_FILE); completionHandler(nil); return }
+    if let tab = tab, !tab.mayChoose() {
+      say("网页要打开选择文件的窗口，可能是 Agent 刚才的操作引起的，所以没有打开。要选文件的话，请在网页里再点一次。")
+      completionHandler(nil)
+      return
+    }
     let open = NSOpenPanel()
     open.allowsMultipleSelection = parameters.allowsMultipleSelection
     open.canChooseDirectories = parameters.allowsDirectories
@@ -873,12 +879,17 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     var again = false
     /// The person's own doing for certain, whatever an agent did here before.
     var theirs = false
+    /// The site that has a form of this page already, when this is what comes of it.
+    var sent: String?
   }
   var going = Going()
   /// The load that the host is about to begin for the person.
-  private var called: (type: WKNavigationType, host: String?)?
+  fileprivate var called: (type: WKNavigationType, host: String?)?
   /// The page itself, not a frame in it, may go on, and has not arrived.
   var underWay = false
+  /// The site that a form went to, until its answer is there. Its server may have acted on it, so that load is not stopped.
+  var sentTo: String?
+  private var frameSentTo: String?
   /// Asked before any of that.
   func mayGo(_ url: URL?, _ how: Going, _ then: @escaping (Bool) -> Void) { then(true) }
   func frameCame(from url: URL?) {}
@@ -894,9 +905,16 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
   func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
     let policy: WKNavigationActionPolicy = !navigationAction.shouldPerformDownload ? .allow : unseen ? .cancel : .download, type = navigationAction.navigationType, url = navigationAction.request.url
     let sent = [.formSubmitted, .formResubmitted].contains(type)
+    // Where a server sends the page on to, it is still whose doing it was.
+    let on = navigationAction.responds(to: Selector(("_isRedirect"))) && navigationAction.value(forKey: "_isRedirect") as? Bool == true
     guard navigationAction.targetFrame?.isMainFrame == true else {
       // A frame that moves by itself is the page's own: no agent works in there.
-      if navigationAction.targetFrame != nil, sent || type == .linkActivated, navigationAction.sourceFrame.isMainFrame { mayGo(url, Going(way: .frame, theirs: isPress(navigationAction))) { decisionHandler($0 ? policy : .cancel) } } else { decisionHandler(policy) }
+      guard navigationAction.targetFrame != nil, sent || type == .linkActivated, navigationAction.sourceFrame.isMainFrame else { decisionHandler(policy); return }
+      let from = on ? frameSentTo : nil
+      mayGo(url, Going(way: .frame, theirs: isPress(navigationAction), sent: from)) { [weak self] yes in
+        if yes { self?.frameSentTo = from != nil || navigationAction.request.httpMethod != "GET" ? domain(url) : nil } else if from != nil { self?.saySent() }
+        decisionHandler(yes ? policy : .cancel)
+      }
       return
     }
     if type == .backForward { frameCame(from: nil) }
@@ -905,19 +923,27 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     let to = url?.absoluteString.components(separatedBy: "#") ?? []
     // To a place in the same page is no other page.
     if policy == .allow, !sent, type != .reload, to.count > 1, to[0] == webView.url?.absoluteString.components(separatedBy: "#")[0] { decisionHandler(.allow); return }
-    // Where a server sends the page on to, it is still whose doing it was.
-    let on = navigationAction.responds(to: Selector(("_isRedirect"))) && navigationAction.value(forKey: "_isRedirect") as? Bool == true
-    going = Going(way: policy == .allow ? .page : .file, again: type == .reload, theirs: on ? going.theirs : host || isPress(navigationAction))
+    going = Going(way: policy == .allow ? .page : .file, again: type == .reload, theirs: on ? going.theirs : host || isPress(navigationAction), sent: on ? sentTo : nil)
+    let after = going.sent
     mayGo(url, going) { [weak self] yes in
-      if yes && policy == .allow { self?.underWay = true }
+      if yes && policy == .allow {
+        self?.underWay = true
+        self?.sentTo = after != nil || navigationAction.request.httpMethod != "GET" ? domain(url) : nil
+      }
       decisionHandler(yes ? policy : .cancel)
+      // Another page that wanted to come in the meantime ended that load, too.
+      if !yes && self?.sentTo != nil { self?.saySent() }
     }
   }
 
+  /// The page stands there with its form, as if nothing had been sent.
+  private func saySent() { tab?.say("刚才提交的内容可能已经生效，只是结果没有打开。再次提交之前，请先确认。", fades: false) }
+
   func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
     guard navigationResponse.isForMainFrame else { frameCame(from: navigationResponse.response.url); decide(navigationResponse, decisionHandler); return }
-    mayGo(navigationResponse.response.url, Going(way: isFile(navigationResponse) ? .file : .page, again: going.again, theirs: going.theirs)) { [weak self] in
-      if $0, let self = self { self.decide(navigationResponse, decisionHandler) } else { decisionHandler(.cancel) }
+    let sent = sentTo
+    mayGo(navigationResponse.response.url, Going(way: isFile(navigationResponse) ? .file : .page, again: going.again, theirs: going.theirs, sent: sent)) { [weak self] in
+      if $0, let self = self { self.decide(navigationResponse, decisionHandler) } else { decisionHandler(.cancel); if sent != nil { self?.saySent() } }
     }
   }
 
@@ -1035,12 +1061,13 @@ final class Popup: Page, NSWindowDelegate {
   override func personActed(wrote: Bool = false) {
     super.personActed(wrote: wrote)
     opener?.personActed(wrote: wrote)
+    opener?.pressedAt = Date() // no agent works in here
   }
 
   override func mayGo(_ url: URL?, _ how: Going, _ then: @escaping (Bool) -> Void) {
     guard let tab = opener, tab.agentHas() || !came else { then(true); return }
     var answered = false
-    tab.mayGo(url, Going(way: .window)) { [weak self] yes in
+    tab.mayGo(url, Going(way: .window, sent: how.sent)) { [weak self] yes in
       if yes && answered { self?.came = true }
       answered = true
       then(yes)
@@ -1169,6 +1196,8 @@ final class TabSlot: Page, WKScriptMessageHandler {
   var overlayMounted: Bool = false
   var pendingOverlayExpand: Bool = false
   var childPickerRegistered: Bool = false
+  /// Its file was saved, and the page was not loaded again over what is filled in.
+  private var stale = false
   // The local files of the page as they were when it was loaded, and as the last look found them.
   private var files: [String: String] = [:]
   private var seen: [String: String] = [:]
@@ -1184,6 +1213,10 @@ final class TabSlot: Page, WKScriptMessageHandler {
   private(set) var traces = false
   /// The person put something into the page since they have it.
   private var wrote = false
+  /// When the person last did something in the page, when that was a press on something to press there, and when they were told to press again for a file.
+  private var didAt = Date.distantPast
+  fileprivate var pressedAt = Date.distantPast
+  private var toldAt: Date?
   private var led = 0
   private var calls = 0
   /// What the agent's scripts in the page ask before they act, each with its own word.
@@ -1204,6 +1237,9 @@ final class TabSlot: Page, WKScriptMessageHandler {
   private var frameSites: Set<String>? = []
   private var cameBack = false
   private var pages = 0
+  private var wanted: (url: String?, file: String?, root: String?)
+  /// Its first page did not come. The address stays, for the bar and to load it again.
+  var unopened: Bool { webView.url?.scheme ?? "about" == "about" && !currentUrl.isEmpty && !currentUrl.hasPrefix("about:") }
   override var tab: TabSlot? { self }
   override var unseen: Bool { tabId.hasPrefix("__") }
 
@@ -1262,6 +1298,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
   func load(urlStr: String?, filePath: String?, readRoot: String?) {
     leave()
     lastError = ""
+    wanted = (urlStr, filePath, readRoot)
     if let f = filePath, !f.isEmpty {
       let fileUrl = URL(fileURLWithPath: f)
       let rootUrl: URL
@@ -1272,6 +1309,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
       }
       currentUrl = fileUrl.absoluteString
       isLoading = true
+      if hand != .agent { called = (.other, nil) }
       webView.loadFileURL(fileUrl, allowingReadAccessTo: rootUrl)
       return
     }
@@ -1296,6 +1334,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
     frames = [:]
     if webView.url?.scheme != "about" { awaited = false }
     held?.end(nil)
+    stale = false
     pages += 1
     frameSites = cameBack ? nil : []
     cameBack = false
@@ -1304,6 +1343,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
   @discardableResult
   override func act(_ action: String) -> Bool {
     if !["width", "scheme"].contains(action) { takeBack() }
+    if action == "reload" && unopened { load(urlStr: wanted.url, filePath: wanted.file, readRoot: wanted.root); return true }
     return super.act(action)
   }
 
@@ -1315,6 +1355,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
     hand = next
     turn += 1
     if had == .agent { wrote = false }
+    toldAt = nil
     led = owner?.stops ?? 0
     clearBar()
     switch next {
@@ -1333,7 +1374,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
     agentIsHere()
     agentWaits?.end(nil)
     guard had == .agent else { return }
-    if underWay { underWay = false; isLoading = false; webView.stopLoading() }
+    if underWay && sentTo == nil { underWay = false; isLoading = false; webView.stopLoading() }
     owner?.endAgents(in: tabId)
   }
 
@@ -1342,8 +1383,16 @@ final class TabSlot: Page, WKScriptMessageHandler {
   override func personActed(wrote: Bool = false) {
     super.personActed(wrote: wrote)
     takeBack()
+    didAt = Date()
     agentDenied = false
     if wrote { self.wrote = true }
+  }
+
+  /// A file chooser is the person's when it comes right after their press. Once they were told, the page may take longer: some ask their server first.
+  func mayChoose() -> Bool {
+    if !traces || -pressedAt.timeIntervalSinceNow < 0.7 || toldAt.map({ didAt > $0 }) == true && -didAt.timeIntervalSinceNow < 10 { return true }
+    toldAt = Date()
+    return false
   }
 
   /// Has an agent the page? Not when someone has pressed 停止 since, in any window of Herdr.
@@ -1375,15 +1424,16 @@ final class TabSlot: Page, WKScriptMessageHandler {
       agentMay(site) { [weak self] why in
         if let why = why {
           if how.way != .window { self?.isLoading = false }
-          self?.agentBarred = no("The page was to go on to another site, or to open a window there. \(why["error"]!)", site)
+          self?.agentBarred = no("The page was to go on to another site, or to open a window there. \(why["error"]!)\(how.sent == nil ? "" : " \(AGENT_SENT)")", site)
         }
         then(why == nil)
       }
       return
     }
     // The person has it, but what an agent began can still come. A page that loads itself again may, as long as it takes nothing with it that they wrote. A file is asked for in maySave.
-    if !traces || how.theirs || how.way == .file || how.again && !wrote { then(true); return }
-    askLate(how.way == .window ? "网页要打开一个窗口" : how.way == .frame ? "网页要发送内容" : "网页要打开另一页", how.way == .page ? "允许后，这一页没有提交的内容会丢失。" : "", site: site ?? "") { [weak self] yes in
+    // The answer to a form that was sent is let in: without it nothing would say that it was, and the person would send it again.
+    if !traces || how.theirs || how.way == .file || how.again && !wrote || how.sent != nil && how.sent == domain(url) { then(true); return }
+    askLate(how.way == .window ? "网页要打开一个窗口" : how.way == .frame && how.sent == nil ? "网页要发送内容" : "网页要打开另一页", how.sent != nil ? "刚才提交的内容可能已经生效，这是提交后的下一页。" : how.way == .page ? "允许后，这一页没有提交的内容会丢失。" : "", site: site ?? "") { [weak self] yes in
       if yes && how.way == .page { self?.going.theirs = true }
       then(yes)
     }
@@ -1504,7 +1554,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
       self.mays[word] = go
       self.inPage(what, body.merging(["site": at["site"]!, "may": word]) { $1 }) { answer in
         self.mays[word] = nil
-        if what == "read" || answer["error"] != nil { done(go() ?? answer) } else { self.agentRests { done($0.merging(answer) { rest, _ in rest }) } }
+        if what == "read" || answer["error"] != nil { done(go() ?? self.noted(answer)) } else { self.agentRests { done($0.merging(answer) { rest, _ in rest }) } }
       }
     }
   }
@@ -1527,7 +1577,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
             if let bad = after.first(where: { $0["error"] != nil }) { done(bad); return }
             guard self.pages == page, self.frameSites == sites, sitesIn(after) == sitesIn(sights) else { done(no(AGENT_MOVED)); return }
             if let why = go() { done(why); return }
-            done(savePicture(image.map { NSImage(cgImage: $0, size: .zero) }, to: body["path"] as? String ?? "") ?? no(image == nil ? why : "The picture could not be saved."))
+            done(self.noted(savePicture(image.map { NSImage(cgImage: $0, size: .zero) }, to: body["path"] as? String ?? "") ?? no(image == nil ? why : "The picture could not be saved.")))
           }
         }
       }
@@ -1561,6 +1611,13 @@ final class TabSlot: Page, WKScriptMessageHandler {
     }
   }
 
+  /// With what else the agent should know.
+  private func noted(_ answer: [String: Any]) -> [String: Any] {
+    guard answer["error"] == nil else { return answer }
+    let note = !popups.isEmpty ? "A window of the page is open over it. Only the user can use that one." : stale ? AGENT_STALE : nil
+    return answer.merging(note.map { ["note": $0] } ?? [:]) { $1 }
+  }
+
   /// Says where the page is once it has come to rest, or that the person has a question to answer.
   func agentRests(_ done: @escaping ([String: Any]) -> Void) {
     agentIsHere()
@@ -1578,9 +1635,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
           done(why)
         } else if loads ? waited < 15 : !quiet { quiet = !loads; look() } else {
           self.agentPage { at in
-            var at = at
-            if !self.popups.isEmpty { at["note"] = "A window of the page is open over it. Only the user can use that one." }
-            done(at.merging(["tab": self.tabId, "loading": self.isLoading]) { $1 })
+            done(self.noted(at).merging(["tab": self.tabId, "loading": self.isLoading]) { $1 })
           }
         }
       }
@@ -1603,7 +1658,8 @@ final class TabSlot: Page, WKScriptMessageHandler {
       let holds = self.writing || all.contains { $0["work"] as? Bool != false }
       if !holds && self.popups.isEmpty { self.loadAgain(); return }
       self.held?.end(nil)
-      self.held = self.say("文件改了。页面里有你填的内容，所以没有自动刷新。", buttons: ["关闭", "刷新"], fades: false) { [weak self] in if $0 == "刷新" { self?.act("reload") } }
+      self.stale = true
+      self.held = self.say("文件改了。页面里有填写的内容，所以没有自动刷新。", buttons: ["关闭", "刷新"], fades: false) { [weak self] in if $0 == "刷新" { self?.act("reload") } }
     }
   }
 
@@ -1635,6 +1691,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
     isLoading = false
     underWay = false
     let ns = error as NSError
+    if ns.code != NSURLErrorCancelled { sentTo = nil }
     // WebKit's 102: the address was a file to download, so the page stays.
     if ns.code != NSURLErrorCancelled && !(ns.domain == "WebKitErrorDomain" && ns.code == 102) { lastError = error.localizedDescription }
   }
@@ -1648,8 +1705,13 @@ final class TabSlot: Page, WKScriptMessageHandler {
       if !message.frameInfo.isMainFrame { frames[name] = req["gone"] as? Bool == true ? nil : message.frameInfo }
       return
     }
-    // What the person does here without a key or the mouse: dictation, the emoji panel, VoiceOver. A tick says so by its click.
-    if action == "acted" { personActed(wrote: req["wrote"] as? Bool == true); return }
+    // What the person does here without a key or the mouse, as with VoiceOver. A script of the page can make it look so too, but not a press: it takes the page back and frees nothing.
+    if action == "acted" {
+      takeBack()
+      if req["wrote"] as? Bool == true { wrote = true }
+      if req["pressed"] as? Bool == true { pressedAt = Date() }
+      return
+    }
     let reqId = (req["reqId"] as? String) ?? ""
     let payload = (req["payload"] as? [String: Any]) ?? [:]
     owner?.handleAnnotatorBridge(slot: self, reqId: reqId, action: action, payload: payload)
@@ -2462,7 +2524,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       "ok": true,
       "exists": true,
       "tabId": slot.tabId,
-      "url": slot.webView.url?.absoluteString ?? slot.currentUrl,
+      "url": slot.unopened ? slot.currentUrl : slot.webView.url?.absoluteString ?? slot.currentUrl,
       "title": (slot.webView.title?.isEmpty == false ? slot.webView.title! : slot.currentTitle),
       "canGoBack": slot.webView.canGoBack,
       "canGoForward": slot.webView.canGoForward,
@@ -3038,6 +3100,8 @@ var AGENT_IDLE = 600.0
 let AGENT_STOPPED = "The user stopped agents in the built-in browser. Do not try again. Only the user can allow it, with 重新允许 on a web page in Herdr."
 let AGENT_TAKEN = "The user works on this page now, so you may not see or use it. What you began last may be half done. Tell the user, and wait until they give the page to you again with 交给 Agent. Then read it again."
 let AGENT_MOVED = "The page changed just now. Read it again."
+let AGENT_SENT = "What was sent before that may have arrived all the same. Do not send it again: tell the user."
+let AGENT_STALE = "The file of this page was saved since, but the page was not loaded again, because something is filled in here. This is the page from before. Open the file again to see the new one: what is filled in is gone then."
 let AGENT_CARD = "The user is filling in something that the page asked for. Wait until they are done, or ask them."
 let AGENT_WINDOW = "A window of this page is open over it, and only the user can use or close it. Wait until it is gone, or ask the user."
 let AGENT_FILE = "The page asked for a file, and only the user can choose one. Ask the user to click it."
@@ -3059,6 +3123,9 @@ func agentSite(_ scheme: String?, _ host: String?) -> String? {
   default: return nil
   }
 }
+
+/// Whose site it is, over all its names.
+func domain(_ url: URL?) -> String? { agentSite(url?.scheme, url?.host).map(ownDomain) }
 
 func sitesIn(_ sights: [[String: Any]]) -> Set<String> { Set(sights.flatMap { $0["sites"] as? [String] ?? [] }.compactMap { agentSite("https", $0) }) }
 
@@ -3125,50 +3192,127 @@ let BOOT_JS = #"""
     return r.width > 0 && r.height > 0 && (el.checkVisibility?.({ checkOpacity: faint, opacityProperty: faint, checkVisibilityCSS: true, visibilityProperty: true }) ?? getComputedStyle(el).visibility === "visible");
   };
 
-  // What the person typed or chose here, and what it was then: the page may have put another element in the place of that one.
+  // What the person or an agent typed or chose here, and what it was then: the page may have put another element in the place of that one.
   const typed = new Map();
+  own.wrote = (el) => typed.set(el, !own.field(el) ? null : el.isContentEditable ? "" : own.text(el)); // null: nobody can look into it
   const changed = (el) => (el instanceof HTMLSelectElement ? el.selectedIndex !== Math.max(0, [...el.options].findIndex((o) => o.defaultSelected)) : /^(checkbox|radio)$/.test(el.type) ? el.checked !== el.defaultChecked : el.value !== el.defaultValue);
   own.work = () => Boolean(window.__herdrAnnotatorUnsent?.()) || [...typed].some(([el, text]) => (!el.isConnected ? text && own.fields().some((at) => own.text(at) === text) : !own.field(el) || (choice(el) ? changed(el) : own.text(el))));
 
   // Passwords and codes, for people and for programs: an agent neither fills them in nor sees them, whoever wrote them.
   const plain = own.plain = (s) => s.normalize("NFC").replace(/([a-z\d])([A-Z])|([A-Z])([A-Z][a-z])/g, "$1$3 $2$4").replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").toLowerCase();
+  // "Token name" and "PIN type" are not the token and the PIN.
+  const ITSELF = "(?! ?(names?|types?|titles?|labels?|locations?|levels?|status|limits?|counts?|budgets?|dates?|descriptions?|名|类型|類型|数量|數量|状态|狀態|说明|描述|备注))";
   const SECRET = new RegExp([
-    "password|passwd|passcode|passphrase|pwd|\\bpass( ?(word|code|phrase))?\\b|cvv|\\b(pin|otp|otc|totp|mfa|2fa|cv[cn]|csc)\\d*\\b|\\bpin ?code|\\bsecret\\b|captcha|steam guard",
+    `password|passwd|passcode|passphrase|pwd|\\b(pass|secret|pin\\d*|(?<!\\b(max|min|count|total) )tokens?)\\b${ITSELF}|\\bpass ?(word|code|phrase)\\b|cvv|\\b(otp|otc|totp|mfa|2fa|cv[cn]|csc)\\d*\\b|\\bpin ?code|captcha|steam guard`,
     "\\b(one ?time|security|verif\\w*|check|auth\\w*|log ?in|sign ?in|sms|access|confirm\\w*|recovery|backup|activation|factor|card) ?(codes?|pin)\\b|security number|cryptogram",
-    "\\b(api|private|secret|access|encryption|signing) ?keys?\\b|(?<!\\b(max|min|count|total) )\\btokens?\\b(?! ?(limit|count|budget))|\\b(seed|recovery|secret|backup|mnemonic) ?(phrase|words?)\\b|mnemonic|connection ?string",
+    "\\b(api|private|secret|access|encryption|signing) ?keys?\\b|\\b(seed|recovery|secret|backup|mnemonic) ?(phrase|words?)\\b|mnemonic|connection ?string",
     "passwort|kennwort|geheimzahl|prüfnummer|prüfziffer|\\b(i|m|push|sms|photo)? ?tan\\b|mot de passe|\\bmdp\\b|contraseña|contrasenya|(?<!palabras? )\\bclave\\b|senha|palavra passe|parola|wachtwoord|hasło|heslo|jelszó|lösenord|adgangskode|passord|salasana|parool|lozinka|şifre|пароль|парола|κωδικ|סיסמ|كلمة ?(المرور|السر)|رمز|पासवर्ड|รหัส|mật khẩu|kata (sandi|laluan)",
-    "密\\s?[码碼钥鑰]|口令|令牌|助记词|助記詞|(验证|驗證|校验|校驗|动态|動態|安全|短信|短訊|簡訊|认证|認證|授权|授權|激活|登录|登錄|确认|確認|支付|付款)\\s?[码碼]|[后後末]\\s?[三3]\\s?[位码碼]|パスワード|暗証|認証|確認コード|ワンタイム|비밀 ?번호|암호|비번|인증 ?(번호|코드)|보안 ?코드",
+    `密\\s?[码碼钥鑰]|口令|令牌${ITSELF}|助记词|助記詞|(验证|驗證|校验|校驗|动态|動態|安全|短信|短訊|簡訊|认证|認證|授权|授權|激活|登录|登錄|确认|確認|支付|付款)\\s?[码碼]|[后後末]\\s?[三3]\\s?[位码碼]|パスワード|暗証|認証|確認コード|ワンタイム|비밀 ?번호|암호|비번|인증 ?(번호|코드)|보안 ?코드`,
   ].join("|"), "u");
-  // Any other code that one types into a line, and a number of so many digits. Not one that everybody may know.
-  const CODE = /(code|kode?|kód|codice|código|codigo|код|コード|코드|码|碼)(?!\p{L})|\d ?(digits?\b|stellig|chiffres|cifr|dígitos|цифр|haneli|位|자리|桁)|\bdigit \d/u;
-  const KNOWN = /zip|post|plz|country|land|area|region|state|province|city|product|item|arti[ck]|promo|coupon|voucher|discount|gift|referral|invit|order|\bbar ?cod|\bqr|sort|currency|language|locale|colou?r|source|\bhex|swift|\bbic\b|iban|routing|branch|bank|airport|course|class|department|cost|project|\btax|\bvat|\bsku|model|error|status|reason|\bjob|fiscal|gutschein|rabatt|cupón|cupom|descuento|phone number|mobile number|\byear|邮|郵|区号|區號|地区|國|国家|优惠|優惠|商品|产品|手机号|电话|クーポン|우편|할인|쿠폰|почтов|промо|search|find|filter|搜|二维|二維|条码|條碼|编码|編碼|代码|代碼/u;
-  const HINT = /two ?(step|factor)|2 ?(step|fa\b)|verif|authentic|\bsms\b|text message|(sent|send|enter|type).{0,80}(code|digits)|one time|code.{0,60}(sent|e ?mail|phone)|验证|驗證|短信|簡訊|認証|인증|bestätig|vérif|código/u;
+  // Any code, or so many digits. Whose code it is, the words with it say: most are for everybody to know.
+  const CODES = "(codes?|kode?|kód|codice|código|codigo|код|コード|코드|(?<![号號])[码碼])", DIGITS = "(digits?|stellig\\p{L}*|chiffres|cifr\\p{L}*|dígitos|цифр\\p{L}*|haneli|位|자리|桁)";
+  const CODE = new RegExp(`${CODES}(?!\\p{L})|\\d ?${DIGITS}|\\bdigit \\d`, "u");
+  // "Enter the code": it does not say which.
+  const ANY = new RegExp(`\\b(the|your|a|this|enter|type|digit|\\d) (${CODES}|digits)(?!\\p{L})`, "u");
+  // Words that do not say what a field is for.
+  const BLANK = new RegExp(`^( |\\d|\\b(please|type|enter|input|insert|your|the|this|an?|it|here|numbers?|characters?|of|eg?|g|ex)\\b|bitte|hier|ici|aqu[ií]|saisi\\p{L}*|eingeben|introdu\\p{L}*|ingres\\p{L}*|inser\\p{L}*|digit[ae]|введите|입력|入力|请|請|輸入|输入|在此|这里|此处|您的|你的|号码|號碼|数字|數字|个|${CODES}|${DIGITS})*$`, "u");
+  // What speaks of a check who someone is, by a code that is sent or shown to them.
+  const CHECK = "two ?(step|factor)|2 ?(step|fa\\b)|verif|vérif|weryf|authenti[ck]at|authentif|\\bsms\\b|text message|one time|bestätig|подтвержд|sécurit|sicherheit|segur(id|an)|sicurezz|验证|驗證|校验|校驗|短信|短訊|簡訊|认证|認証|인증";
+  const ASKS = new RegExp(`${CHECK}|(sent|texted|mailed) .{0,80}(${CODES}|${DIGITS})|send.{0,12} ${CODES}|${CODES}.{0,60}(sent|e ?mail|phone)|\\bcheck your (phone|e ?mail|inbox|messages|device)`, "u"), ITS = new RegExp(CHECK, "u");
   own.names = (s) => SECRET.test(plain(s));
+  const blank = (s) => BLANK.test(plain(s)), codes = (s) => CODE.test(plain(s)), asks = (s) => ASKS.test(plain(s)) || own.names(s);
+  const itsCode = (s) => own.names(s) || (codes(s) && ITS.test(plain(s))) || /^ ?(enter |the |please )*\d ?digits\b/.test(plain(s));
+  // The label of a row, and not a sentence or a heading.
+  const rowLabel = (s) => s.trim().length <= 40 && !/[。，！？,!?]|\b(the|your|you|we|it)\b|[请請您你我]/i.test(s);
   const byIds = (el, ids) => { const root = el.getRootNode() === document ? doc : el.getRootNode(); return (ids ?? "").split(/\s+/).map((id) => (id && root.getElementById?.(id)) || null); };
   own.byIds = byIds;
   const secrets = new Set(), swapped = new Set();
+  const line = (el) => el instanceof HTMLInputElement && /^(text|tel|number|search)$/.test(el.type), slim = (el) => el.getBoundingClientRect().width < 80;
+  /** What a field is called: by its own label, and else by what stands with it or before it. */
+  const called = (el) => {
+    const at = (name) => el.getAttribute?.(name) ?? "", labels = [...(el.labels ?? [])];
+    const label = [at("aria-label"), at("placeholder"), at("title"), ...byIds(el, at("aria-labelledby")).map((l) => l && inner(l)), ...labels.map(inner)].filter((s) => s?.trim()), clear = label.filter((s) => !blank(s) && !odd(s));
+    return { ids: [at("name"), at("id")], label, clear, near: clear.length ? "" : beside(el) || before(el, labels) };
+  };
+  /** The few words around a field that has them for itself. An editor has none: they are what was written in it. */
+  const beside = (el) => {
+    let near = el.isContentEditable || !own.field(el) ? null : up(el);
+    for (let n = 0; near && n < 6 && !of(near, "textContent").trim(); n++) near = up(near);
+    const words = near && of(near, "textContent").length < 1000 && Element.prototype.querySelectorAll.call(near, "input:not([type=hidden]), textarea, select, [contenteditable]").length < 2 ? inner(near).trim() : "";
+    return words.length < 200 && !blank(words) ? words : "";
+  };
+  const shows = (el) => Element.prototype.checkVisibility.call(el), holds = (el, other) => Node.prototype.contains.call(el, other);
+  /** The nearest words before it. Not beyond another field, which they are for, but the boxes of one code have them together. */
+  const before = (el, labels = []) => {
+    let n = el, root = el.getRootNode(), walk = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    walk.currentNode = el;
+    for (let steps = 0; steps < 300; steps++) {
+      n = walk.previousNode();
+      if (!n) {
+        if (!root.host) return "";
+        const { host } = root;
+        root = host.getRootNode();
+        walk = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+        walk.currentNode = host;
+        continue;
+      }
+      if (n.nodeType !== Node.TEXT_NODE) {
+        if (own.field(n) && !choice(n) && shows(n) && !holds(n, el) && !(slim(n) && slim(el))) return "";
+        continue;
+      }
+      let by = of(n, "parentElement");
+      if (!by || !/\p{L}/u.test(n.data) || of(by, "isContentEditable") || own.is(by, "script, style, noscript, option, textarea") || !shows(by) || labels.some((l) => holds(l, n)) || n.data.trim() === own.text(el)) continue;
+      while (/^inline/.test(getComputedStyle(by).display) && up(by) && !holds(up(by), el)) by = up(by);
+      const words = inner(by).trim();
+      if (words.length > 200) return "";
+      if (blank(words) && !codes(words)) continue;
+      const within = (css) => Element.prototype.closest.call(by, css), other = within("a, button, [role=button]"), head = within("h1, h2, h3, h4, h5, h6, legend, [role=heading]");
+      if (!(other || head) || asks(words) || codes(words)) return words;
+      if (head) return "";
+    }
+    return "";
+  };
+  /** Do the words near it speak of such a code? In a small part of the page, a form or a card. */
+  const around = (el) => {
+    for (let p = up(el), had = null; p; p = up(p)) {
+      const text = of(p, "textContent"), root = of(p, "shadowRoot");
+      if (text.length > 5000) return false;
+      if (text === had && !root) continue;
+      had = text;
+      const words = [p, ...(root?.children ?? [])].filter((at) => !own.is(at, "script, style")).map(inner).join(" ");
+      if (words.length > 500) return false;
+      if (asks(words)) return true;
+    }
+    return false;
+  };
   const isSecret = (el) => {
-    const at = (name) => el.getAttribute(name) ?? "", style = getComputedStyle(el), line = el instanceof HTMLInputElement, auto = at("autocomplete");
+    const at = (name) => el.getAttribute(name) ?? "", style = getComputedStyle(el), auto = at("autocomplete");
     if (el.type === "password" || /one-time-code|cc-csc/i.test(auto) || (style.webkitTextSecurity ?? "none") !== "none" || /text-security|dotsfont|password/i.test(style.fontFamily)) return true;
-    const label = [at("aria-label"), at("placeholder"), at("title"), ...byIds(el, at("aria-labelledby")).map((l) => l && inner(l)), ...[...(el.labels ?? [])].map(inner)].filter(Boolean).join(" | ");
-    // The few words beside it. An editor has none: they are what was written in it.
-    let near = el.isContentEditable ? null : up(el);
-    for (let n = 0; near && n < 3 && !near.textContent.trim(); n++) near = up(near);
-    const words = near && near.textContent.length < 1000 && near.querySelectorAll("input, textarea, select, [contenteditable]").length < 2 ? inner(near) : "", beside = words.length < 60 ? words : "";
-    if (own.names([auto, at("name"), at("id"), label, beside].join(" | "))) return true;
+    const { ids, label, clear, near } = called(el);
+    if ([auto, ...ids, ...label].some(own.names)) return true;
     // The same field, drawn anew by the page without its mask.
-    if (swapped.has(at("name") || at("id") || null) || (own.words.size && own.words.has(own.text(el)))) return true;
-    if (!line || !/^(text|tel|number|search)$/.test(el.type)) return false;
-    const called = plain([at("name"), at("id"), label || beside].join(" | ")), short = el.maxLength > 0 && el.maxLength < 9;
-    if (!/^(tel|postal|country|address|name|email|username|given|family|organization)/i.test(auto) && ((CODE.test(called) && !KNOWN.test(called)) || (short && el.maxLength < 5 && /\bci[dv]\b/.test(called)))) return true;
+    if (swapped.has(at("name") || at("id") || null) || (own.words.has(own.text(el)) && !maybes.has(own.text(el)))) return true;
+    if (!(line(el) || (el.isContentEditable ? slim(el) : own.names(near) && rowLabel(near))) || /^(tel|postal|country|address|name|email|username|given|family|organization)/i.test(auto)) return false;
+    if (el.maxLength > 0 && el.maxLength < 5 && [...ids, ...label, near].some((s) => /\bci[dv]\b/.test(plain(s)))) return true;
     // One box for each letter of a code, however deep each lies.
     if (el.maxLength === 1 || el.size === 1) for (let p = up(el), n = 0; p && n < 7; p = up(p), n++) { const boxes = own.all(p).filter((b) => b instanceof HTMLInputElement && (b.maxLength === 1 || b.size === 1)).length; if (boxes > 3) return boxes < 13; }
-    // A number without a name of its own is what the text around it says.
-    if (label || !(short || el.inputMode === "numeric" || el.type !== "text")) return false;
-    let around = "";
-    for (let p = up(el), n = 0; p && n < 6 && inner(p).length < 500; p = up(p), n++) around = inner(p);
-    return HINT.test(plain(around)) || own.names(around);
+    if (clear.length) return clear.some(itsCode);
+    if (!near) return [...ids, ...label].some((s) => blank(s) && codes(s));
+    return itsCode(near) || (blank(near) && codes(near)) || (asks(near) && (!rowLabel(near) || el.type !== "text" || el.inputMode === "numeric" || (el.maxLength > 0 && el.maxLength < 9)));
   };
+  // Is it as long as a code, and as odd? A date, an amount, a time and half of a phone number are none.
+  const bare = own.bare = (s) => s.replace(/[^\p{L}\p{N}]+/gu, ""), odd = (s) => !/[^\p{L}\p{N}\s–—-]|^\s*\d{4}-\d\d-\d\d\s*$/u.test(s) && (/^(?=.*\d)[a-z\d]{4,10}$/i.test(bare(s)) || /^[A-Z]{4,10}$/.test(bare(s)));
+  /** May this be a code, though the field is not clearly one for a code? An agent is not told what it holds, and may still fill it. */
+  const maybe = (el) => {
+    if (!(line(el) || el instanceof HTMLTextAreaElement || el.isContentEditable) || !odd(own.text(el))) return false;
+    const { ids, label, clear, near } = called(el);
+    if (clear.length) return false;
+    if (asks(near) || ANY.test(plain(near)) || (codes(near) && !rowLabel(near))) return true;
+    if ([...ids, ...label, near].some((s) => blank(s) && codes(s))) return !codes(near) || blank(near);
+    return !(near && rowLabel(near)) && around(el);
+  };
+  const maybes = new Set();
+  own.held = (el) => own.secret(el) || (maybe(el) && Boolean(own.words.add(own.text(el)) && maybes.add(own.text(el))));
   own.secret = (el) => {
     if (choice(el) || !own.field(el)) return false;
     if (!secrets.has(el)) {
@@ -3180,7 +3324,7 @@ let BOOT_JS = #"""
     remember(el);
     return true;
   };
-  const remember = (el) => { const text = own.text(el); if (text.length > 3) own.words.add(text); };
+  const remember = (el) => { const text = own.text(el); if (text.length > 3) own.words.add(text); maybes.delete(text); };
   // Before the page's own button shows or moves one.
   const look = () => { for (const el of own.all()) if (el.type === "password") own.secret(el); for (const at of secrets) if (at.isConnected) remember(at); else secrets.delete(at); };
   const touched = (ev) => { const el = ev.composedPath()[0]; if (el instanceof Element && own.field(el)) own.secret(own.host(el)); look(); };
@@ -3189,8 +3333,41 @@ let BOOT_JS = #"""
   const tiny = (el) => { const r = el.getBoundingClientRect(); return r.width < 12 || r.height < 8; };
   const faint = (el) => { const s = getComputedStyle(el), p = up(el); return tiny(el) || !el.checkVisibility({ checkOpacity: true, opacityProperty: true }) || /^rgba.*, 0\)$|\/ 0\)$/.test(s.webkitTextFillColor) || Boolean(p && tiny(p) && getComputedStyle(p).overflow !== "visible"); };
   const box = (el) => { while (up(el) && faint(el)) el = up(el); return el; };
+  /** Codes that the page draws itself: in parts, each letter in an element of its own, or whole, after words that speak of one. */
+  const drawn = () => {
+    const found = new Set(), known = new Set([...own.words].map(bare)), hide = (els) => {
+      let all = els[0];
+      while (all && !els.every((el) => { while (el && el !== all) el = up(el); return el; })) all = up(all);
+      for (const el of all && bare(of(all, "textContent")) === els.map(says).join("") ? [all] : els) found.add(el);
+    };
+    const says = (el) => bare(own.field(el) ? own.text(el) : [...of(el, "childNodes")].map((n) => (n.nodeType === Node.TEXT_NODE ? n.data : "")).join(""));
+    let row = [], letters = [];
+    const end = () => {
+      const code = letters.map(says).join("");
+      if (letters.length > 1 && odd(code) && (asks(before(letters[0])) || around(letters[0]))) { own.words.add(code); hide(letters); }
+      letters = [];
+    };
+    for (const el of own.all()) {
+      if (/^(SCRIPT|STYLE|SELECT|OPTION)$/.test(el.tagName) || (own.field(el) && (choice(el) || own.host(el) !== el))) continue;
+      const text = says(el), mine = !el.closest("a, button, [role=button]"), letter = mine && /^(.|\d{2,4})$/u.test(text);
+      if (!text) continue;
+      if (!letter) end(); else letters.push(el);
+      row = [...row.slice(-9), el];
+      if (known.size) for (let i = row.length - 1, all = ""; i >= 0 && all.length < 11; i--) if (known.has(all = says(row[i]) + all) && i < row.length - 1) hide(row.slice(i));
+      if (own.field(el)) continue;
+      const whole = el.textContent.trim(), lines = whole.split(/\s*\n\s*/);
+      if (!el.firstElementChild && mine && lines.every((line) => /\d/.test(line) && odd(line))) {
+        const near = before(el);
+        if (asks(near) || ANY.test(plain(near)) || (!(near && rowLabel(near)) && !/^(19|20)\d\d$/.test(whole) && around(el))) { for (const line of lines) own.words.add(line); found.add(el); }
+      }
+      // shortcut: in a sentence it is found from six digits on, as shorter ones may be a year or a price. Look at the words around it if pages do that.
+      if (whole.length < 1000 && own.names(whole)) for (const [code] of whole.matchAll(/(?<![\d*•+-])\d{6,8}(?!\d)/g)) own.words.add(code);
+    }
+    end();
+    return [...found];
+  };
   // The secrets that hold something, and where the person typed into what can't be looked into.
-  own.hidden = () => [...new Set([...typed.keys()].filter((el) => el.isConnected && !own.field(el)).concat(own.fields().filter((el) => own.text(el) && el.checkVisibility() && own.secret(el))).map(box))];
+  own.hidden = () => [...new Set([...[...typed.keys()].filter((el) => el.isConnected && typed.get(el) === null).concat(own.fields().filter((el) => own.text(el) && el.checkVisibility() && own.held(el))).map(box), ...drawn()])];
   // Where that is in the picture of the whole page, or null when a page of another site lies between.
   own.place = (el) => {
     const range = doc.createRange();
@@ -3223,13 +3400,13 @@ let BOOT_JS = #"""
     pointerdown: touched,
     focusin: touched,
     // No script can make a click that counts as the person's.
-    click: (ev) => { touched(ev); if (ev.isTrusted) acted({}); },
+    click: (ev) => { touched(ev); if (ev.isTrusted) acted({ pressed: ev.composedPath().some((el) => el instanceof Element && own.is(el, "a, button, label, summary, input:is([type=file], [type=button], [type=submit], [type=image]), [role=button], [onclick], [tabindex]")) || getComputedStyle(ev.composedPath()[0]).cursor === "pointer" }); },
     // But an input event it can, by a tick or execCommand: that is the person's only where they have the keyboard, and a tick has its click.
     input: (ev) => {
       const el = own.host(ev.composedPath()[0]);
       if (own.field(el)) own.secret(el);
       if (!ev.isTrusted || own.agentActs) return;
-      if (el.id !== "__herdr_annotator_host") typed.set(el, own.field(el) && !el.isContentEditable ? own.text(el) : "");
+      if (el.id !== "__herdr_annotator_host") own.wrote(el);
       if (doc.hasFocus() && !/^(checkbox|radio)$/.test(el.type)) acted({ wrote: true });
     },
   };
@@ -3256,10 +3433,11 @@ if (!own) return { error: "Nothing can be read on this page.", work: false, cove
 const { doc, field, of, up, seen, inner, byIds } = own;
 const one = (s, n) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
 // Parts of an address that open something for whoever has them.
+const GLUED = /(token|secret|passw(or)?d|passcode|pwd|psw?d?|pw|jwt|otp|sess(ion)?(id)?|^sid|(api|auth|access|secret|private|client|session|user|login|reset)key|(auth|sms|otp|login|reset|access|verif[a-z]*|v)code)\d*$/;
 const KEY = /\b(code|token|jwt|ticket|reset|key|sig|signature|session|sess|sid|invit\w*|magic|otp|pin|verifier|auth\w*|state|nonce|secret|password|passwd|pass|pwd|credentials?|assertion|saml\w*)\b/;
 const decoded = (s) => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } };
 const address = (s) => s.replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]*/g, "…").replace(/\/\/[^/@\s]*:[^/@\s]*@/, "//…@")
-  .replace(/([?&#;]([^=&#;?]*)=)([^&#;]+)/g, (all, start, name, value) => (KEY.test(own.plain(decoded(name)).replace(/\d+$/, "")) || (/[=/]/.test(decoded(value)) && address(decoded(value)) !== decoded(value)) || (/^[\w~.-]{32,}$/.test(value) && /\d/.test(value)) ? `${start}…` : all))
+  .replace(/([?&#;]([^=&#;?]*)=)([^&#;]+)/g, (all, start, name, value) => (KEY.test(own.plain(decoded(name)).replace(/\d+$/, "")) || GLUED.test(own.bare(decoded(name)).toLowerCase()) || (/[=/]/.test(decoded(value)) && address(decoded(value)) !== decoded(value)) || (/^[\w~.-]{32,}$/.test(value) && /\d/.test(value)) ? `${start}…` : all))
   .replace(/(\/(?:reset|recover|verif|confirm|activat|invit|magic|token|ticket|auth|session|otp|login|log-in|signin|sign-in|password|unsubscribe)[\w-]*\/)([^/?#]{8,})/gi, (all, start, value) => (/\d/.test(value) || value.length > 19 ? `${start}…` : all));
 // The page may put an element in the place of document.title, and a password in its address.
 const here = () => ({ url: address(location.href).slice(0, 2000), title: String(doc.title).slice(0, 300) });
@@ -3268,11 +3446,12 @@ if (what === "work") return { work: own.work() };
 
 const has = (el, other) => Node.prototype.contains.call(el, other);
 const input = (el) => el instanceof HTMLInputElement;
-// A password that the page writes out as text. shortcut: found when it stands in one element, not when each letter has its own. Look at the text of a whole box if a page does that.
+const behind = own.hidden();
+// A password that the page writes out as text.
 const spelled = own.words.size ? own.all().filter((el) => !el.firstElementChild && [...own.words].some((word) => (word.length > 5 ? el.textContent.includes(word) : el.textContent.trim() === word)) && seen(el)) : [];
 
 if (what === "cover") {
-  const places = [...own.hidden(), ...spelled].map(own.place), frames = own.all().filter((el) => /^(I?FRAME|OBJECT|EMBED)$/.test(el.tagName) && seen(el));
+  const places = [...behind, ...spelled].map(own.place), frames = own.all().filter((el) => /^(I?FRAME|OBJECT|EMBED)$/.test(el.tagName) && seen(el));
   // A frame that can't tell where it is has the one it lies in covered whole.
   return { cover: places.filter(Boolean), lost: places.includes(null), frames: frames.map(own.place).filter(Boolean) };
 }
@@ -3297,7 +3476,7 @@ const mine = own.mine ??= { count: 0, refs: new WeakMap(), byRef: new Map(), did
 const spot = (el) => (seen(el) ? el : [...(el.labels ?? [])].find(seen));
 
 // What an agent does not get, and what that stands in.
-const HELD = "(a password or a code)", hidden = new Set(own.hidden()), holders = new Set();
+const HELD = "(a password or a code)", hidden = new Set(behind), holders = new Set();
 for (const el of hidden) for (let p = up(el); p; p = up(p)) holders.add(p);
 const inside = (el) => { for (let p = el; p; p = up(p)) if (hidden.has(p)) return true; return false; };
 const bared = [...own.words].filter((word) => word.length > 5 || spelled.some((el) => el.textContent.trim() === word)), hide = (s) => bared.reduce((all, word) => all.split(word).join("••••••"), s);
@@ -3329,11 +3508,11 @@ const over = (el) => of(el, "parentElement") ?? Node.prototype.getRootNode.call(
 const within = (el, p) => { while (el && el !== p) el = over(el); return Boolean(el); };
 const around = (el, css) => { for (let p = over(el); p; p = over(p)) if (own.is(p, css)) return p; return null; };
 /** All that a part of the page says: text, names, values and states, pictures too, and those that only the style has. `bare` is without buttons, for a reader, and the start of it is enough where one element is left out. */
-const tell = (part, bare = false, but = null) => {
+const tell = (part, bare = false, but = null, others = "") => {
   const found = [], left = [part], say = (s) => { const its = one(s, 1e6); if (its) found.push(its); };
   while (left.length && !(but && found.length > 30)) {
     const n = left.pop();
-    if (n === but) continue;
+    if (n === but || (others && n.nodeType === Node.ELEMENT_NODE && kind(n) === others)) continue;
     if (n.nodeType === Node.TEXT_NODE) { say(n.data); continue; }
     if (n.nodeType === Node.ELEMENT_NODE) {
       const name = (a) => Element.prototype.getAttribute.call(n, a) ?? "";
@@ -3346,7 +3525,7 @@ const tell = (part, bare = false, but = null) => {
         if (!field(n)) say(n.value);
         say(state(n).says.replace(/^\|+$/, ""));
         for (const pseudo of [null, "::before", "::after"]) { const s = getComputedStyle(n, pseudo); say(`${pseudo && s.content !== "none" && s.content !== "normal" ? s.content : ""} ${s.backgroundImage === "none" ? "" : s.backgroundImage.slice(-80)}`); }
-      } else if (field(n) && !own.choice(n)) say(own.secret(n) ? HELD : own.text(n));
+      } else if (field(n) && !own.choice(n)) say(inside(n) || own.secret(n) ? HELD : own.text(n));
       if (field(n)) continue;
       if (n.shadowRoot) left.push(n.shadowRoot);
     }
@@ -3357,6 +3536,8 @@ const tell = (part, bare = false, but = null) => {
 /** What stands on the page about everything on it: its headings, and what is chosen or ticked, each with its row. */
 const chosen = () => own.all().filter((el) => own.is(el, "h1, h2, h3, h4, h5, h6, [role=heading]") ? seen(el) : own.is(el, "input, select, [aria-checked], [aria-pressed], [aria-selected], [aria-expanded], [aria-current]") && state(el).on)
   .map((el) => { const row = around(el, ROW); return [inner(el) || named(el), state(el).says, el instanceof HTMLSelectElement ? "" : el.value ?? "", row ? inner(row) : ""].join("|"); }).join("\n");
+/** The name that a group of choices has of its own. */
+const group = (el) => { const p = around(el, "fieldset, [aria-label]:not(form), [aria-labelledby]:not(form)"), legend = p && [...p.children].find((n) => n.localName === "legend"); return p ? [p.getAttribute("aria-label"), ...byIds(p, p.getAttribute("aria-labelledby")).map(label), legend && label(legend)].find((s) => one(s, 1)) ?? "" : ""; };
 const ROW = "tr, li, article, [role=row], [role=listitem], [role=article], [role=option], [role=treeitem]", DIALOG = "dialog, [role=dialog], [role=alertdialog]";
 const textBefore = (el, part) => { const walk = doc.createTreeWalker(part, NodeFilter.SHOW_TEXT); walk.currentNode = el; let n; while ((n = walk.previousNode()) && !n.data.trim()); return n?.data; };
 const cache = new Map(), told = (part) => cache.get(part) ?? cache.set(part, tell(part)).get(part), words = new Map(), talk = (part) => words.get(part) ?? words.set(part, tell(part, true)).get(part);
@@ -3387,9 +3568,11 @@ if (what === "read") {
       if (twins ? !alone && says(p) : field(el) ? !el.labels?.[0] || within(el.labels[0], p) : says(p)) break;
     }
     by ??= el;
-    const its = by === el || by === doc.body || (field(el) && !own.choice(el) && !row && !twins) ? "" : hide(one(count.get(by) > 1 ? textBefore(el, by) : tell(by, true, el), 80)), secret = field(el) && own.secret(own.host(el));
-    const item = { ref, kind: kind(el), name, in: its === name ? "" : its, disabled: el.matches(":disabled"), states: STATES.filter((s) => (s === "checked" && /^(checkbox|radio)$/.test(el.type) ? el.checked : /^(?!false)./.test(el.getAttribute(`aria-${s}`) ?? ""))),
-      ...(secret ? { secret } : { holds: field(el) && !/^(checkbox|radio)$/.test(el.type) ? hide(one(own.text(own.host(el)), 200)) : "" }), ...(el instanceof HTMLSelectElement ? { options: [...el.options].slice(0, 30).map((o) => one(o.text, 60)) } : {}) };
+    // The other choices of a group, and other links beside this one, do not say what this one is for.
+    const choice = /^(option|radio|checkbox|tab|switch|menuitem\w*)$/.test(kind(el)), others = !row && (choice || !twins) ? kind(el) : "";
+    const beside = by === el || by === doc.body || (field(el) && !own.choice(el) && !row && !twins) ? "" : one(count.get(by) > 1 ? textBefore(el, by) : tell(by, true, el, others), 80), its = hide(beside && beside !== name ? beside : choice ? one(group(el), 80) : ""), secret = field(el) && own.secret(own.host(el));
+    const item = { ref, kind: kind(el), name, in: its, disabled: el.matches(":disabled"), states: STATES.filter((s) => (s === "checked" && /^(checkbox|radio)$/.test(el.type) ? el.checked : /^(?!false)./.test(el.getAttribute(`aria-${s}`) ?? ""))),
+      ...(secret ? { secret } : { holds: field(el) && !/^(checkbox|radio)$/.test(el.type) ? (inside(own.host(el)) ? HELD : hide(one(own.text(own.host(el)), 200))) : "" }), ...(el instanceof HTMLSelectElement ? { options: [...el.options].slice(0, 30).map((o) => one(o.text, 60)) } : {}) };
     if ((room -= JSON.stringify(item).length) < 0) break;
     mine.refs.set(el, ref);
     const was = { el, by, dialog: around(el, DIALOG), row, turn };
@@ -3410,8 +3593,12 @@ while (still && !still.inert) still = up(still);
 if (still || el.matches(":disabled")) return { error: `${ref} is disabled.` };
 if (input(el) && el.type === "file") return { error: "Only the user can choose a file. Ask the user to click it." };
 // The last thing before anything happens. The host answers while this waits, so nothing comes in between, and the page hears nothing of it.
-const begin = () => prompt(may) === "yes";
 const ended = { error: "It ended before anything was done." };
+const begin = () => {
+  const said = prompt(may);
+  if (said === null) ended.error = "Nothing was done: the server of this page forbids it dialogs (a CSP sandbox without allow-modals), and without one an agent can't act here safely. It can only read. Ask the user to do it.";
+  return said === "yes";
+};
 
 if (what === "click") {
   const top = spot(el);
@@ -3447,6 +3634,7 @@ if (what === "click") {
     if (el.click) el.click(); else el.dispatchEvent(new MouseEvent("click", how));
   } finally { own.agentActs = false; }
   note();
+  if (own.choice(el)) own.wrote(el);
   setTimeout(note, 50); // a page may draw it a moment later
   return {};
 }
@@ -3455,14 +3643,25 @@ if (what === "type") {
   if (el.readOnly) return { error: `${ref} can only be read.` };
   const send = (...names) => { for (const name of names) el.dispatchEvent(name === "input" ? new InputEvent(name, { bubbles: true, composed: true, inputType: "insertText", data: text }) : new Event(name, { bubbles: true, composed: true })); };
   const note = noting([host]), called = `${kind(host)} ${named(host)}`;
-  if (el instanceof HTMLSelectElement) {
-    const option = [...el.options].find((o) => o.text.trim() === text || o.value === text);
-    if (!option) return { error: `${ref} has no such option. What it has follows.`, page: [...el.options].slice(0, 30).map((o) => one(o.text, 60)).join("\n") };
-    if (!begin()) return ended;
-    el.value = option.value;
-    send("input", "change");
+  /** The field once the page has had its say: it may put things in order a moment later, as spaces in a phone number, and one that draws the field anew has another element for it then. */
+  const settled = async () => {
+    await new Promise((r) => setTimeout(r, 50));
     note();
-    return {};
+    const to = host.isConnected ? host : own.fields().find((at) => called === `${kind(at)} ${named(at)}`) ?? host;
+    own.wrote(to);
+    return to;
+  };
+  if (el instanceof HTMLSelectElement) {
+    // The text is what the user sees. A value may be the text of another option.
+    const wish = one(text, 1e6), free = [...el.options].filter((o) => !own.is(o, ":disabled")), its = (say) => free.filter((o) => one(say(o), 1e6) === wish), texts = its((o) => o.text), found = texts.length ? texts : its((o) => o.value);
+    if (found.length > 1) return { error: `${ref} has ${found.length} options like that, so it is not clear which one is meant. Ask the user to choose.` };
+    if (!found.length) return { error: `${ref} has no such option, or it can't be chosen now. What can be chosen follows.`, page: free.slice(0, 30).map((o) => one(o.text, 60)).join("\n") };
+    if (!begin()) return ended;
+    const wanted = one(found[0].text, 200);
+    el.selectedIndex = found[0].index;
+    send("input", "change");
+    const to = await settled(), is = one(own.text(to), 200);
+    return is === wanted ? { chose: is } : { error: `${ref} did not take the choice. What is chosen now follows.`, page: is };
   }
   if (!el.isContentEditable && !input(el) && !(el instanceof HTMLTextAreaElement) || ["checkbox", "radio", "button", "submit", "reset", "image"].includes(el.type)) return { error: `${ref} takes no text. Click it.` };
   if (!begin()) return ended;
@@ -3485,14 +3684,13 @@ if (what === "type") {
       send("input", "change");
     }
   } finally { own.agentActs = false; }
-  // A page may put it in order a moment later: spaces in a phone number are no other text.
-  await new Promise((r) => setTimeout(r, 50));
-  note();
-  // One that draws the field anew has another element for it now.
-  const to = host.isConnected ? host : own.fields().find((at) => called === `${kind(at)} ${named(at)}`) ?? host;
-  const is = one(el === host ? own.text(to) : inner(el), 1e6), bare = (s) => s.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
-  if (is === one(text, 1e6)) return {};
-  return is && bare(is) === bare(text) ? { became: is.slice(0, 200) } : { error: `${ref} did not take the text as it is. What it holds now follows.`, page: own.secret(host) ? "" : one(is, 200) };
+  const to = await settled(), is = one(el === host ? own.text(to) : inner(el), 1e6), bare = (s) => own.bare(s).toLowerCase();
+  const picks = host.getAttribute("role") === "combobox" || /^(list|both)$/.test(host.getAttribute("aria-autocomplete") ?? "");
+  if (is === one(text, 1e6)) return { picks };
+  // Marks in between are the page's own way, but not in an amount: -5 is not 5, nor 12.50 the same as 1250.
+  const amount = (s) => { const [, mark, cents] = /([.,])(\d{1,2})\D*$/.exec(s) ?? []; return [/^\D*[-−]\D*\d/.test(s), mark && s.split(mark).length === 2 ? cents : ""].join(); };
+  const same = bare(is) === bare(text) && (/\p{L}/u.test(text) || amount(is) === amount(text));
+  return is && same ? { picks, became: is.slice(0, 200) } : { error: `${ref} did not take the text as it is. What it holds now follows.`, page: own.held(to) ? "" : one(is, 200) };
 }
 return { error: "Unknown command." };
 """#
