@@ -1271,7 +1271,7 @@ export function checkWebViewerHostInvariants(swiftSrc, mainSrc, relSwift = "herd
   if (!mainSrc.includes("uiZoom: Number(settings()?.zoom) || 1")) {
     found.push({ file: relMain, line: 1, rule: "LINT-WV-1", msg: "computeCurrentRect() must pass uiZoom so Frame-0 stageRect aligns at non-1.0 Herdr zoom" });
   }
-  if (!mainSrc.includes("this.scheduleSync(cx, false, { allowBind: false })")) {
+  if (!/if \(this\.targetUrl \|\| this\.targetFile\) \{\s*this\.scheduleSync\(cx, false, \{ allowBind: false \}\)/.test(mainSrc)) { // the call in init(), not those of the timer
     found.push({ file: relMain, line: 1, rule: "LINT-WV-1", msg: "init() must call scheduleSync(cx, false, { allowBind: false }) so /open adopts /preload instead of reloading" });
   }
   if (!mainSrc.includes('ep === "/sync" && res?.exists === false') || !mainSrc.includes("ensureTabOpenForCommand")) {
