@@ -13,7 +13,7 @@
 import { appHome, exec, home, shared, setShared, readTextFile, writeTextFile, window as app } from "herdr";
 import * as search from "./search.js";
 import * as remote from "./remote.js";
-import { findNodeBin, isWinPlatform, normSlash, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
+import { findNodeBin, isWinPlatform, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
 
 const KEY = "project-search.request";
 // A request older than this was left by a window that closed before taking it.
@@ -21,11 +21,8 @@ const FRESH = 10000;
 // How long a search may take, and the most it may say, in bytes.
 const TIMEOUT = 20000, BYTES = 3000000;
 
-export const base = (path) => pathBase(path);
-export const parent = (path) => {
-  const s = normSlash(path);
-  return s.includes("/") ? pathParent(s) : "";
-};
+export const base = pathBase;
+export const parent = pathParent;
 
 export function request(r) {
   const now = Date.now(), pending = {};

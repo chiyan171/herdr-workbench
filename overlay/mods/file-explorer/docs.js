@@ -1,4 +1,5 @@
 // Pure document manager engine: classification, NUL-safe rg+perl metadata scan, sort, favorites, recents, and virtual row builder.
+import { slashed } from "./platform-runtime.js";
 
 export const MAX_DOCS = 10000, REMOTE_MAX_DOCS = 3000, REMOTE_MAX_DEPTH = 5, RECENT_FALLBACK_LIMIT = 30, MAX_FAVS = 200, MAX_RECENTS = 50, MAX_PROJECTS = 40;
 export const MIN_DIRTY_COOLDOWN_MS = 15000, STALE_TTL_MS = 120000;
@@ -529,10 +530,8 @@ export function shouldRefreshIndex(entry, now = Date.now(), { force = false, dir
 }
 
 export function computeRelativePath(filePath, rootPath) {
-  const fNorm = String(filePath ?? "").trim().replace(/\\/g, "/");
-  const rNorm = String(rootPath ?? "").trim().replace(/\\/g, "/");
-  const f = fNorm.replace(/\/+$/, "") || (fNorm.startsWith("/") ? "/" : "");
-  const r = rNorm.replace(/\/+$/, "") || (rNorm.startsWith("/") ? "/" : "");
+  const clean = (p) => { const s = String(p ?? "").trim(); return slashed(s) || (s.startsWith("/") ? "/" : ""); };
+  const f = clean(filePath), r = clean(rootPath);
   if (!f || !r) return null;
   if (f === r) return "";
   if (r === "/") return f.startsWith("/") ? f.slice(1) : null;

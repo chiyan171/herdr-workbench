@@ -22,7 +22,7 @@
 import { appHome, exec, focused, home, layout, panes, run, shared, setShared, spaces, window } from "herdr";
 import * as external from "./external-apps.js";
 import { buildRemoteTrashScript, downloadRemoteAndOpenLocal, downloadRemoteToDownloads, parseRemoteTrashOutput, uploadLocalFile } from "./remote-batch.js";
-import { daemonBaseUrl, findNodeBin, isWinPlatform, normSlash, openExternalTarget, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
+import { daemonBaseUrl, findNodeBin, isWinPlatform, openExternalTarget, pathBase, pathParent, pathUnder, slashed } from "./platform-runtime.js";
 
 const KEY = "file-explorer.request";
 // A request older than this was left by a window that closed before taking it.
@@ -31,13 +31,10 @@ const FRESH = 10000;
 export const join = (dir, name) => (dir ? `${dir}/${name}` : name);
 // A path under an absolute folder: a root of `/` would give `//x` (Herdr's Files, 0.1.19).
 export const under = (root, path) => pathUnder(root, path);
-export const parent = (path) => {
-  const s = normSlash(path);
-  return s.includes("/") ? pathParent(s) : "";
-};
-export const base = (path) => pathBase(path);
+export const parent = pathParent;
+export const base = pathBase;
 export const within = (path, dir) => {
-  const p = normSlash(path), d = normSlash(dir).replace(/\/+$/, "");
+  const p = slashed(path), d = slashed(dir);
   return p === d || p.startsWith(`${d}/`);
 };
 
