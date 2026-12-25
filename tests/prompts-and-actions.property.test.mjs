@@ -624,11 +624,12 @@ test("Prompts: whatever the size and the words of a library, Herdr lets it load,
       assert.deepEqual(ui.view.getPlan().items.map((p) => p.id).sort(), [...ui.view.byId.values()].filter((p) => fold(query).split(" ").every((w) => fold(`${p.title} ${p.prompt} general`).includes(w))).map((p) => p.id).sort(), `${at}: ${query} finds them all`);
     }
     // Hundreds go at once, over what was deleted before, and undo gives back those and nothing else.
-    const { view } = ui, all = [...view.byId.values()], ids = (list) => list.map((p) => p.id).sort(), first = all.slice(0, 1 + int(5)), more = all.slice(20);
+    const { view } = ui, all = [...view.byId.values()], ids = (list) => list.map((p) => p.id).sort(), first = all.slice(0, 1 + int(5)), more = all.slice(20), older = { ...more[0], prompt: "another text that had this number" };
+    view.store.trash.push(older);
     view.deleteImmediate(first, S.cx);
     view.undoBanner = null; // it goes after some seconds
     view.deleteImmediate(more, S.cx);
-    assert.deepEqual(ids(view.store.trash), ids([...first, ...more]), `${at}: 回收站 has every one of ${more.length}`);
+    assert.deepEqual(ids(view.store.trash), ids([older, ...first, ...more]), `${at}: 回收站 has every one of ${more.length}`);
     const banner = view.undoBanner;
     view.switchScope("trash", { isThreePane: true });
     assert.ok(engineMs(() => view.render(S.cx)) < DRAW, `${at}: Herdr lets 回收站 draw`);
@@ -644,7 +645,12 @@ test("Prompts: whatever the size and the words of a library, Herdr lets it load,
     view.switchScope("all", { isThreePane: true });
     view.undoBanner = banner;
     view.executeUndo(S.cx);
-    assert.deepEqual([ids(view.store.trash), view.store.prompts.length], [ids(first), n - first.length], `${at}: undo gives back what went last`);
+    assert.deepEqual([ids(view.store.trash), view.store.trash.find((p) => p.id === older.id)?.prompt, view.store.prompts.length], [ids([older, ...first]), older.prompt, n - first.length], `${at}: undo gives back what went last, and only that`);
+    // The bin of another day: nobody has read those texts since the app began.
+    view.store.trash.push(...Array.from({ length: n }, (_, i) => ({ ...older, id: `P-${n + 1 + i}`, prompt: body(n + 1 + i) })));
+    view.switchScope("trash", { isThreePane: true });
+    assert.ok(engineMs(() => view.render(S.cx)) < DRAW, `${at}: Herdr lets a 回收站 of ${n} more draw`);
+    view.switchScope("all", { isThreePane: true });
     await view.saveQueue;
     await new Promise(setImmediate); // it hears of its save before the next library is there
     Object.assign(S, { write, exec });

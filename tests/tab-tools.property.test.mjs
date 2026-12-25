@@ -831,7 +831,7 @@ class World {
     this.dock = { hidden: true, active: "files", px: 300 };
     this.list = Array.from({ length: 1 + rng() * 3 }, (_, i) => ({ id: `s${i}`, name: `space ${i}`, active: i === 0, machine: null, folder: `/w${i}`, tabs: [] }));
     // A module's tab can be there from the last time, which nobody has kept track of.
-    for (const s of this.list) { this.add(s, { agent: alone }); if (alone) continue; if (rng() < 0.4) { const mod = this.pick(Object.keys(NAME_OF)); this.add(s, { mod, name: NAME_OF[mod] }); } if (rng() < 0.5) this.add(s); }
+    for (const s of this.list) { const mod = alone === "mod" && this.pick(Object.keys(NAME_OF)); this.add(s, mod ? { mod, name: NAME_OF[mod] } : { agent: alone === "agent" }); if (alone) continue; if (rng() < 0.4) { const mod = this.pick(Object.keys(NAME_OF)); this.add(s, { mod, name: NAME_OF[mod] }); } if (rng() < 0.5) this.add(s); }
   }
   pick(list) { return list[Math.floor(this.rng() * list.length)]; }
   add(s, { mod = null, name = null, props = null, agent = false } = {}) {
@@ -885,7 +885,7 @@ class World {
 }
 
 /** The title bar in a new world, `press` for a click on something in it and `rest` for a while in which nobody does anything. */
-async function titleBar(seed, alone = false) {
+async function titleBar(seed, alone = "") {
   const rng = mulberry32(seed), w = H.world = new World(rng, alone), tick = () => new Promise(setImmediate);
   Object.assign(H, { shared: {}, drew: [], scrolled: 0, platform: rng() < 0.5 ? "macos" : "windows", settings: { zoom: 1, workspace: { panels: [] } } });
   const cx = {
@@ -926,8 +926,8 @@ test("TT18: whatever is clicked, however fast, a module is open once, the dock i
   t.after(() => { Date.now = now; });
   Date.now = () => H.world.now;
   const slots = Object.keys(MOD_OF), kinds = { editor: "files", git: "changes", sessions: "sessions", prompts: "prompts", scheduler: "scheduler", browser: "browser" };
-  for (let seed = 1; seed <= 100; seed++) {
-    const { rng, w, view, cx, draw, rest, press, tab, command } = await titleBar(seed, seed > 80), log = [];
+  for (let seed = 1; seed <= 130; seed++) {
+    const { rng, w, view, cx, draw, rest, press, tab, command } = await titleBar(seed, seed > 100 ? "mod" : seed > 80 ? "agent" : ""), log = [];
     const said = (what) => `${what}. seed ${seed}: ${log.join(" ")}`;
     const work = new Map(); // the last tab of each space that is no module's
     const dock = () => { const d = H.shared["tabs-names.dock"]; return d && { open: d.open, active: d.active, width: d.width }; };

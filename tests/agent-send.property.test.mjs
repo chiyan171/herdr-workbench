@@ -291,9 +291,9 @@ esac
     const agent = cut || r() < 0.55, argv = pick(agent ? AGENTS : OTHERS), went = !cut && agent && r() < 0.2, leaves = !cut && agent && !went && r() < 0.15, state = pick(["idle", "idle", "idle", "working", ...(cut ? [] : ["blocked"]), "done"]);
     // Where ps is missing, as on Windows, the core's word is all there is. It can't tell what a shell or npx has started.
     const blind = !cut && !went && !leaves && !["sh", "npx"].includes(argv[0]) && r() < 0.25;
-    const long = r() < 0.25 && !leaves && !cut, to = r() < 0.3 ? "m1/t1" : "t1", allowed = cut ? "idle,done,working" : pick(["idle,done", "idle,done,working"]);
+    const long = r() < 0.35 && !leaves && !cut, to = r() < 0.3 ? "m1/t1" : "t1", allowed = cut ? "idle,done,working" : pick(["idle,done", "idle,done,working"]);
     let text = Array.from({ length: 1 + int(6) }, () => pick(PIECES)).join("") + "end";
-    if (long) text = `${text}\n`.repeat(1 + Math.ceil((pick([8000, 33000]) + int(15000)) / text.length));
+    if (long) text = `${text}\n`.repeat(1 + Math.ceil((33000 + int(15000)) / text.length));
     const shell = `100 100 ${went ? 100 : 200} -zsh`, group = [`200 200 200 ${argv.join(" ")}`, ...(argv[0] === "sh" ? ["201 200 200 claude"] : argv[0] === "npx" ? ["201 200 200 node /x/bin/gemini"] : [])];
     fs.writeFileSync(path.join(box, "table"), blind ? "" : `${[shell, ...(went ? [] : group)].join("\n")}\n`);
     // The core still names what was there a moment ago.

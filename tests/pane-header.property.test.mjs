@@ -259,6 +259,9 @@ test("the mark button finds its page however it is named, starts the service tha
     const plain = await header({ program: { name: "zsh", key: "zsh", shell: true }, title: pick(["zsh", "vim notes.md", "10 files", "make web"]) });
     S.shared["herdr.webTabs"] = {};
     assert.ok(!find(plain.draw(), "toggle-web-annotator-p1"), `${at}: a terminal has no such button`);
+    // A tab that is called by a bare address, as a browser on the network names it.
+    const bare = pick([`localhost:${3000 + int(9)}`, `127.0.0.1:${4000 + int(9)}/a`, `192.168.${int(256)}.${int(256)}:8080/x`, `10.${int(256)}.${int(256)}.${int(256)}`, `172.${16 + int(16)}.0.${int(256)}:3000`, "www.baidu.com/s"]);
+    assert.ok(find((await header({ program: { name: "x", key: "x" }, title: null }, { name: bare })).draw(), "toggle-web-annotator-p1"), `${at}: ${bare} has the button`);
   }
   globalThis.fetch = realFetch;
 });

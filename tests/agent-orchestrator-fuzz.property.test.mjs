@@ -632,9 +632,11 @@ test("Controller: what the person types never becomes one message with a prompt 
     const t = w.terms.get("t1"), compact = rng() < 0.3;
     if (rng() < 0.3) t.hint = "Try fixing the tests";
     await pass(1000);
-    if (compact) w.op({ kind: "compact", terminal: "t1", preset: "default" }); else add(w, "t1", "do it");
+    const ask = () => (compact ? w.op({ kind: "compact", terminal: "t1", preset: "default" }) : add(w, "t1", "do it")), late = compact && i % 2; // asked for when the words stand there already
+    if (!late) ask();
     await pass(rng() * 9000);
     Object.assign(t, { draft: ["half a thought", "Ask Claude", 'try "npm test"'][Math.floor(rng() * 3)], key: w.now }); // it can read like an agent's own hint
+    if (late) { await pass(61000); ask(); }
     await pass(rng() * 130000);
     Object.assign(t, { draft: "", key: rng() < 0.5 ? 0 : w.now }); // sent, or deleted, which is a key too
     await pass(200000);
