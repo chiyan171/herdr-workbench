@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findChrome } from "../overlay/mods/file-editor/html-daemon.mjs";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SWIFT = path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift");
@@ -41,7 +42,8 @@ if [ "$1" = get ]; then
   runs=claude; case $3 in t1|t3|t5) runs=zsh ;; esac
   printf '{"state":"live","status":{"state":"%s"},"foreground":{"name":"%s"}}' "$(cat "$HOME/$3.status" 2>/dev/null)" $runs; exit
 fi
-if [ "$1" = put ]; then [ ! -e "$HOME/no-put" ] || { echo "box is away" >&2; exit 1; }; echo "/remote/$(basename "$3")"; exit; fi
+if [ "$1" = put ]; then [ ! -e "$HOME/no-put" ] || { echo "box is away" >&2; exit 1; }; echo "$(cat "$HOME/there" 2>/dev/null || echo /remote)/$(basename "$3")"; exit; fi
+if [ "$1" = connect ]; then read -r line; printf %s "$line" > "$HOME/long-$$"; echo '{"result":{}}'; exit; fi
 [ "$1" = send ] || exit 0
 shift; [ "$1" != --json ] || shift
 if [ "$1" = --if ]; then
@@ -49,6 +51,7 @@ if [ "$1" = --if ]; then
   shift 2
 fi
 [ "$1" != -- ] || shift
+if [ -e "$HOME/slow" ]; then mkdir "$HOME/typing-$(printf %s "$1" | tr / _)" || echo "$1" >> "$HOME/mixed"; sleep 0.05; rmdir "$HOME/typing-$(printf %s "$1" | tr / _)"; fi
 printf %s "$2" > "$HOME/sent-$(printf %s "$1" | tr / _)-$$"
 `;
 const row = (terminal, app, status) => ({ id: `tb-${terminal}`, name: terminal, terminals: [{ terminal, app, status }] });
@@ -194,6 +197,50 @@ test("an annotation sent again arrives as it did the first time", { skip: NO_SH 
     assert.match((await annotator("/resend", { id: "nobody" })).error, /未找到/);
     assert.deepEqual(sent(), [], "not without its picture, and not something else");
   } finally { fs.rmSync(path.join(tmp, "no-put")); }
+});
+
+test("whatever is sent, and however much at once: each text reaches its agent once, whole and by itself, and nothing reaches a shell", { skip: NO_SH }, async () => {
+  const shot = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=", clean = (t) => t.replace(/[^\P{Cc}\n\t]/gu, "");
+  // Where it arrived, and what: a long text goes another way.
+  const arrived = () => [...sent(), ...fs.readdirSync(tmp).filter((f) => f.startsWith("long-")).map((f) => { const { params } = JSON.parse(fs.readFileSync(path.join(tmp, f), "utf8")); fs.rmSync(path.join(tmp, f)); return { to: params.terminal.replace("/", "_"), text: params.text }; })];
+  fs.writeFileSync(path.join(tmp, "slow"), "");
+  try {
+    for (const seed of [1, 2]) {
+      forget();
+      const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], word = () => Array.from({ length: 1 + Math.floor(rnd() * 12) }, () => pick(["a", "中", " ", "$&", "$1", "%", "\n", "\t", "\r", "\x1b[201~", "\x9b", "\0", "`", "'", '"', "\\"])).join("");
+      const there = `/home/me ${pick(["$&", "$'", "$$"])}`;
+      fs.writeFileSync(path.join(tmp, "there"), there);
+      const notes = Array.from({ length: 5 }, (_, i) => ({
+        terminal: ["box/t6", "t2", "t2", pick(["t1", "t3"]), "t5"][i], globalNote: `note ${i}. ${word()}${i === 1 ? "long ".repeat(250000) : ""}`,
+        url: pick(["http://shop.test/a?b=%", "file:///tmp/100%.html", "file:///tmp/a%20b.html"]), annotations: [{ selector: `#a${word()}`, text: word(), comment: `do ${i}` }], ...((i === 0 || rnd() < 0.5) && { screenshotBase64: shot }),
+      }));
+      const order = [], answers = notes.map(async (n, i) => { const a = await annotator("/submit", n); order.push(i); return a; });
+      await sleep(30);
+      order.push((await annotator("/health")).ok);
+      const records = await Promise.all(answers);
+      for (const [i, a] of records.entries()) assert.equal(Boolean(a.record), Boolean(STATUS[notes[i].terminal]) && notes[i].terminal !== "t5", `seed ${seed}: note ${i} to ${notes[i].terminal} about ${notes[i].url}: ${a.error}`);
+      assert.equal(order[0], true, `seed ${seed}: who asks after the daemon while it sends hears from it`);
+      const check = (what, all) => {
+        const got = arrived(), wanted = all.filter(({ to }) => STATUS[to] && to !== "t5");
+        assert.deepEqual(got.map((g) => g.to).sort(), wanted.map((w) => w.to.replace("/", "_")).sort(), `seed ${seed}: ${what} goes to the agents it was for, once each`);
+        for (const { to, parts, record } of wanted) {
+          const at = got.findIndex((g) => g.to === to.replace("/", "_") && parts.every((p) => g.text.includes(p)));
+          assert.ok(at >= 0, `seed ${seed}: ${what} is whole: ${JSON.stringify(parts).slice(0, 300)}, got ${JSON.stringify(got).slice(0, 600)}`);
+          assert.equal(got[at].text, clean(got[at].text), `seed ${seed}: nothing in it ends the paste`);
+          if (record.screenshotPath) assert.ok(got[at].text.includes(`${to === "box/t6" ? there : path.join(dataRoot, "captures")}/${path.basename(record.screenshotPath)}\n`), `seed ${seed}: ${what} names the picture where the agent is: ${record.screenshotPath}`);
+          got.splice(at, 1);
+        }
+      };
+      const all = notes.map((n, i) => ({ to: n.terminal, record: records[i].record, parts: [n.url, clean(n.globalNote.trim()), `do ${i}`] }));
+      check("a note", all);
+      assert.ok(!fs.existsSync(path.join(tmp, "mixed")), `seed ${seed}: never two at once in a terminal`);
+      forget();
+      const again = [{ ...pick(all.filter((a) => a.record?.prompt.length < 1000)), to: pick(["t2", "t4"]) }];
+      for (const a of again) a.record = (await annotator("/resend", { id: a.record.id, terminal: a.to })).record ?? a.record;
+      // Its picture stays on the machine it was put on first.
+      check("a note sent again", again.map((a) => ({ ...a, record: {} })));
+    }
+  } finally { for (const f of ["slow", "there", "mixed"]) fs.rmSync(path.join(tmp, f), { force: true }); }
 });
 
 // Started as the web view host starts it: by its path, in a home of its own.
