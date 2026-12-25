@@ -48,12 +48,16 @@ async function openWebInHerdr(url, sp) {
   return res === "failed" ? "pass" : "handled";
 }
 
-/** The port and the rest of a page that says it is on the machine itself, else null. */
+// By the host as a URL parser writes it: 127.1 is 127.0.0.1, and ::ffff:127.0.0.1 is ::ffff:7f00:1.
+const LOOPBACK = /^(?:(?:.+\.)?localhost\.?|127(?:\.\d+){3}|0\.0\.0\.0|\[::1?\]|\[::ffff:(?:7f[\da-f]{2}:[\da-f]{1,4}|0:0)\])$/;
+
+/** The port and the rest of a page that says it is on the machine itself, else null. A name and password in it are left out: the page asks for them. */
 export function loopbackPort(url) {
-  const m = /^(https?):\/\/(?:localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1?\])(?::(\d+))?(?:([/?#].*))?$/i.exec(url);
-  if (!m) return null;
-  const scheme = m[1].toLowerCase(), rest = m[3] ?? "";
-  return { scheme, port: Number(m[2] ?? (scheme === "https" ? 443 : 80)), path: rest.startsWith("/") ? rest : `/${rest}` };
+  let u;
+  try { u = new URL(url); } catch { return null; }
+  const scheme = /^(https?):$/.exec(u.protocol)?.[1];
+  if (!scheme || !LOOPBACK.test(u.hostname)) return null;
+  return { scheme, port: Number(u.port || (scheme === "https" ? 443 : 80)), path: u.pathname + u.search + u.hash };
 }
 
 async function openFileTarget(target, on, sp) {
