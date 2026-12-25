@@ -5,7 +5,49 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Agent 操作内置浏览器里的网页（仅 macOS）**: An agent can open, read, photograph, click and fill the page you have open, once you allow it on a card in that tab. Only one side works on a page at a time: as you click, type or drop something, the agent stops, and `交给 Agent` lets it go on. While it is its turn it sees and changes everything on the page, also what you wrote; passwords, one-time codes and secrets in addresses it never gets. Downloads, windows and other sites it leads to ask you first.
+- **每轮改动**: The Diff view lists what each agent turn changed, on this computer and over SSH, and takes one turn back. What you changed later stays, a take-back can be undone, and content saved into a file meanwhile is offered in the list. Recording can be switched off at any time. Needs Git 2.40 or later; contents are kept for about eight days.
+- **逐行评审 PR/MR**: The Git panel shows the real diff and the discussions of a pull request or merge request. Comments wait as drafts and go out as one review; threads can be answered, resolved or given to an agent.
+- **已看文件与新提交**: Files of a review can be marked as seen (kept by GitHub, or on this computer for GitLab), and you can look only at the commits since your last mark. A rebase or force push is pointed out.
+- **盯着这个 PR**: Herdr tells the agent you choose when a check fails, a comment comes, a conflict appears, or the pull request is merged or closed, also with the window closed. `定时任务` lists the watches and ends them.
+- **没推送过的分支也能建 PR/MR**: Herdr asks, pushes, and creates it, with reviewers if you like. AI can write the title and the text, and a draft is never lost.
+- **自动合并、撤回合并与重跑检查**: A pull request can merge by itself once its checks pass, a merged one can be reverted, and failed checks can run again. Only the commit you looked at is merged.
+- **账号固定到仓库或所有者**: Choose an account once in the Git panel's account menu and that repository, or all of that owner's, always uses it.
+- **侧边栏显示分支的 PR**: Each Space shows the number of its pull request, the state of its checks, and whether it is a draft, merged or closed, also on SSH machines. Without a login or a connection nothing is shown.
+- **Diff 查找与忽略空白**: `Cmd+F` / `Ctrl+F` finds text in the Git diff, and `I` hides changes in white space. Blocks cannot be staged while those are hidden.
+- **同一任务交给多个 Agent**: Two to four agents work on one task, each in its own worktree, and their results can be compared.
+- **新建 Worktree 时先运行初始化命令**: The agent starts once the repository's setup command has succeeded. A failure can be tried again or skipped.
+- **额度恢复后自动发送**: Queued prompts can wait until the limit of Claude or Codex has reset. At a limit the queue stops and shows when it goes on.
+- **编辑排队的指令，或现在就发送**: A queued prompt can be edited, or sent into the turn that is running. It is not sent while the input box holds a draft.
+- **Agent 指南（默认关闭）**: With it on, in Power Tools Settings or by `--agent-guide` / `-AgentGuide`, Claude Code, Codex and OpenCode know how to use Herdr to call in other agents, show you pages and files, and set up scheduled tasks. Files of yours with the same name stay, and switching it off or uninstalling removes it. Tasks an agent sets up never skip permissions, and one that runs a command directly waits until you turn it on.
+- **Space 的端口**: A Space's right-click menu lists the ports its programs listen on and opens them in the built-in browser. For SSH machines a tunnel is made.
+- **网页宽度、深浅色与自动刷新**: A page can be shown at phone, tablet or desktop width, light or dark. A local page loads again when it is saved, keeps its scroll position, and leaves alone what you filled in.
+- **内置浏览器像普通浏览器一样可用**: Sign-in windows, downloads into the Downloads folder (never over a file of the same name), page dialogs, file choosers, password logins and `Cmd+F` work. A page cannot open window after window or download unasked, and never gets the camera or the microphone.
+- **编辑器里选中几行发给 Agent**: Right-click a selection for `发给 Agent`. The path, the lines and the machine go along, and unsaved text is marked as such.
+
+### Changed
+- **定时任务如实记录结果**: Each run says whether it succeeded, failed, ran out of time, waits for you, was refused a permission or was cut off, keeps its whole output, and notifies you of trouble. New tasks no longer skip permissions, and the form sets the time limit and what happens when runs overlap.
+- **Ask agent 只发给正在运行的 Agent**: You write a question and choose the agent, and are told when there is none. It no longer uses the clipboard and never pastes into a plain terminal.
+- **显示网页时占用更少 CPU**: A shown page or HTML preview takes about 2.4% of one core instead of about 70%, and follows at once when you switch tabs or drag a divider.
+
 ### Fixed
+- **终端关闭或断线后排队的指令还在**: Prompts queued for a terminal that is gone can go to another agent, and a restart, a full disk or a double click no longer loses or repeats one. A handoff uses the project and branch of the terminal it comes from.
+- **从 PR 打开 Worktree 用对远端和机器**: A worktree from a pull request uses the remote the pull request belongs to and opens its Space on the right machine.
+- **PR 意见只发给同一仓库的 Agent**: Comments and failed checks go to an agent in the same repository on the same machine, and you choose when there are several. A CI fix takes the failed checks and their logs along, a GitLab approval keeps its comment, and notes on uncommitted changes carry the current line numbers. A shortened diff or file list says how much it shows.
+- **标记过的 Diff 不再丢失**: Files marked as seen in the list stay marked, a conflicting file is listed once, and control characters in a note never reach the terminal.
+- **网页批注能直接发送**: The first note can be sent at once, an old one sent again is complete, goes out once and shows its result. Pages keep their content security policy, a slow picture is not taken twice, and only Herdr's own old helper is ended.
+- **网页不会突然重载**: A busy computer no longer makes a page load again and lose what you filled in, nor starts a second page host. A host that cannot start is tried five times, and then the tab says why.
+- **两个 Herdr 窗口不再抢网页**: A page shows only over the window it belongs to, a request on Windows is not sent twice, and the old helper ends before the new one starts.
+- **更新后定时后台换成新版本**: The scheduler no longer runs the old code until the next restart. Uninstalling or rolling back ends it and its macOS login item; tasks and history stay.
+- **定时任务不会重复执行**: Without an answer a task is neither run nor created a second time. The panel waits for a scheduler that starts slowly, a task that finished while the computer slept is not reported as out of time, and `多时刻` can always be chosen.
+- **令牌不再出现在进程参数里**: Tokens of Git accounts are no longer visible in the list of processes, and cloning from another server never takes a token along that belongs to a different one.
+- **发给 Agent 时不会选错**: Agents with the same name show their tab or terminal.
+- **右键菜单恢复反应**: The right-click menus of the search, the browser list and the Git folders work again.
+- **旧版 gh 也能打开 PR 页面**: When a field is missing, the page asks you to update `gh`.
+- **Windows 上很大的改动也能生成提交信息**: The text no longer goes through the command line, which was too short for it.
+- **~/.config 是符号链接时也能正常运行**: The helper programs start there as well.
+- **比较多个 Agent 的结果时不漏改动**: A change made within the same second as the last look is seen, and the repository's hooks do not run for it.
 - **重启会话接回的是当前对话**: Restarting an agent takes the conversation from the resume command the agent prints as it ends. After `/clear` or `/new` it no longer goes back to the conversation from before, and Pi no longer picks up another terminal's.
 - **OpenCode 重启后能接回对话**: OpenCode names its session with `-s` when it ends. A restart no longer stops at the shell.
 - **重启、挂起和关闭 Agent 不再误关终端**: An agent is ended with ctrl+c twice in one go, which also works over a slow SSH link and while it is busy. ctrl+d is no longer sent: it could reach the shell just after the agent had left and close the tab.
