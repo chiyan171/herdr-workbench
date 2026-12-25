@@ -33,7 +33,7 @@ let run = 0;
 /** A Herdr with its host, at one time. Nothing in it waits for the real clock. */
 async function world(rnd) {
   const timers = [], tick = () => new Promise((r) => setImmediate(r));
-  Object.assign(W, { now: 1.8e12, shared: new Map(), files: new Map(), notes: [], visible: true, zoom: 1, vp: { width: 1400, height: 900 }, appearance: "light", side: true, margin: false, tabs: [], space: "s1", asked: [], starts: 0 });
+  Object.assign(W, { now: 1.8e12, shared: new Map(), files: new Map(), notes: [], visible: true, zoom: 1, vp: { width: 1400, height: 900 }, appearance: "light", side: true, margin: false, errors: [], tabs: [], space: "s1", asked: [], starts: 0 });
   Date.now = () => W.now;
   const at = (ms, go) => { timers.push({ at: W.now + ms, go, n: timers.length ? timers.at(-1).n + 1 : 0 }); };
   const sleep = (ms) => new Promise((r) => { at(ms, r); });
@@ -49,7 +49,7 @@ async function world(rnd) {
   W.share = (k, v) => { if (v == null) W.shared.delete(k); else W.shared.set(k, v); at(1, W.draw); }; // Herdr draws a view again when a value it read has changed
 
   // The host, as native/herdr-webview.swift answers. One request after the other.
-  const host = W.host = { up: false, port: 4000, cost: 3, free: 0, boot: 150 };
+  const host = W.host = { up: false, port: 4000, cost: 3, free: 0, boot: 150, slowAt: 0 };
   const state = (tab) => { const s = host.slots.get(tab); return { ok: true, exists: Boolean(s), tabId: tab, ...(s && { url: s.url, title: s.url, loading: false, error: "" }), activeTabId: host.active, desiredVisible: host.desired, panelVisible: host.panel }; };
   const answer = (ep, b) => {
     if (b.appearance) host.appearance = b.appearance;
@@ -116,6 +116,7 @@ async function world(rnd) {
     Object.assign(t, { on: {}, press: {}, words: [] });
     W.drawing = t;
     t.view.render(cx);
+    if (t.view.error && W.now - host.slowAt > 8000) W.errors.push(t.view.error);
     const { width, height } = W.stage();
     t.on.on_size_change({ width, height }, cx);
   };
@@ -134,8 +135,8 @@ async function world(rnd) {
 }
 
 test("whatever happens to Herdr, the page and the host: in the end the page on the screen is that of the tab the person looks at, where that tab is, and it is quiet", async () => {
-  // The last three found two tabs that swapped their pages, and a late button.
-  for (const seed of [...Array(45).keys(), 148, 263, 911]) {
+  // Each of the last ones is a day that a rare fault needs.
+  for (const seed of [...Array(45).keys(), 74, 106, 128, 246, 279, 420, 561]) {
     const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], did = [];
     const w = await world(rnd), { host } = w;
     let n = 0, menu = 0, slow = 0;
@@ -159,8 +160,8 @@ test("whatever happens to Herdr, the page and the host: in the end the page on t
           assert.ok(!quick || !host.desired, `seed ${seed}: ${did.join(", ")}: it opens over a page that has left`);
         } });
       },
-      "an address": () => { const t = w.shown(); if (t && w.visible) { t.before = null; t.view.urlInput.set_value(t.want = address()); t.view.navigateFromInput(w.cx); } },
-      "a link in the page": () => { const t = w.shown(), s = t && host.slots.get(t.view.tabId); if (host.up && host.panel && s && !t.view.syncInFlight && host.active === t.view.tabId && s.url === t.want) { t.before = t.want; s.url = t.want = address(); } },
+      "an address": () => { const t = w.shown(); if (t && w.visible) { t.led = false; t.view.urlInput.set_value(t.want = address()); t.view.navigateFromInput(w.cx); } },
+      "a link in the page": () => { const t = w.shown(), s = t && host.slots.get(t.view.tabId); if (host.up && host.panel && s && !t.view.syncInFlight && host.active === t.view.tabId && s.url === t.want) { t.led = true; s.url = t.want = address(); } },
       "a new host": () => { lost(); host.hung = rnd() < 0.5; w.start(); },
       "the host ends": () => { lost(); host.up = host.desired = host.panel = false; host.slots.clear(); host.boot = pick([150, 1200]); w.files.delete("/app/data/web-viewer/daemon.json"); },
       "a busy Mac": () => { host.cost = pick([80, 300, 900]); slow = 4; },
@@ -172,37 +173,46 @@ test("whatever happens to Herdr, the page and the host: in the end the page on t
       "a closed tab": () => { const t = w.shown(); if (t && rnd() < 0.3) { t.closed = true; t.view.close(w.cx); w.front[t.space] = `${t.space}-shell`; w.tabs = w.tabs.filter((x) => x !== t); } },
     };
     // Where a link led is gone with the host when the tab had not heard of it yet.
-    const lost = () => { for (const t of w.tabs) if (t.before && t.view.targetUrl === t.before) t.want = t.before; };
+    const lost = () => { for (const t of w.tabs) if (t.led && t.view.targetUrl) t.want = t.view.targetUrl; };
     w.open("s1", address());
     for (let step = 0; step < 14; step++) {
       const what = pick(Object.keys(EVENTS));
       did.push(what); EVENTS[what](); w.draw();
       if (slow && !(slow -= 1)) host.cost = 3;
       await w.pass(pick([5, 40, 100, 700, 2500]));
+      if (host.cost > 3) host.slowAt = w.now;
     }
     // Then nothing more happens.
     host.cost = 3;
     await w.pass(15000);
-    const from = w.asked.length, at = `seed ${seed}: ${did.join(", ")}`;
-    await w.pass(5000);
-    const t = w.visible && !menu ? w.shown() : null, slot = t && host.slots.get(t.view.tabId);
-    assert.deepEqual([host.desired, host.panel], [Boolean(t), Boolean(t)], `${at}: a page on the screen`);
-    if (t) {
+    const at = `seed ${seed}: ${did.join(", ")}`, t = w.visible && !menu ? w.shown() : null, stands = () => {
+      assert.deepEqual([host.desired, host.panel], [Boolean(t), Boolean(t)], `${at}: a page on the screen`);
+      if (!t) return;
       const s = w.stage(), r = host.rect;
       assert.equal(host.active, t.view.tabId, `${at}: the page of this tab`);
-      assert.equal(slot.url, t.want, `${at}: the address it was given`);
+      assert.equal(host.slots.get(t.view.tabId).url, t.want, `${at}: the address it was given`);
       assert.equal(host.appearance, w.appearance, `${at}: dark or light`);
       assert.ok([r.x - s.x, r.y - s.y, r.w - s.width, r.h - s.height].every((d) => Math.abs(d) <= 2), `${at}: its place ${JSON.stringify(r)}, the tab's ${JSON.stringify(s)}`);
       assert.equal(t.view.error, "", at);
       assert.equal(t.view.backdropRel, null, `${at}: no picture in the place of the page`);
-      assert.ok(slot.did.length <= t.pressed, `${at}: pressed ${t.pressed} times, done ${slot.did.length} times`);
-    }
+      assert.ok(host.slots.get(t.view.tabId).did.length <= t.pressed, `${at}: pressed ${t.pressed} times, done ${host.slots.get(t.view.tabId).did.length} times`);
+    };
+    stands();
+    assert.deepEqual(w.errors, [], `${at}: it says that something failed only when the Mac was busy`);
     assert.deepEqual([...host.slots.keys()].filter((id) => !w.tabs.some((x) => x.view.tabId === id)), [], `${at}: no page of a closed tab`);
+    for (const x of w.tabs) if (!x.led) assert.equal(x.view.targetUrl, x.want, `${at}: the address of ${x.id}`);
+    // One last change, while the host takes longer than the tab waits between two looks.
+    host.cost = 100;
+    w.vp = { width: 1234, height: 777 }; w.draw();
+    await w.pass(3000);
+    stands();
+    const from = w.asked.length;
+    await w.pass(5000);
     const quiet = w.asked.slice(from);
     assert.ok(quiet.length <= 5 && quiet.every(([ep, , http]) => ep === "/state" && !http), `${at}: it asks only how the page is, by file: ${JSON.stringify(quiet)}`);
     // A button works, also when the host dropped the page a moment ago.
     if (t) {
-      const drop = rnd() < 0.5, had = drop ? 0 : slot.did.length;
+      const drop = rnd() < 0.5, had = drop ? 0 : host.slots.get(t.view.tabId).did.length;
       if (drop) host.slots.delete(t.view.tabId);
       t.view.sendAction("reload", w.cx);
       await w.pass(3000);
