@@ -443,6 +443,7 @@ export default class WebViewer extends View {
       sig,
       lastSyncSig: this.lastSyncSig,
     })) return;
+    if (forceOpen) this.going = {};
     this.pendingSync = { rect, visible, forceOpen: forceOpen || Boolean(this.pendingSync?.forceOpen), sig, captureBackdrop, keepBackdrop, backdropFormat, prepReqId, beside };
     if (this.syncInFlight) return;
     this.flushSync(cx);
@@ -450,12 +451,11 @@ export default class WebViewer extends View {
 
   flushSync(cx) {
     if (this.syncInFlight || !this.pendingSync || this.disposed) return;
-    const job = this.pendingSync;
+    const job = this.pendingSync, going = this.going, ep = (!this.opened || job.forceOpen) ? "/open" : "/sync";
     this.pendingSync = null;
     this.syncInFlight = true;
     cx.spawn(async (cx) => {
       try {
-        const ep = (!this.opened || job.forceOpen) ? "/open" : "/sync";
         if (ep === "/sync" && !job.visible) {
           if (job.captureBackdrop && !this.picture) {
             cx.spawn((cx) => this.takePicture(job, cx));
@@ -493,6 +493,7 @@ export default class WebViewer extends View {
           return;
         }
         this.opened = true;
+        if (this.going === going) this.going = null;
         this.lastSyncSig = job.sig;
         if (job.visible) {
           this._webPanelLiveAt = Date.now();
@@ -514,6 +515,7 @@ export default class WebViewer extends View {
       } catch (e) {
         this.error = String(e?.message ?? e);
         this.loading = false;
+        if (this.going) this.opened = false; // the address has not arrived: the timer opens it again
         clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
       } finally {
         this.syncInFlight = false;
@@ -538,7 +540,8 @@ export default class WebViewer extends View {
     if (typeof res.title === "string" && res.title) this.title = res.title;
     if (typeof res.error === "string") this.error = res.error;
     if (res.byAgent === false) this.agent = "";
-    if (typeof res.url === "string" && res.url && res.url !== this.targetUrl && !this.targetFile) {
+    // Until the host has the address given last, it answers with the page before.
+    if (typeof res.url === "string" && res.url && res.url !== this.targetUrl && !this.targetFile && !this.going) {
       this.targetUrl = res.url;
       this.urlInput.set_value?.(res.url);
     }
