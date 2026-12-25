@@ -142,20 +142,24 @@ test("MW5: every colour drawn is a colour, whatever the theme writes its colours
 });
 
 test("MW7: an agent whose session restarts keeps its row while its shell is in front, and only then", async () => {
+  let looked = 0;
   for (let i = 0; i < 60; i++) {
-    const seed = 20270800 + i, d = dice(seed);
+    const seed = 20270800 + i, d = dice(seed), its = `Fix ${i} here`;
     reset({ store: {} });
-    const s = start("mark-agents-unread", desk(d)), a = d.pick(W.D.agents), told = `seed ${seed}: ${a?.address}`;
-    const row = () => (W.D.checking = false, words(s.draw()).includes(a.title));
+    const s = start("mark-agents-unread", desk(d)), a = W.D.agents.length ? d.pick(W.D.agents) : null;
     if (!a) { quit(s); continue; }
-    for (const x of W.D.agents) x.status = d.pick(["working", "blocked"]); // a list that hides idle agents still shows these
-    if (!row()) { quit(s); continue; } // another view hides it
-    const on = d.chance(0.6), late = d.chance(0.3), t = W.D.terminals.find((x) => x.address === a.address);
+    const t = W.D.terminals.find((x) => x.address === a.address), pane = W.D.panes.find((x) => x.terminal === a.address), row = () => words(s.draw()).includes(its);
+    a.title = t.title = pane.title = its;
+    for (const x of W.D.agents) x.status = d.pick(["working", "blocked"]);
+    if (!row()) { quit(s); continue; } // not every tab shows the title
+    looked++;
+    const on = d.chance(0.7), late = d.chance(0.3);
     // The agent has quit: Herdr no longer lists it, and the terminal shows its shell.
     W.D.agents = W.D.agents.filter((x) => x !== a);
     Object.assign(t, { status: null, program: { key: "zsh", agent: false }, foreground: { pid: 10, name: "zsh" } });
     if (on) W.shared["session-manager.restarting"] = { [a.address]: { token: "k", expiresAt: Date.now() + (late ? -1 : 60000) } };
-    assert.equal(row(), on && !late, told);
+    assert.equal(row(), on && !late, `seed ${seed}: ${a.address}, restarting ${on}, over ${late}`);
     quit(s);
   }
+  assert.ok(looked > 20, `only ${looked} rows were looked at`);
 });
