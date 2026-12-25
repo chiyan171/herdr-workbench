@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -30,6 +30,7 @@ import {
   toolToSchedulerAgent,
 } from "../overlay/mods/scheduler/models.js";
 import { createSchedulerDaemon } from "../overlay/mods/scheduler/scheduler-daemon.mjs";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 test("SC1: non-contiguous windows + extraTimes + non-contiguous weekdays strictly skip gaps", () => {
   const sched = {
@@ -653,4 +654,44 @@ test("SC23: what has a time of day runs once a day, also when the clock is put f
   for (const schedule of [{ mode: "times", times: ["23:30"], daysOfWeek: [6] }, { mode: "cron", expr: "30 23 * * 6" }]) {
     assert.deepEqual(computeNextRuns(schedule, new Date(2027, 2, 27, 12).getTime(), 2), [new Date(2027, 2, 28, 0, 0).getTime(), new Date(2027, 3, 3, 23, 30).getTime()]);
   }
+});
+
+/** Random choices from a seed. */
+function chance(seed) {
+  const rnd = mulberry32(seed), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)];
+  return { rnd, int, pick, some: (list, p = 0.4) => list.filter(() => rnd() < p), text: (parts, n) => Array.from({ length: int(n + 1) }, () => pick(parts)).join("") };
+}
+const two = (n) => String(n).padStart(2, "0"), hm = (min) => `${two(Math.floor(min / 60))}:${two(min % 60)}`;
+
+test("SC26: 打开会话 gives the shell of either system exactly the task's own words, and the rights the task has", () => {
+  const SEED = 0x5c26, { rnd, pick, text } = chance(SEED), cases = [];
+  const parts = ["a", "模型", " ", "'", "''", "’", "‘", "‚", "‛", '"', "$HOME", "$(id)", "`id`", ";", "&", "|", "\\", "#", "*", "~", "%PATH%", "\n", "-"];
+  /** The words PowerShell reads: it takes each of five signs for a quote, and two of them for one in the text. */
+  function powershell(line) {
+    const words = [], quote = "'‘’‚‛";
+    assert.ok(line.startsWith("& "), line);
+    for (let i = 2; i < line.length; i++) {
+      assert.ok(quote.includes(line[i]), `${line}: something outside of quotes at ${i}`);
+      let word = "";
+      for (i++; ; i++) { assert.ok(i < line.length, `${line}: no end`); if (quote.includes(line[i]) && !quote.includes(line[++i] ?? " ")) break; word += line[i]; }
+      words.push(word);
+      assert.ok(i >= line.length || line[i] === " ", `${line}: words run together at ${i}`);
+    }
+    return words;
+  }
+  for (let i = 0; i < 400; i++) {
+    const job = { agent: pick(["claude", "antigravity", "codex", "opencode", "pi"]), sessionId: `ses_${i}${text(parts, 2)}`, model: rnd() < 0.7 ? `m${text(parts, 5)}`.trim() : "", reasoningEffort: pick(["", "high", "max"]), cwd: `/work/${text(parts, 6)}`, yolo: pick([true, false]) };
+    const what = `seed ${SEED}, case ${i}: ${JSON.stringify(job)}`, win = buildInteractiveResumeArgv(job, { platform: pick(["windows", "win32"]) }), mac = buildInteractiveResumeArgv(job, { platform: "macos" });
+    assert.deepEqual([win.slice(0, -1), mac.slice(0, 2)], [["powershell.exe", "-NoExit", "-Command"], ["/bin/zsh", "-ilc"]], what);
+    const words = powershell(win.at(-1));
+    assert.ok(words.includes(job.sessionId), what);
+    if (job.model) assert.ok(words.some((w) => w === job.model || (job.agent === "opencode" && w === `${job.model}#${job.reasoningEffort}`)), what);
+    if (job.agent === "opencode") assert.ok(words.includes(job.cwd), what);
+    if (["claude", "antigravity", "codex"].includes(job.agent)) assert.equal(words.some((w) => w.startsWith("--dangerously-")), job.yolo, `${what}: the rights`);
+    cases.push({ what, words, line: mac[2].slice(0, mac[2].lastIndexOf("; exec /bin/zsh -il")) });
+  }
+  // The same words, as a real shell takes them.
+  const r = spawnSync("/bin/sh", ["-c", `f() { printf '%s\\0' "$@"; printf '\\001\\0'; }\n${cases.map((c) => `f ${c.line}`).join("\n")}`], { encoding: "utf8" });
+  const got = r.stdout.split("\x01\0").map((x) => x.split("\0").slice(0, -1));
+  cases.forEach((c, i) => assert.deepEqual(got[i], c.words, c.what));
 });
