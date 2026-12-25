@@ -6,7 +6,7 @@
 // `expect`: what must still be true when it runs (below). A request is one of:
 //   { op: "fetch" }                              every remote, pruning branches gone from them
 //   { op: "pull" }                               the current branch, fast-forward only
-//   { op: "push", branch, remote, remoteBranch?, track }   never forced; track: also set the
+//   { op: "push", branch, remote, remoteBranch?, track, told? }   never forced, and asks before it goes to another branch; track: also set the
 //                                                upstream; remoteBranch: when its name differs
 //   { op: "forward", branch, remote, remoteBranch }  a branch that is not the current one, up to
 //                                                its remote's: git refuses unless it is a fast-forward
@@ -38,7 +38,7 @@
 
 import { exec, shared, setShared, home, window as app } from "herdr";
 import { readdir } from "fs/promises";
-import { READ, parseStatus, parseWorktrees } from "./git.js";
+import { isOwnPlace, READ, parseStatus, parseWorktrees } from "./git.js";
 import { guard, probe } from "./git-guard.js";
 import { fileExists, isWinPlatform, normSlash, pathParent } from "./platform-runtime.js";
 import { goneLoss, losesMore, lossCount, worktreeLoss } from "./worktree-loss.js";
@@ -278,7 +278,12 @@ export async function perform(r) {
     switch (r.op) {
       case "fetch": return done(await net(["fetch", "--all", "--prune"]), "The fetch failed");
       case "pull": return done(await net(["pull", "--ff-only"]), "The pull failed");
-      case "push": return done(await net(["push", ...(r.track ? ["--set-upstream"] : []), r.remote, `refs/heads/${r.branch}:refs/heads/${r.remoteBranch ?? r.branch}`]), "The push failed");
+      case "push": {
+        const there = r.remoteBranch ?? r.branch;
+        if (!r.told && !isOwnPlace(r.branch, there)) return { error: `没有推送：${r.remote}/${there} 是别的分支`, confirm: { title: `推送到别的分支 ${there}？`,
+          detail: `${r.branch} 的提交会直接进入 ${r.remote}/${there}，用这个分支的人都会拿到。`, button: `推送到 ${there}`, request: { ...r, told: true } } };
+        return done(await net(["push", ...(r.track ? ["--set-upstream"] : []), r.remote, `refs/heads/${r.branch}:refs/heads/${there}`]), "The push failed");
+      }
       case "forward": return done(await net(["fetch", r.remote, `refs/heads/${r.remoteBranch}:refs/heads/${r.branch}`]), "It could not be fast-forwarded");
       case "switch": return done(await write(["switch", "--", r.branch]), "The branch could not be switched to");
       case "track": return done(await write(["switch", "--track", "--", r.name]), "The branch could not be switched to");

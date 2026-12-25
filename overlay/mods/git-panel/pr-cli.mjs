@@ -12,6 +12,7 @@
 // anybody hears of it: nothing here is done twice.
 import fs from "node:fs";
 import { connect, readJson, sleep, Trouble } from "./forge-api.mjs";
+import { isOwnPlace } from "./git.js";
 import { splitRepo } from "./review-core.js";
 
 const job = readJson(process.argv[2]);
@@ -70,8 +71,7 @@ async function look() {
   if (base !== to.defaultBranch) {
     await api("GET", `${project(to.path)}/${gitlab ? "repository/" : ""}branches/${q(base)}`, null, spec(to.path)).catch((e) => { throw e.status === 404 ? new Trouble("refused", `${spec(to.path)} 没有分支 ${base}，改一下目标分支`) : e; });
   }
-  // A branch that was made from origin/main follows it. That is where it began, not where it goes.
-  const goes = upstream && upstream !== base && upstream !== from.defaultBranch ? upstream : branch;
+  const goes = upstream && upstream !== base && upstream !== from.defaultBranch && isOwnPlace(branch, upstream) ? upstream : branch;
   const there = await openOne({ from: from.path, branch: goes, to: to.path, base });
   return { head: spec(from.path), parent: from.parent && spec(from.parent), to: spec(to.path), base, defaultBranch: to.defaultBranch, branch: goes, people: to.people, existing: there && shown(there, to.path) };
 }

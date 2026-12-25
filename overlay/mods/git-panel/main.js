@@ -1301,11 +1301,13 @@ export default class GitPanel extends View {
     if (h?.upstream && !h.gone) this.ask({ op: "pull", expect: { branch: h.name } }, cx);
   }
 
-  // Where the current branch is pushed: its upstream, or `origin` (and it starts tracking it).
+  // Where the current branch is pushed: its upstream, or `origin` (and it starts tracking it). `instead`: the upstream, when that is another branch.
   pushTarget() {
     const h = this.current();
     if (!h) return null;
-    if (h.upstream && !h.gone && h.remote && h.remoteBranch) return { remote: h.remote, remoteBranch: h.remoteBranch, track: false, label: h.upstream };
+    if (h.upstream && !h.gone && h.remote && h.remoteBranch) return git.isOwnPlace(h.name, h.remoteBranch)
+      ? { remote: h.remote, remoteBranch: h.remoteBranch, track: false, label: h.upstream }
+      : { remote: h.remote, remoteBranch: h.name, track: true, label: `${h.remote}/${h.name}`, instead: h.upstream };
     if (h.upstream) return null;
     const remote = this.remoteNames.includes("origin") ? "origin" : this.remoteNames[0];
     return remote ? { remote, remoteBranch: h.name, track: true, label: `${remote}/${h.name}` } : null;
@@ -1313,7 +1315,11 @@ export default class GitPanel extends View {
 
   push(cx) {
     const h = this.current(), to = this.pushTarget();
-    if (h && to) this.ask({ op: "push", branch: h.name, remote: to.remote, remoteBranch: to.remoteBranch, track: to.track, expect: { refs: [[`refs/heads/${h.name}`, h.sha]] } }, cx);
+    if (!h || !to) return;
+    const request = { op: "push", branch: h.name, remote: to.remote, remoteBranch: to.remoteBranch, track: to.track, expect: { refs: [[`refs/heads/${h.name}`, h.sha]] } };
+    if (to.instead) this.openConfirm({ title: `推送到 ${to.label}？`, button: `推送到 ${to.label}`, request,
+      detail: `${h.name} 跟踪的 ${to.instead} 是别的分支，不会推到那里。推送后改为跟踪 ${to.label}。真要推到 ${to.instead}，右键点这个分支来选。` });
+    else this.ask(request, cx);
   }
 
   activeWriter() {

@@ -7,6 +7,13 @@
 // watches that folder, and every refresh would start the next one.
 export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=true", "-c", "diff.autoRefreshIndex=false"];
 
+// A branch that people share, by its name.
+export const isShared = (name) => /^(?:(?:main|master|trunk|develop(?:ment)?|dev|stag(?:e|ing)|prod(?:uction)?|preprod|release|next|stable|qa|uat)$|releases?\/)/i.test(name);
+
+// Whether the remote branch `there` is where the local branch `name` lives, as alice/feat is for feat, and not one that it was
+// only made from: `git checkout -b feat origin/develop` follows that too.
+export const isOwnPlace = (name, there) => name === there || (!isShared(there) && (there.endsWith(`/${name}`) || name.endsWith(`/${there}`)));
+
 // Fields end with \x1f and records with \x1e: neither is in a name or a subject.
 const FIELD = "\x1f", RECORD = "\x1e";
 

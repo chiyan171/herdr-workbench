@@ -173,6 +173,26 @@ test("a branch that was made from origin/main does not go to main", posix, async
   assert.deepEqual([v.read().pulls.map((p) => p.branch), v.server("o/r", "feat")], [["alice/feat"], null]);
 });
 
+for (const [provider, made] of [["github", [["develop", "feat"], ["alice/login", "bob/login"]]], ["gitlab", [["release/2.0", "feat"], ["login", "login-2"]]]]) test(`${provider}: a branch that was made from a shared branch, or from somebody's, is pushed under its own name`, posix, async () => {
+  for (const [from, name] of made) {
+    const w = await world(provider);
+    w.git("branch", "-qm", name); w.ctx.branch = name;
+    w.git("push", "-q", "origin", `origin/main:refs/heads/${from}`); w.git("fetch", "-q", "origin");
+    w.git("branch", "-q", "--set-upstream-to", `origin/${from}`);
+    const was = w.server("o/r", from);
+    await w.open(); await w.submit();
+    assert.match(w.says(), new RegExp(`到 origin：o/r 的 ${name}。`));
+    assert.doesNotMatch(w.says(), /共用/);
+    await w.yes();
+    assert.deepEqual([w.server("o/r", from), w.server("o/r", name), w.read().pulls.map((p) => [p.branch, p.base])], [was, w.git("rev-parse", "HEAD"), [[name, "main"]]], from);
+  }
+  // The shared branch itself: said in plain words.
+  const v = await world(provider);
+  v.git("branch", "-qm", "develop"); v.ctx.branch = "develop";
+  await v.open(); await v.submit();
+  assert.match(v.says(), /的 develop。不会强制推送。这是大家共用的分支/);
+});
+
 test("what keeps a branch from becoming a pull request is said, and nothing is pushed", posix, async () => {
   const w = await world();
   w.git("checkout", "-q", "main"); w.ctx.branch = "main";
