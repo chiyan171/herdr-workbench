@@ -35,7 +35,7 @@ async function world(rnd) {
   const timers = [], tick = () => new Promise((r) => setImmediate(r));
   Object.assign(W, { now: 1.8e12, shared: new Map(), files: new Map(), notes: [], visible: true, zoom: 1, vp: { width: 1400, height: 900 }, appearance: "light", side: true, margin: false, errors: [], tabs: [], space: "s1", asked: [], starts: 0 });
   Date.now = () => W.now;
-  const at = (ms, go) => { timers.push({ at: W.now + ms, go, n: timers.length ? timers.at(-1).n + 1 : 0 }); };
+  const at = W.at = (ms, go) => { timers.push({ at: W.now + ms, go, n: timers.length ? timers.at(-1).n + 1 : 0 }); };
   const sleep = (ms) => new Promise((r) => { at(ms, r); });
   W.pass = async (ms) => {
     for (const end = W.now + ms; ;) {
@@ -136,7 +136,7 @@ async function world(rnd) {
 
 test("whatever happens to Herdr, the page and the host: in the end the page on the screen is that of the tab the person looks at, where that tab is, and it is quiet", async () => {
   // Each of the last ones is a day that a rare fault needs.
-  for (const seed of [...Array(45).keys(), 74, 106, 128, 246, 279, 420, 561]) {
+  for (const seed of [...Array(45).keys(), 85, 124, 258, 263, 287, 1758, 1881]) {
     const rnd = mulberry32(seed), pick = (all) => all[Math.floor(rnd() * all.length)], did = [];
     const w = await world(rnd), { host } = w;
     let n = 0, menu = 0, slow = 0;
@@ -152,7 +152,7 @@ test("whatever happens to Herdr, the page and the host: in the end the page on t
       "dark or light": () => { w.appearance = pick(["dark", "light"]); },
       "a menu": () => {
         if (menu) { menu = false; leaveOverlay("menu", w.shared.read, w.share); return; }
-        const from = w.now, quick = host.up && host.cost === 3 && host.free <= w.now && w.visible && w.shown()?.view.opened && !w.shown().view.syncInFlight;
+        const from = w.now, quick = host.up && host.cost === 3 && host.free <= w.now && w.visible && host.desired && host.active === w.shown()?.view.tabId && !w.shown().view.syncInFlight;
         menu = true;
         openOverlayAfterWebViewHide({ mod: "menu", kind: "dialog" }, { cx: w.cx, shared: w.shared.read, setShared: w.share, openOverlay: () => {
           if (menu) enterOverlay("menu", w.shared.read, w.share);
@@ -161,9 +161,10 @@ test("whatever happens to Herdr, the page and the host: in the end the page on t
         } });
       },
       "an address": () => { const t = w.shown(); if (t && w.visible) { t.led = false; t.view.urlInput.set_value(t.want = address()); t.view.navigateFromInput(w.cx); } },
+      "a menu, and an address before the page has left": () => { if (!menu) EVENTS["a menu"](); w.at(pick([2, 20, 90]), EVENTS["an address"]); },
       "a link in the page": () => { const t = w.shown(), s = t && host.slots.get(t.view.tabId); if (host.up && host.panel && s && !t.view.syncInFlight && host.active === t.view.tabId && s.url === t.want) { t.led = true; s.url = t.want = address(); } },
-      "a new host": () => { lost(); host.hung = rnd() < 0.5; w.start(); },
-      "the host ends": () => { lost(); host.up = host.desired = host.panel = false; host.slots.clear(); host.boot = pick([150, 1200]); w.files.delete("/app/data/web-viewer/daemon.json"); },
+      "a new host": () => { ends(); lost(); host.hung = rnd() < 0.5; w.start(); },
+      "the host ends": () => { ends(); lost(); host.up = host.desired = host.panel = false; host.slots.clear(); host.boot = pick([150, 1200]); w.files.delete("/app/data/web-viewer/daemon.json"); },
       "a busy Mac": () => { host.cost = pick([80, 300, 900]); slow = 4; },
       "a button": () => { const t = w.shown(); if (t && w.visible && !menu) { t.pressed++; if (rnd() < 0.3) t.view.toggleAnnotate(w.cx); else t.view.sendAction(pick(["back", "zoom-in", "find"]), w.cx); } },
       "bigger or smaller letters": () => { w.zoom = pick([1, 1.25, 1.5]); },
@@ -172,6 +173,9 @@ test("whatever happens to Herdr, the page and the host: in the end the page on t
       "a page of the editor came and went": () => { host.active = "wvp_editor"; host.desired = host.panel = false; },
       "a closed tab": () => { const t = w.shown(); if (t && rnd() < 0.3) { t.closed = true; t.view.close(w.cx); w.front[t.space] = `${t.space}-shell`; w.tabs = w.tabs.filter((x) => x !== t); } },
     };
+    // Two hosts lost one after the other, and a tab may say so.
+    let ended = 0;
+    const ends = () => { if (w.now - ended < 8000) host.slowAt = w.now; ended = w.now; };
     // Where a link led is gone with the host when the tab had not heard of it yet.
     const lost = () => { for (const t of w.tabs) if (t.led && t.view.targetUrl) t.want = t.view.targetUrl; };
     w.open("s1", address());
