@@ -71,7 +71,9 @@ test("GL1: after anything that happened in it, in any order, a repository is sho
   for (const space of [0, 1]) {
     go(space); p.stale = true; p.refresh(cx); await settle();
     assert.doesNotThrow(() => p.render(cx)); await settle();
-    assert.deepEqual(shown(p), last.get(space), `seed ${seed}: ${said.join("; ")}, seen here and drawn`);
+    let now;
+    assert.doesNotThrow(() => { now = shown(p); }, "what it has is of another kind");
+    assert.deepEqual(now, last.get(space), `seed ${seed}: ${said.join("; ")}, seen here and drawn`);
   }
   p.close();
 });
