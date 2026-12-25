@@ -65,7 +65,7 @@ async function scene(undo) {
 const steps = (s) => Array.from({ length: s.steps }, (_, i) => i + 1);
 async function lanes(list, work) {
   const left = [...list];
-  await Promise.all([1, 2, 3, 4].map(async () => { while (left.length) { const x = left.shift(); await work(x).catch((e) => { throw new Error(`step ${JSON.stringify(x)}: ${e.message}`, { cause: e }); }); } }));
+  await Promise.all([1, 2, 3, 4].map(async () => { while (left.length) { const x = left.shift(); await work(x).catch((e) => { e.message = `step ${JSON.stringify(x)}: ${e.message}`; throw e; }); } }));
 }
 
 // What is in `r` and what the list says must be the same thing, and both ways out must work: putting back, and going on.
@@ -106,7 +106,7 @@ test("TS1e: when Git writes a record and is cut off, at any step, or fails while
   // The first record is written before the first step that is counted.
   await lanes([[0, "hang", 1], ...work], async ([step, what]) => {
     const c = s.copy(), b = await s.back(c, { STEP: String(step || 1), DO: what, ...(step ? {} : { AT_ONCE: "1" }) });
-    if (what === "hang") { if (b.error) assert.deepEqual(files(c), s.after, `${b.error}, but it did`); } else {
+    if (what === "hang") assert.equal(b.error, undefined, "it was done, and it says that it was not"); else {
       const no = ["write-tree", "update-index", "hash-object", "update-ref", "diff-tree"][step % 5], { turns } = await tell("list", { cwd: c.root }, { more: { PATH: `${bin}:${env.PATH}`, NO: no } }), now = files(c);
       const top = turns?.[0], done = s.names.filter((n) => now[n] !== s.after[n]).length;
       if (top?.kind === "back") assert.ok(top.stuck || (!top.begun && top.files === done), `without ${no} it says ${JSON.stringify([top.files, top.begun, top.stuck])}, and ${done} files were done`);
@@ -118,7 +118,7 @@ test("TS1e: when Git writes a record and is cut off, at any step, or fails while
 
 test("TS1f: when a killed one is found by the cleaning of old turns only, no file goes with it", { ...posix, timeout: 900000 }, async () => {
   const s = await scene();
-  await lanes(steps(s).filter((i) => all || i % 6 === 3), async (step) => {
+  await lanes(steps(s).filter((i) => all || i % 3 === 2), async (step) => {
     const c = s.copy();
     await s.back(c, { STEP: String(step), DO: "kill" });
     for (const ms of [7 * DAY + 60000, 8 * DAY + 120000]) await ask("trim", { root: c.root, store: c.store(), base: c.root }, { load: [ahead(ms)] });
@@ -145,6 +145,21 @@ test("TS1g: killed after any file, with half a letter written later into one tha
     for (const name of names) { const is = fs.readFileSync(c.at(name)).toString("latin1"), can = ["was\n", "was\nagent\n"].flatMap((t) => { const b = Buffer.from(name.endsWith(".txt") ? wide(t) : t); return [b.toString("latin1"), Buffer.concat([b, half]).toString("latin1")]; }); assert.ok(can.includes(is), `${name}: ${JSON.stringify(is)}`); }
     if (names.every((n) => !n.endsWith(".txt") || !fs.readFileSync(c.at(n)).subarray(-1).equals(half))) await ask("plan", { root, id, agents: [] });
     fs.rmSync(root, { recursive: true });
+  });
+});
+
+test("TS1h: killed at any step, or with a folder that is closed, each file that the turn renamed is under one of its two names", { ...posix, timeout: 900000 }, async () => {
+  const moves = { "a/x": "b/x", "b/y": "y", "z": "new/deep/z", "a/in/w": "a/w" }, r = repo(Object.fromEntries(Object.keys(moves).map((name) => [name, lines({ 3: name })])));
+  const { id } = await turn(r, () => { for (const [from, to] of Object.entries(moves)) { fs.mkdirSync(path.dirname(r.at(to)), { recursive: true }); fs.renameSync(r.at(from), r.at(to)); } r.put("b/made", "n\n"); }), { sure } = await plan(r, id);
+  const start = (c, more) => tell("back", { root: c.root, id, agents: [], sure }, { load: [AT_STEP], more: { FOLDER: c.root, ...more } }), log = `${r.root}.steps`;
+  const copy = (name) => { const root = `${r.root}-${name}`; execFileSync("cp", ["-Rp", r.root, root]); return repo({}, { dir: root }); };
+  const there = (c) => { for (const [from, to] of Object.entries(moves)) assert.ok([from, to].some((name) => c.text(name) === lines({ 3: from })), `${from} is not there, and not as ${to}`); };
+  await start(copy("count"), { STEPS: log });
+  await lanes(Array.from({ length: Number(fs.readFileSync(log, "utf8")) }, (_, i) => i + 1), async (step) => { const c = copy(step); await start(c, { STEP: String(step), DO: "kill" }); there(c); fs.rmSync(c.root, { recursive: true }); });
+  await lanes(["a", "b", "new/deep", "."], async (dir) => {
+    const c = copy(`closed${dir.length}${dir[0]}`);
+    fs.chmodSync(c.at(dir), 0o500); await start(c); fs.chmodSync(c.at(dir), 0o755); there(c);
+    fs.rmSync(c.root, { recursive: true });
   });
 });
 
@@ -205,7 +220,7 @@ test("TS1b: killed, and killed again while the list puts that right: no file is 
       const c = s.copy();
       await s.back(c, { STEP: String(step), DO: "kill" });
       killed = !(await tell("list", { cwd: c.root }, { load: [AT_STEP], more: { AT_ONCE: "1", FOLDER: c.root, STEP: String(again), DO: "kill" } })).turns;
-      await consistent(s, c).catch((e) => { throw new Error(`killed again at ${again}: ${e.message}`, { cause: e }); });
+      await consistent(s, c).catch((e) => { e.message = `killed again at ${again}: ${e.message}`; throw e; });
       fs.rmSync(c.root, { recursive: true });
     }
   });
@@ -236,12 +251,14 @@ test("TS3: whatever the person saves while a turn is taken back, at any step and
 });
 
 test("TS4b: another copy of the repository that comes into its place while a turn is taken back is not touched", { ...posix, timeout: 900000 }, async () => {
-  const holds = (c) => [files(c), fs.readdirSync(c.root, { recursive: true }).filter((name) => !name.startsWith(".git")).sort()];
+  const holds = (dir) => [files({ root: dir }), fs.readdirSync(dir, { recursive: true }).filter((name) => !name.startsWith(".git")).sort()];
+  // The copy is made in that moment, so it has the same lock and all that the taking back has prepared. Only the folder is another one.
+  const swap = 'const as = { recursive: true, preserveTimestamps: true, verbatimSymlinks: true }; fs.cpSync(root, root + "-copy", as); fs.cpSync(root, root + "-kept", as); fs.renameSync(root, root + "-was"); fs.renameSync(root + "-copy", root);';
   for (const s of [await scene(), await scene(true)]) await lanes(steps(s).filter((i) => all || i % 4 === 1), async (step) => {
-    const c = s.copy(), other = s.copy(), was = holds(other);
-    await s.back(c, { STEP: String(step), DO: `fs.renameSync(root, root + "-was"); fs.renameSync(${JSON.stringify(other.root)}, root);` });
-    assert.deepEqual(holds(c), was);
-    for (const dir of [c.root, `${c.root}-was`, other.root]) fs.rmSync(dir, { recursive: true, force: true });
+    const c = s.copy();
+    await s.back(c, { STEP: String(step), DO: swap });
+    assert.deepEqual(holds(c.root), holds(`${c.root}-kept`));
+    for (const dir of ["", "-was", "-kept"]) fs.rmSync(`${c.root}${dir}`, { recursive: true, force: true });
   });
 });
 

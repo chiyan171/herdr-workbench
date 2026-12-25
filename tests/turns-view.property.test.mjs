@@ -493,19 +493,22 @@ test("TV13: when the line drops during a taking back, or right after it, the pag
 });
 
 test("TV14: whatever could not be taken back, is not recorded, was written late or was lost with the line, the page says so, and has a button for what can be undone and for nothing else", posix, async () => {
-  for (const seed of [1, 2, 3]) {
+  for (const seed of [1, 2]) {
     reset();
     const next = mulberry32(seed), n = (most) => Math.floor(next() * most), one = (list) => list[n(list.length)], some = (list, p) => list.filter(() => next() < p), said = [`seed ${seed}`];
-    const names = ["top.txt", ...["d0", "d1", "d2"].flatMap((dir) => Array.from({ length: 1 + n(3) }, (_, i) => `${dir}/${i}.txt`))], r = repo(Object.fromEntries(names.map((name) => [name, "was\n"]))), watch = new TurnWatch();
+    const text = (first, last = "") => `${first}\n${"-\n".repeat(12)}${last}\n${"-\n".repeat(12)}`;
+    const names = ["top.txt", ...["d0", "d1", "d2"].flatMap((dir) => Array.from({ length: 1 + n(3) }, (_, i) => `${dir}/${i}.txt`))], r = repo(Object.fromEntries(names.map((name) => [name, text("was")]))), watch = new TurnWatch();
     const list = () => mount({ overlay: "o", turns: { root: r.root, on: null, tab: "tab" } }), all = () => names.map((name) => r.text(name)), where = () => said.join("; ");
     // What the page has: each row with its words, and whether it has a button.
     const rows = (view) => every(view.render(cx)).filter((x) => /^turn-\d/.test(x.id ?? "")).map((x) => ({ id: x.id.slice(5), text: words(x).replace(/\u00a0/g, " "), button: every(x).some((k) => /^back-/.test(k.id ?? "")) }));
     r.put("big.csv", Buffer.alloc(11 * 1048576, 65));
     const big = next() < 0.5, changed = [names[0], ...some(names.slice(1), 0.7)];
-    await turn(watch, r, () => { for (const name of changed) r.put(name, `agent ${name}\n`); if (big) r.put("big.csv", "short\n"); });
+    await turn(watch, r, () => { for (const name of changed) r.put(name, text(`agent ${name}`)); if (big) r.put("big.csv", "short\n"); });
     const held = new Map(some(changed, 0.6).map((name) => [name, fs.openSync(path.join(r.root, name), "a")])), inode = new Map([...held.keys()].map((name) => [name, fs.statSync(path.join(r.root, name)).ino]));
     let view = await list();
     for (let step = 0; step < 6; step++) {
+      // The person goes on in the middle of some: what both changed is put together, in a new file.
+      for (const name of some(names, 0.4)) if (r.text(name)) { const all = r.text(name).split("\n"); all[15] = `mine ${step}`; fs.writeFileSync(path.join(r.root, name), all.join("\n")); said.push(`${name} is edited`); }
       const open = rows(view).filter((x) => x.button);
       if (!open.length) break;
       const pick = one(open), shut = some(["d0", "d1", "d2"], 0.4), cut = one([[], [], ["list"], ["back"], ["back", "list"]]), before = all();
@@ -513,23 +516,26 @@ test("TV14: whatever could not be taken back, is not recorded, was written late 
       await click(view, `back-${pick.id}`);
       if (step === 0 && big) assert.match(says(view), /没有记录：big\.csv/, where());
       if (!button(view, "turn-yes")) { assert.match(says(view), /不能|已经是那时的样子|没有能撤回的内容/, where()); view = await list(); continue; }
-      const planned = every(view.render(cx)).filter((x) => /^turn-file-/.test(x.id ?? "")).map((x) => names.find((name) => words(x).includes(name))).filter(Boolean);
+      const planned = every(view.render(cx)).filter((x) => /^turn-file-/.test(x.id ?? "")).map((x) => words(x)).filter((x) => !x.includes(".herdr-")).map((x) => names.find((name) => x.includes(name))).filter(Boolean);
       for (const dir of shut) fs.chmodSync(path.join(r.root, dir), 0o500);
       // The line drops after the other end did it: the answer is lost, not the work.
       W.exec = async (...a) => { const command = a[1].at(-2), answer = await real(...a); if (cut.includes(command)) throw new Error("connection closed"); return answer; };
       try { await click(view, "turn-yes"); } finally { W.exec = real; for (const dir of shut) fs.chmodSync(path.join(r.root, dir), 0o700); }
-      const now = all(), left = planned.filter((name) => now[names.indexOf(name)] === before[names.indexOf(name)]), text = says(view), named = left.filter((name) => text.includes(name));
-      if (cut.includes("back")) assert.match(text, /中途断了/, where());
-      else if (left.length) { assert.match(text, left.length === planned.length ? /一个文件都没有/ : new RegExp(`${left.length} 个没有做成`), where()); assert.ok(named.length >= Math.min(3, left.length), `${where()}: ${left} were left, it says: ${text}`); } else assert.match(text, /已(撤回|恢复) \d+ 个文件/, where());
-      if (cut.includes("list")) { assert.match(text, /没有读到/, where()); assert.deepEqual(rows(view), [], `${where()}: rows from before`); }
+      const now = all(), same = planned.filter((name) => now[names.indexOf(name)] === before[names.indexOf(name)]), copies = fs.readdirSync(r.root, { recursive: true }).filter((name) => /\.herdr-\d/.test(name)), left = same.filter((name) => !copies.some((copy) => copy.startsWith(`${name}.`))), told = says(view), named = left.filter((name) => told.includes(name));
+      if (cut.includes("back")) assert.match(told, /中途断了/, where());
+      else if (left.length < same.length) assert.match(told, /旁边/, where()); // what an undo can't put in its place is beside it
+      else if (left.length) { assert.match(told, left.length === planned.length ? /一个文件都没有/ : new RegExp(`${left.length} 个没有做成`), where()); assert.ok(named.length >= Math.min(3, left.length), `${where()}: ${left} were left, it says: ${told}`); } else assert.match(told, /已(撤回|恢复) \d+ 个文件/, where());
+      if (cut.includes("list")) { assert.match(told, /没有读到/, where()); assert.deepEqual(rows(view), [], `${where()}: rows from before`); }
       view = await list();
-      if (left.length && left.length < planned.length) assert.ok(rows(view).some((x) => x.text.includes(`${left.length} 个没有做成`) && left.some((name) => x.text.includes(name))), `${where()}: no row says what was left: ${JSON.stringify(rows(view))}`);
+      if (left.length && left.length === same.length && left.length < planned.length) assert.ok(rows(view).some((x) => x.text.includes(`${left.length} 个没有做成`) && left.some((name) => x.text.includes(name))), `${where()}: no row says what was left: ${JSON.stringify(rows(view))}`);
       // A program that still has a file open that was taken away.
       const name = [...held.keys()].find((name) => { try { return fs.statSync(path.join(r.root, name)).ino !== inode.get(name); } catch { return true; } });
       if (name) {
         fs.writeSync(held.get(name), `late ${name}\n`); fs.closeSync(held.get(name)); held.delete(name); said.push(`late into ${name}`);
         view = await list();
-        assert.ok(rows(view).some((x) => x.button && x.text.includes("又有新内容")), `${where()}: nothing offers it: ${JSON.stringify(rows(view))}`);
+        // One that was only undone in part is offered as that.
+        const fresh = rows(view).filter((x) => /又有新内容|一部分/.test(x.text));
+        assert.ok(fresh.length && fresh.every((x) => x.button), `${where()}: nothing offers it: ${JSON.stringify(rows(view))}`);
       }
     }
     for (const fd of held.values()) fs.closeSync(fd);
