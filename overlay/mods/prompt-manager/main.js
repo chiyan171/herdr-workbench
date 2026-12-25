@@ -159,6 +159,7 @@ export default class PromptManager extends View {
   }
 
   close() {
+    this.closed = true;
     for (const x of this.deferredConflictDrafts) keepDraft(DRAFTS_KEY, x.draft);
     if (this.editing && this.editorText() !== this.editing.opened) keepDraft(DRAFTS_KEY, this.editorDraft());
     this.scroll?.release?.();
@@ -194,6 +195,7 @@ export default class PromptManager extends View {
 
   enqueueDeferredDraft(draft, draftSeq = 0) {
     if (!draft) return false;
+    if (this.closed) { keepDraft(DRAFTS_KEY, draft); return false; } // its save was on the way when the tab was closed
     if (!Array.isArray(this.deferredConflictDrafts)) this.deferredConflictDrafts = [];
     const key = this.draftEntryKey(draft);
     const seqNum = Number(draftSeq) || 0;
@@ -232,7 +234,7 @@ export default class PromptManager extends View {
     const next = queue.pop();
     this.deferredConflictDrafts = queue;
     const latestDraft = next.draft;
-    this.editing = { ...latestDraft.ed };
+    this.editing = { ...latestDraft.ed, opened: null }; // unsaved also when nothing more is typed
     this.edTitle?.set_value?.(latestDraft.title || "");
     this.edWhen?.set_value?.(latestDraft.when || "");
     this.edTags?.set_value?.(latestDraft.tagsRaw || "");

@@ -9,7 +9,8 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
-import { formatExportMarkdown } from "../overlay/mods/prompt-manager/core.js";
+import { formatExportMarkdown, mergeImportedStore, normalizeStore } from "../overlay/mods/prompt-manager/core.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const S = globalThis.__loss = {}, realFetch = globalThis.fetch;
 const appHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-loss-"));
@@ -286,6 +287,187 @@ test("Prompts: deleting the prompt being edited does not ask, and undo brings th
   await ui.click("pm-new");
   ui.view.deleteImmediate(ui.view.byId.get("P-02"), S.cx);
   assert.ok(ui.has("pm-ed-save"), "deleting another prompt leaves the new one open");
+});
+
+/**
+ * The prompt panel in one or two views, with a disk that answers when the run says so, another writer
+ * (another window, a script) and saves that fail. Each text a person types has a number of its own, `#n#`,
+ * so that it can be looked for afterwards. A text may go only by an act of the person: typing over it,
+ * saving over it, or choosing to drop it.
+ */
+async function promptsRun(seed, tag) {
+  const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], chance = (p) => r() < p;
+  const rough = chance(0.5), store = PROMPTS(), realNow = Date.now;
+  let n = 0, now = 1.8e12, failing = false, two = false, trail = [];
+  const token = () => `#${++n}#`, tokensIn = (x) => new Set(typeof x === "string" ? x.match(/#\d+#/g) : JSON.stringify(x ?? null).match(/#\d+#/g));
+  const live = new Set(), waiting = [], timers = [], views = [], closed = []; // a closed view's saves still go to the disk
+  store.prompts = Array.from({ length: 2 + int(4) }, (_, i) => prompt(`P-0${i + 1}`, `title ${token()}`, { prompt: `body ${token()}`, archived: chance(0.3), category: pick(["general", "work"]) }));
+  S.store = normalizeStore(store);
+  tokensIn(S.store).forEach((x) => live.add(x));
+  const say = () => `${tag}: ${trail.slice(-12).join(" · ")}`;
+  const turn = async (times = 3) => { for (let i = 0; i < times; i++) await new Promise((done) => setImmediate(done)); };
+
+  // One call of the store's script. It works on the disk when `work` runs, and is heard of when `tell` does.
+  S.exec = (_cmd, args) => {
+    const verb = args[2], given = (name) => args.flatMap((a, i) => (args[i - 1] === name ? [a] : []));
+    if (!["load", "save", "import-file"].includes(verb)) return Promise.resolve({ code: 0, stdout: "/usr/local/bin/node", stderr: "" });
+    return new Promise((done) => waiting.push({
+      verb,
+      work() {
+        const write = (next) => { S.store = normalizeStore({ ...next, revision: S.store.revision + 1 }); };
+        if (verb === "load") this.out = { ok: true, store: S.store };
+        else if (failing) this.out = null;
+        else if (verb === "import-file") { const res = mergeImportedStore(S.store, S.incoming, { mode: "align" }); write(res.store); this.out = { ...res, ok: true, store: S.store }; }
+        else if (Number(given("--expected-rev")[0]) !== S.store.revision) this.out = { ok: false, conflict: true, revision: S.store.revision, store: S.store };
+        else { write(JSON.parse(given("--in").map((f) => S.files[f]).join(""))); this.out = { ok: true, revision: S.store.revision }; }
+        this.out &&= JSON.stringify(this.out);
+      },
+      tell() { done(this.out ? { code: 0, stdout: this.out, stderr: "" } : { code: 1, stdout: "", stderr: "disk full" }); },
+    }));
+  };
+  const answer = async () => {
+    const w = pick(waiting);
+    if (!w.did) { w.did = true; w.work(); trail.push(`${w.verb} on disk${w.out ? "" : " fails"}`); if (chance(0.3)) return; }
+    waiting.splice(waiting.indexOf(w), 1);
+    w.tell();
+    await turn();
+  };
+  const quiet = async () => { do { while (waiting.length) await answer(); await turn(); for (const v of views) v.shows(""); await turn(); } while (waiting.length); closed.length = 0; };
+  S.settle = () => turn(1);
+  S.cx.timer.after = (ms, fn) => timers.push({ at: now + ms, fn });
+  Date.now = () => now;
+  const show = async () => {
+    const v = await open("prompt-manager", pick([{ props: { standalone: true } }, { width: 800 }, { width: 380 }]));
+    views.push(v);
+    return v;
+  };
+  const held = (v) => (v.view.editing ? tokensIn({ ...v.view.editorDraft(), ed: null }) : new Set());
+  const everywhere = () => new Set([S.store, S.shared["prompt-manager.drafts"], ...[...views, ...closed].flatMap((v) => [v.view.store, v.view.pendingConflictDrafts, v.view.deferredConflictDrafts])]
+    .flatMap((x) => [...tokensIn(x)]).concat(views.flatMap((v) => [...held(v)])));
+  /** Does what the person chose. That may cost the texts of `cost` that are nowhere else, and those of `over`, which something else is saved over. */
+  const act = async (what, fn, cost = new Set(), over = new Set()) => {
+    trail.push(what);
+    const saved = tokensIn(S.store);
+    for (const x of cost) if (!saved.has(x)) live.delete(x);
+    for (const x of over) live.delete(x);
+    await fn();
+    const left = everywhere();
+    for (const x of live) assert.ok(left.has(x), `${x} is gone after "${what}" (${say()})`);
+  };
+  /** What the prompt in the editor said before, and will no longer say once this is saved. */
+  const under = (v) => {
+    const { id } = v.view.editing ?? {}, now = held(v);
+    return new Set(id ? [...tokensIn([v.view.store, S.store].map((s) => s.prompts.find((p) => p.id === id)))].filter((x) => !now.has(x)) : []);
+  };
+
+  try {
+    await show();
+    await quiet();
+    for (let step = 0; step < 30; step++) {
+      now += 1000;
+      for (const t of timers.splice(0)) if (t.at <= now) t.fn(S.cx); else timers.push(t);
+      if (views.length < 2 && chance(0.1)) { trail.push("another view"); two = true; await show(); }
+      const v = pick(views), m = v.view, dirty = held(v), k = r();
+      if (v.asks()) {
+        // A question is only about text that would go.
+        const how = pick(["drop", "drop", "save", "stay"]);
+        await act(`leave-${how}`, () => v.click(`leave-${how}`), new Set(how === "drop" ? dirty : []), how === "save" ? under(v) : new Set());
+      } else if (v.has("pm-ed-save") && k < 0.6) {
+        const j = r();
+        if (j < 0.5) {
+          const f = pick(["edTitle", "edPrompt", "edNotes", "edWhen"]), was = tokensIn(m[f].value()), x = token();
+          live.add(x);
+          await act(`types ${x} in ${f}`, () => m[f].set_value(`${pick(["title", "body\nsecond line", "正文"])} ${x}`), was);
+        } else if (j < 0.75) await act("saves", () => v.click("pm-ed-save"), new Set(), under(v));
+        else await act("cancels", () => (chance(0.5) ? v.click("pm-ed-cancel") : v.key("escape")));
+      } else if (k < 0.75) {
+        const rows = m.getPlan().items.map((p) => p.id), id = rows.length ? pick(rows) : null, j = r();
+        if (j < 0.12) await act("a new prompt", () => v.click("pm-new"));
+        else if (j < 0.3) {
+          const bar = pick(["sc-all", "sc-recent", "sc-archived", "sc-trash", "n-all", "n-rec", "n-ar", "n-trash"].map((x) => `pm-${x}`).filter(v.has));
+          if (bar) await act(bar, () => v.click(bar));
+        } else if (j < 0.36 && v.has("pm-cat-vlist")) await act("a category", () => v.row("pm-cat-vlist", pick(["general", "work"])));
+        else if (j < 0.4 && v.has("pm-batch")) await act("batch", () => v.click("pm-batch"));
+        else if (!id || !v.has("pm-vlist")) { if (v.has("pm-d-edit")) await act("edits", () => v.click("pm-d-edit")); }
+        else if (m.scope === "trash") {
+          await act(`restores ${id}`, () => v.rowEnd("pm-vlist", id));
+          assert.ok(m.scope !== "trash" || m.store.trash.length, `the empty list stays on the screen (${say()})`);
+        } else if (j < 0.55 || m.batchMode) await act(`row ${id}`, () => v.row("pm-vlist", id));
+        else {
+          await act(`menu of ${id}`, () => v.rowEnd("pm-vlist", id));
+          const what = pick(["pm-act-del", "pm-act-del", "pm-act-arch", "pm-act-pin", "pm-act-edit", "pm-act-edit"]);
+          if (!v.has(what)) continue;
+          if (what !== "pm-act-del") {
+            const was = m.scope;
+            await act(what, () => v.click(what));
+            if (what === "pm-act-arch" && was === "archived") assert.ok(m.scope !== "archived" || m.store.prompts.some((p) => p.archived), `the empty list stays on the screen (${say()})`);
+            continue;
+          }
+          // Deleting asks nothing. Undo gives back all of it: the prompt, the text that was being typed, and no more.
+          const list = (s) => JSON.stringify([s.prompts, s.trash].map((x) => x.map((p) => JSON.stringify(p)).sort())), before = list(m.store);
+          const typing = m.editing?.id === id ? held(v) : new Set();
+          await act(`deletes ${id}`, () => v.click(what), typing);
+          if (!v.has("pm-undo-run") || chance(0.3)) continue;
+          if (typing.size && !m.editing) for (const x of typing) live.add(x);
+          const one = m.undoBanner.items.length === 1;
+          await act("undo", () => v.click("pm-undo-run"));
+          if (one && !typing.size) assert.equal(list(m.store), before, `undo gives back what was deleted (${say()})`);
+        }
+      } else if (k < 0.8 && v.has("pm-undo-run")) await act("undo later", () => v.click("pm-undo-run"));
+      else if (k < 0.82 && v.has("pm-sync")) await act("reads again", () => v.click("pm-sync"));
+      else if (k < 0.85 && !m.syncing && v.has("pm-import-json")) {
+        S.incoming = { prompts: Array.from({ length: 1 + int(3) }, () => prompt(`P-0${1 + int(9)}`, `sent ${token()}`, { prompt: `sent ${token()}` })) };
+        await act("imports", () => v.click("pm-import-json"));
+      } else if (rough && k < 0.88) {
+        const at = S.store.prompts, p = at.length ? pick(at) : null, was = tokensIn(p), how = pick(["edits", "deletes", "adds"]);
+        const next = structuredClone(S.store);
+        if (how === "adds" || !p) next.prompts.push(prompt(`P-${20 + n}`, `theirs ${token()}`));
+        else if (how === "edits") Object.assign(next.prompts.find((x) => x.id === p.id), { title: `theirs ${token()}` });
+        else { next.prompts = next.prompts.filter((x) => x.id !== p.id); next.trash = [...next.trash, p]; }
+        S.store = normalizeStore({ ...next, revision: S.store.revision + 1 });
+        trail.push(`another writer ${how} ${p?.id}`);
+        if (how === "edits") for (const x of was) if (!tokensIn(S.store).has(x)) live.delete(x);
+      } else if (rough && k < 0.92) { failing = !failing; trail.push(failing ? "the disk is full" : "the disk has room"); }
+      else if (k < 0.94 && v.has("pm-ed-save") | chance(0.2)) {
+        await turn();
+        closed.push(...views.splice(views.indexOf(v), 1));
+        await act("closes the view", async () => { await v.close(); }, new Set());
+        if (!views.length) await show();
+      }
+      while (waiting.length && chance(0.4)) await answer();
+      if (chance(0.15)) {
+        await quiet();
+        if (!two) for (const w of views) if (w.view.diskRevision === S.store.revision) assert.deepEqual(w.view.store.prompts, S.store.prompts, `a view shows what is on disk (${say()})`);
+        if (!rough) for (const w of views) assert.equal(w.view.diskRevision, S.store.revision, `a view is up to date (${say()})`);
+      }
+    }
+    // The person goes away: each text is on disk, or waits for the next view and is shown there.
+    failing = false;
+    await quiet();
+    for (const v of views.splice(0)) await v.close();
+    const kept = new Set([...tokensIn(S.store), ...tokensIn(S.shared["prompt-manager.drafts"])]);
+    for (const x of live) assert.ok(kept.has(x), `${x} is gone once the panel is closed (${say()})`);
+    const drafts = S.shared["prompt-manager.drafts"] ?? [];
+    if (drafts.length) {
+      const v = await show();
+      await quiet();
+      assert.ok(v.has("pm-ed-save"), `the kept text opens by itself (${say()})`);
+      for (const x of tokensIn({ ...drafts.at(-1), ed: null })) assert.ok(held(v).has(x), `${x} is in the editor again (${say()})`);
+    }
+    return n;
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+test("Prompts: whatever is typed, clicked, refused and written meanwhile, a text goes only when the person lets it go", async () => {
+  for (let seed = 5200; seed < 5320; seed++) {
+    const first = S.cx.timer.after;
+    Object.assign(globalThis.__herdrPromptManagerCache ?? {}, { store: null, loaded: false, rev: 0 });
+    Object.assign(S, { shared: {}, notes: [], files: {}, props: {} });
+    await promptsRun(seed, `seed ${seed}`);
+    S.cx.timer.after = first;
+  }
 });
 
 test("Scheduler: Cancel, Esc, another task and a new one ask; saving carries on; closing keeps the text", async () => {
