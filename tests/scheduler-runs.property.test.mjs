@@ -655,33 +655,36 @@ const stubs = {
       if (k === "when") return a[0] ? a[1](me) : me;
       if (k === "id") o.name = a[0];
       if (k === "on_click" || k === "on_item_click") o.clicks[o.name] = a[0];
+      if (k === "on_size_change" || k === "on_key_down") o.clicks[k] = a[0];
+      if (k === "hover") a[0](me);
+      if (/^(bg|text_color|border_color)$/.test(k)) globalThis.__sched.colours?.push(a[0]);
       for (const c of k === "child" ? [a[0]] : k === "children" ? a[0] : []) {
         o.texts.push(...(typeof c === "string" ? [c] : c?.texts ?? []));
         Object.assign(o.clicks, c?.clicks);
       }
       return me;
     } });
-    class Field { v = ""; value() { return this.v; } set_value(v) { this.v = String(v); } on() {} focus() {} release() {} }
+    class Field { v = ""; value() { return this.v; } set_value(v) { this.v = String(v); } on() {} focus() { globalThis.__sched.focus = this; } release() { this.released = true; } }
     export class View {}
     export const v_virtual_list = (name, n, _h, _key, rows) => { const e = el(); e.name = name; rows({ start: 0, end: n }).forEach((r) => e.child(r)); return e; };
     export const div = el, svg = el, v_flex = el, h_flex = el, Input = { new: el }, Textarea = Input, Scrollbar = { vertical: el };
     export const InputState = { new: () => new Field() }, TextareaState = InputState, VirtualListScrollHandle = InputState, ScrollHandle = InputState;`,
   herdr: `const ui = globalThis.__sched, none = () => null, list = () => [];
     export const appHome = () => ui.appHome, home = () => ${JSON.stringify(HOME)}, checking = () => false, settings = () => ({}), props = () => ui.props;
-    export const window = () => ({ platform: "macos", visible: ui.visible ?? true }), theme = () => new Proxy({}, { get: () => "#112233" });
+    export const window = () => ({ platform: ui.platform ?? "macos", visible: ui.visible ?? true }), theme = () => new Proxy({}, { get: (_, k) => ui.theme?.(k) ?? "#112233" });
     export const notify = (n) => { ui.notes?.push(n); }, run = (...a) => { ui.ran?.push(a); }, setShared = (k, v) => { (ui.shared ??= {})[k] = v; }, shared = (k) => ui.shared?.[k] ?? null;
     export const watchFolder = () => { let end; const p = new Promise((r) => { end = r; }); ui.folderChanged = end; p.cancel = () => end([]); return p; };
-    export const focused = none, openOverlay = none, closeOverlay = none, panes = list, spaces = list, terminals = list, keys = list;
-    export const nextCommand = () => new Promise(() => {}), exec = (...a) => ui.exec(...a), hc = none, readTextFile = none;`,
+    export const focused = none, openOverlay = (o) => { ui.overlay = o; }, closeOverlay = none, panes = list, spaces = () => { ui.spacesFail?.(); return ui.spaces ?? []; }, terminals = list, keys = list;
+    export const nextCommand = () => new Promise((r) => { ui.command = r; }), exec = (...a) => ui.exec(...a), hc = none, readTextFile = none;`,
 };
 const code = (js) => ({ url: `data:text/javascript,${encodeURIComponent(js)}`, shortCircuit: true });
 const hooks = registerHooks({ resolve: (spec, ctx, next) => spec.startsWith("gpui-") ? code(stubs.kit) : spec === "herdr" ? code(stubs.herdr) : next(spec, ctx) });
 after(() => hooks.deregister());
 globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
-async function mount(t, props) {
+async function mount(t, props, more) {
   const { default: Scheduler } = await import("../overlay/mods/scheduler/main.js");
   const view = new Scheduler(), timers = [];
-  const cx = { notify() {}, sleep, focus_handle: () => ({}), spawn: (fn) => { fn(cx); }, timer: { after() {}, every: (ms, fn) => { timers.push(() => fn(cx)); return { cancel: () => { timers.length = 0; } }; } } };
+  const cx = { notify() {}, sleep, focus_handle: () => ({}), spawn: (fn) => { const p = fn(cx); more?.begun?.(p); }, timer: { after() {}, every: (ms, fn) => { timers.push(() => fn(cx)); return { cancel: () => { timers.length = 0; } }; } }, ...more };
   ui.props = props;
   view.init(props, cx);
   t.after(() => view.close());
@@ -1700,7 +1703,8 @@ for (let i = 0; i < all.length; i += Number(size)) await new Promise((r) => proc
 test("SR43: however daemons begin and end, one is at work, a task has one copy and one word in its history, and no other program is touched", { skip: NO_SH }, async (t) => {
   const SEED = 0x5443, { int, pick } = chance(SEED), rounds = ["SIGKILL", "SIGTERM", "SIGKILL", "SIGSTOP", "SIGKILL", "slow", "SIGTERM", "slow"];
   const LONG = (id) => `echo $$ >> pids-${id}; sh -c 'trap "" TERM; echo $$ >> pids-${id}; while [ -e jobs.json ] && [ ! -e enough-${id} ]; do sleep 0.1; done'`;
-  await Promise.all(rounds.map(async (end, round) => {
+  // Each round comes to its end, also when another one has failed: or its daemons stay.
+  const ends = await Promise.allSettled(rounds.map(async (end, round) => {
     const b = box(t), what = `seed ${SEED}, round ${round}, ${end}`, ids = ["a", "b", "c"], pids = (id) => b.text(`pids-${id}`).split("\n").filter(Boolean).map(Number), up = (id) => pids(id).filter(alive).length;
     const boot = async (n) => {
       const daemons = await Promise.all(Array.from({ length: n }, () => b.boot())), left = daemons.filter((d) => d.exitCode === null);
@@ -1755,6 +1759,7 @@ test("SR43: however daemons begin and end, one is at work, a task has one copy a
     }
     assert.deepEqual([stranger.exitCode, stranger.signalCode, next.exitCode], [null, null, null], what);
   }));
+  for (const r of ends) if (r.reason) throw r.reason;
 });
 
 // How the core tells of each agent, and what its program is called.
@@ -2055,4 +2060,472 @@ test("SR54: on Windows a CLI from npm is started as what its file starts, with a
     if (kind === "script" && i % 5 === 0) assert.deepEqual(JSON.parse(spawnSync(got[0], got[1], { encoding: "utf8" }).stdout), args, `${what}: the arguments`);
   }
   for (const [k, n] of Object.entries(seen)) assert.ok(n > 3, `${k}: ${n}`);
+});
+
+// The panel alone: the test plays the daemon and the clock. `answer(path, body)` gives what the daemon says, or a promise of it, or throws.
+async function desk(t, answer, more = {}) {
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), "sched-desk-")), state = path.join(app, "data/scheduler/daemon.json"), real = globalThis.fetch, going = new Set();
+  fs.mkdirSync(path.dirname(state), { recursive: true });
+  const put = () => fs.writeFileSync(state, JSON.stringify({ v: 1, port: 1, token: "t" }));
+  put();
+  Object.assign(ui, { appHome: app, notes: [], ran: [], shared: {}, visible: true, draws: 0 });
+  await import("../overlay/mods/scheduler/main.js");
+  const cache = Object.assign(globalThis[Symbol.for("scheduler.cache.v1")], { jobs: [], watches: [], launchAgent: { supported: false, installed: false, loaded: false }, setAside: undefined, sizeByMode: { wide: 0, narrow: 0 } });
+  globalThis.fetch = async (at, init = {}) => {
+    const ep = new URL(at).pathname;
+    if (ep === "/health") return Response.json({ ok: true });
+    const said = await answer(ep, init.body && JSON.parse(init.body));
+    return said instanceof Response ? said : Response.json(said ?? {});
+  };
+  t.after(() => { globalThis.fetch = real; for (const k of ["notes", "draws", "colours", "theme", "spaces", "overlay", "platform", "focus", "command", "spacesFail"]) delete ui[k]; fs.rmSync(app, { recursive: true, force: true }); });
+  const cx = {
+    notify() { ui.draws++; }, stop_propagation() {}, open_url() {}, focus_handle: () => ({ focus() {} }),
+    sleep: (ms) => new Promise((r) => { setTimeout(r, ms).unref(); }),
+    begun(work) { const p = Promise.resolve(work).catch(() => {}).finally(() => going.delete(p)); going.add(p); }, ...more,
+  }, p = await mount(t, { standalone: true }, cx);
+  // Nothing is under way but the loop that waits for commands, and what waits for an answer that the test holds back.
+  const calm = async (held = []) => { for (const end = performance.now() + 5000; going.size > 1 + held.length;) { if (performance.now() > end) assert.fail("the panel does not come to rest"); await new Promise((r) => { setTimeout(r, 1); }); } };
+  return { ...p, app, state, put, calm, cache, going };
+}
+const anyJob = (id, { rnd, pick, int }) => ({ id, name: `task ${id}`, agent: "claude", prompt: "x", cwd: "/w", enabled: rnd() < 0.5, running: false, schedule: daily("09:00"), sessionId: `sess-${id}`, sessionInitialized: true, sessionBindMode: "new", sessionMode: "single-session", runCount: int(3), lastRunAt: 1000 + int(9), lastStatus: pick(["ok", "error", null]), nextRunAt: null, nextRuns: [] });
+
+test("SR55: in whatever order the answers come, the runs that are shown are those of the task that is shown, up to the last one, and so is the question about it", async (t) => {
+  const SEED = 0x5455;
+  for (let round = 0; round < 30; round++) {
+    const c = chance(SEED + round), { rnd, int, pick } = c, jobs = ["a", "b", "c"].map((id) => anyJob(id, c)), waiting = [], log = [];
+    for (const j of jobs) j.lastStatus = null;
+    const runsOf = (id) => Array.from({ length: jobs.find((j) => j.id === id).runCount }, (_, i) => ({ ts: 1000 + i, status: "ok", summary: `${id} did ${i}` }));
+    const p = await desk(t, (ep, body) => ep === "/jobs" ? { jobs } : ep === "/jobs/runs" ? new Promise((done) => { const runs = runsOf(body.id); waiting.push(() => done({ runs })); }) : {});
+    const what = () => `seed ${SEED + round}, ${log.join(", ")}`, settle = async () => { while (waiting.length) { waiting.splice(int(waiting.length), 1)[0](); await p.calm(waiting); } };
+    await p.calm(waiting);
+    for (let i = 0; i < 12; i++) {
+      const { id } = pick(jobs), act = pick(["select", "select", "ran", "poll", "poll", "answer", "answer", "delete?", "reset?"]);
+      log.push(/\?/.test(act) ? act : act === "select" || act === "ran" ? `${act} ${id}` : act);
+      if (act === "select") p.click("sc-jobs-vlist", id);
+      if (act === "ran") { const j = jobs.find((x) => x.id === id); j.runCount++; j.lastRunAt++; }
+      if (act === "poll") p.tick();
+      if (act === "answer" && waiting.length) waiting.splice(int(waiting.length), 1)[0]();
+      if (act === "delete?") p.click("sc-rn-del", {});
+      if (act === "reset?") p.click("sc-rn-rst", {});
+      await p.calm(waiting);
+      const now = p.texts(), shown = now.find((x) => x.endsWith(" · 运行记录"))?.slice(5, 6);
+      for (const x of now) if (/^. did \d+$/.test(x)) assert.equal(x[0], shown, `${what()}: "${x}" under the task ${shown}`);
+      const asked = now.find((x) => /^任务「/.test(x));
+      if (asked) assert.ok(asked.includes(`task ${shown}」`), `${what()}: "${asked}" while ${shown} is shown`);
+    }
+    await settle(); p.tick(); await p.calm(waiting); await settle();
+    const now = p.texts(), shown = now.find((x) => x.endsWith(" · 运行记录")).slice(5, 6);
+    assert.deepEqual(now.filter((x) => /^. did \d+$/.test(x)), runsOf(shown).map((r) => r.summary), `${what()}: all runs of ${shown}`);
+    p.view.close();
+  }
+});
+
+test("SR56: however often a button is pressed before the answer is there, it is done once, and what went wrong is said and not shown as done", async (t) => {
+  const SEED = 0x5456, KEYS = { "sc-rn-tog": "/jobs/toggle", "sc-rn-run": ["/jobs/run", "/jobs/stop"], "sc-la": "/launchagent", "sc-ed-save": "/jobs/save", "sc-cfm-ok": ["/jobs/delete", "/jobs/reset-session"], "sc-undo-ok": "/jobs/restore" }, seen = {};
+  for (let i = 0; i < 90; i++) {
+    const c = chance(SEED + i), { rnd, int, pick } = c, jobs = [anyJob("a", c), anyJob("b", c)], asked = [], ids = new Set(), button = pick(Object.keys(KEYS)), end = pick(["well", "well", "refused", "lost"]), before = JSON.parse(JSON.stringify(jobs));
+    jobs[0].running = rnd() < 0.5;
+    let la = { supported: true, installed: rnd() < 0.5, loaded: true }, go, deleted = false;
+    const p = await desk(t, async (ep, body) => {
+      if (ep === "/jobs") return { jobs: jobs.map((j) => ({ ...j })), launchAgent: la };
+      if (![].concat(KEYS[button]).includes(ep)) return ep === "/jobs/runs" ? { runs: [] } : {};
+      asked.push(ep); ids.add(body.id);
+      await new Promise((r) => { go = r; });
+      if (end === "refused") return Response.json({ error: "no room" }, { status: 500 });
+      if (end === "lost") throw new TypeError("fetch failed");
+      return ep === "/launchagent" ? { launchAgent: { ...la, installed: body.enabled, loaded: body.enabled } } : ep === "/jobs/save" ? { job: { id: body.id } } : {};
+    });
+    await p.calm();
+    p.click("sc-jobs-vlist", "a"); await p.calm();
+    if (button === "sc-ed-save") { p.click("sc-new", {}); p.view.edPrompt.set_value("do it"); await p.calm(); }
+    if (button === "sc-cfm-ok") p.click(pick(["sc-rn-del", "sc-rn-rst"]), {});
+    if (button === "sc-undo-ok") { p.click("sc-rn-del", {}); p.click("sc-cfm-ok", {}); await p.calm(); }
+    const shown = () => JSON.stringify([p.view.jobs, p.view.launchAgent]), was = shown(), notes = ui.notes.length, times = 1 + int(4), what = `seed ${SEED + i}: ${button} ${times} times, ${end}`;
+    const late = p.view.render(p.cx).clicks; // what was drawn before the first press is what a fast finger still hits
+    for (let n = 0; n < times; n++) { if (rnd() < 0.5) late[button]({}, p.cx); else p.view.render(p.cx).clicks[button]?.({}, p.cx); if (rnd() < 0.3) await sleep(2); }
+    await until(what, () => go);
+    await sleep(3); go(); await p.calm();
+    assert.equal(asked.length, 1, `${what}: asked ${asked}`);
+    if (end !== "well") {
+      assert.deepEqual([ui.notes.length, ui.notes.at(-1)?.level], [notes + 1, "error"], `${what}: it is said`);
+      assert.equal(shown(), was, `${what}: the panel shows what it did before`);
+      if (button === "sc-ed-save") {
+        assert.equal(p.view.edPrompt.value(), "do it", `${what}: the text is still there`);
+        // The first one may have arrived. Saved again it is the same task.
+        go = null; p.click("sc-ed-save", {}); await until(what, () => go); go(); await p.calm();
+        assert.deepEqual([ids.size, ids.has(undefined)], [1, false], `${what}: saved again it is another task`);
+      }
+    }
+    seen[button] = (seen[button] ?? 0) + 1;
+    p.view.close();
+  }
+  for (const k of Object.keys(KEYS)) assert.ok(seen[k] > 4, `${k}: ${seen[k]}`);
+});
+
+test("SR57: a look at the daemon draws the panel when something it shows is different, only then, and whatever the answer leaves out", async (t) => {
+  const SEED = 0x5457, c = chance(SEED), { rnd, int, pick } = c, seen = { same: 0, other: 0, less: 0 };
+  clock(t, "2027-06-01T08:00:10");
+  const now = { jobs: [anyJob("a", c), anyJob("b", c)], watches: [], damaged: [], launchAgent: { supported: true, installed: false, loaded: false }, saveError: undefined }, watch = (id) => ({ id, provider: "github", repo: "o/r", number: 7, title: "t", agent: { name: "Claude", terminal: "t1" }, on: true, why: "", error: "", note: "", warned: "", woke: null, lookedAt: 5 });
+  let less = [];
+  const but = (o) => { for (const k of less) delete o[k]; return JSON.parse(JSON.stringify(o)); };
+  const p = await desk(t, (ep) => ep === "/watches" ? but({ watches: now.watches, damaged: now.damaged }) : ep === "/jobs" ? but({ jobs: now.jobs, launchAgent: now.launchAgent, saveError: now.saveError }) : { runs: [] });
+  await p.calm();
+  const change = {
+    name: () => { pick(now.jobs).name = `task ${int(1e6)}`; }, on: () => { const j = pick(now.jobs); j.enabled = !j.enabled; }, running: () => { const j = pick(now.jobs); j.running = !j.running; },
+    summary: () => { pick(now.jobs).lastSummary = `did ${int(1e6)}`; }, next: () => { const j = pick(now.jobs); j.nextRunAt = Date.now() + 6e7 + int(1e8); }, session: () => { pick(now.jobs).sessionId = `s${int(1e6)}x`; },
+    more: () => { now.jobs.push(anyJob(`n${int(1e6)}`, c)); }, fewer: () => { if (now.jobs.length > 1) now.jobs.pop(); }, login: () => { now.launchAgent = { supported: true, installed: rnd() < 0.5, loaded: rnd() < 0.5 }; },
+    disk: () => { now.saveError = pick([undefined, `full ${int(9)}`]); }, watch: () => { now.watches = now.watches.length ? [] : [watch("w1")]; }, news: () => { if (now.watches[0]) now.watches[0] = { ...watch("w1"), note: `n${int(1e6)}` }; }, broken: () => { now.damaged = now.damaged.length ? [] : [`/d/${int(1e6)}.json`]; },
+  };
+  for (let i = 0; i < 250; i++) {
+    const kind = pick(["same", "other", "other", "less"]), did = [];
+    if (kind !== "same") for (let n = 1 + int(2); n; n--) { const k = pick(Object.keys(change)); did.push(k); change[k](); }
+    less = kind === "less" ? pick([["watches"], ["damaged"], ["watches", "damaged"], ["launchAgent"], ["watches", "launchAgent"]]) : [];
+    const what = `seed ${SEED}, look ${i}: ${kind} ${did} without ${less}`, before = JSON.stringify(p.texts());
+    ui.draws = 0;
+    p.tick(); await p.calm();
+    const draws = ui.draws, after = p.texts();
+    if (JSON.stringify(after) !== before) assert.ok(draws > 0, `${what}: it shows something old`);
+    if (kind === "same" && !less.length && i && seen.last === "full") assert.equal(draws, 0, `${what}: drawn for nothing`);
+    assert.deepEqual([p.view.error, ...now.jobs.filter((j) => !after.includes(j.name))], [null], `${what}: every task is there`);
+    for (const w of less.includes("watches") ? [] : now.watches) assert.ok(after.includes(w.note || "还没有新情况"), `${what}: and what is watched`);
+    seen[kind]++; seen.last = less.length ? "less" : "full";
+  }
+});
+
+test("SR58: whatever a look at the daemon runs into, there is one at a time and none while nobody sees it, the next one works, and the daemon's note is kept unless it is wrong", async (t) => {
+  const SEED = 0x5458, { rnd, int, pick } = chance(SEED), seen = {};
+  let now = "well", under = 0, most = 0, asked = 0;
+  const free = [];
+  const p = await desk(t, async (ep) => {
+    asked++; under++; most = Math.max(most, under);
+    try {
+      if (now === "lost") throw new TypeError("fetch failed");
+      if (now === "never") return await new Promise((r) => free.push(r)).then(() => ({}));
+      if (now === "slow") await sleep(15);
+      if (typeof now === "number") return Response.json({ error: `no ${now}` }, { status: now });
+      if (now === "nonsense") return new Response("<html>");
+      return ep === "/jobs" ? { jobs: [{ id: "a", name: "task a", agent: "shell", schedule: daily("09:00") }] } : {};
+    } finally { under--; }
+  }, { sleep: (ms) => new Promise((r) => { setTimeout(r, ms / 100).unref(); }) });
+  ui.exec = async () => ({ code: 1, stdout: "", stderr: "" }); // it starts none
+  t.after(() => { ui.exec = (cmd, args) => new Promise((r) => execFile(cmd, args, (e, stdout, stderr) => r({ code: e ? 1 : 0, stdout, stderr }))); });
+  await p.calm();
+  for (let i = 0; i < 80; i++) {
+    now = pick(["well", "slow", "lost", "never", "never", "nonsense", 400, 401, 403, 404, 409, 500, 503]);
+    const what = `seed ${SEED}, look ${i}: ${now}`;
+    seen[now] = 1; p.put(); most = asked = 0; ui.visible = rnd() < 0.8;
+    for (let n = 1 + int(4); n; n--) { p.tick(); await sleep(int(3)); }
+    if (ui.visible) await until(`${what}: it gives up`, () => p.going.size === 1, 4000); else { await sleep(3); assert.equal(asked, 0, `${what}: nobody looks`); }
+    assert.ok(most <= 1, `${what}: ${most} at a time`);
+    if (ui.visible) assert.equal(fs.existsSync(p.state), now !== 401, `${what}: the daemon's note`);
+    now = "well"; p.put(); ui.visible = true; free.splice(0).forEach((r) => r());
+    await sleep(1);
+    p.tick(); await p.calm();
+    assert.deepEqual([p.view.jobs.map((j) => j.id), p.view.error], [["a"], null], `${what}: and then all is well`);
+  }
+  assert.ok(Object.keys(seen).length > 9);
+});
+
+test("SR59: with whatever colours a theme has, each colour the panel draws is one", async (t) => {
+  const SEED = 0x5459, c = chance(SEED), { rnd, int, pick, some } = c, hex = (n) => `#${Array.from({ length: n }, () => pick([..."0123456789abcdefABCDEF"])).join("")}`;
+  const p = await desk(t, (ep) => ep === "/jobs" ? { jobs: ["a", "b", "c"].map((id) => ({ ...anyJob(id, c), agent: pick(["claude", "codex", "antigravity", "pi", "shell"]), model: "m", reasoningEffort: "high" })), launchAgent: { supported: true, installed: true, loaded: true } } : { runs: [{ ts: 1, status: "ok", summary: "x" }] });
+  await p.calm();
+  for (let i = 0; i < 60; i++) {
+    const theme = {};
+    ui.theme = (k) => theme[k] ??= hex(rnd() < 0.5 ? 6 : 8);
+    p.view.endForm(); p.view.confirmAction = null;
+    for (const id of some(["sc-rn-del", "sc-new", "sc-sb-old"], 0.6)) p.view.render(p.cx).clicks[id]?.({}, p.cx);
+    ui.colours = [];
+    p.texts();
+    assert.deepEqual([ui.colours.length > 20, ui.colours.filter((x) => !/^#([\da-f]{6}|[\da-f]{8})$/i.test(x))], [true, []], `seed ${SEED}, theme ${i}: ${JSON.stringify(theme)}`);
+  }
+  p.view.endForm();
+});
+
+test("SR60: the panel is drawn anew for a size or a choice that is another one, and not for the same", async (t) => {
+  const SEED = 0x5460, c = chance(SEED), { rnd, int, pick } = c;
+  const p = await desk(t, (ep) => ep === "/jobs" ? { jobs: [anyJob("a", c)] } : { runs: [] });
+  await p.calm();
+  const all = globalThis.localStorage.setItem;
+  t.after(() => { globalThis.localStorage.setItem = all; });
+  let size = null;
+  for (let i = 0; i < 300; i++) {
+    const kind = pick(["same", "hair", "none", "other", "all", "prj"]), last = size, wide = p.view.scope;
+    ui.draws = 0;
+    if (kind === "all" || kind === "prj") {
+      p.click(`sc-sc-${kind}`, {});
+      assert.equal(ui.draws > 0, (kind === "all" ? "all" : "project") !== wide, `seed ${SEED}, step ${i}: ${kind} when ${wide} was chosen`);
+      continue;
+    }
+    const next = kind === "same" && last ? { ...last } : kind === "hair" && last ? { width: last.width + rnd() * 0.9 - 0.45, height: last.height + rnd() * 0.9 - 0.45 } : kind === "none" ? { width: 0, height: 0 } : { width: 300 + int(1200), height: 200 + int(900) };
+    const before = p.view._renderedWide;
+    p.click("on_size_change", next);
+    const draws = ui.draws, what = `seed ${SEED}, step ${i}: ${JSON.stringify(last)} to ${JSON.stringify(next)}`;
+    if (kind === "same" || kind === "hair") { if (last?.width) assert.equal(draws, 0, `${what}: the same is drawn again`); }
+    if (kind === "other" && Math.abs(next.width - before) >= 1 && last?.width) assert.ok(draws > 0, `${what}: it is not drawn`);
+    p.texts();
+    // Out of sight a panel has no width. It keeps its last one, and does not jump when it is there again.
+    if (kind === "none") { assert.equal(p.view._renderedWide, before > 0 ? before : p.view._renderedWide, `${what}: it is laid out for ${p.view._renderedWide}`); }
+    size = next;
+  }
+});
+
+test("SR61: a panel that is opened again shows the tasks at once, one that is closed asks and holds nothing any more, and a text that is cleared is gone and the field ready", async (t) => {
+  const SEED = 0x5461;
+  for (let i = 0; i < 25; i++) {
+    const c = chance(SEED + i), { int, pick, text } = c, jobs = Array.from({ length: 1 + int(5) }, (_, n) => anyJob(`j${n}`, c)), what = `seed ${SEED + i}, ${jobs.length} tasks`;
+    let asked = 0;
+    const p = await desk(t, (ep) => { asked++; return ep === "/jobs" ? { jobs } : { runs: [] }; });
+    await p.calm();
+    // The text is in the field before the panel has heard of it, and the panel may have one that is not in the field any more.
+    const typed = text(["ta", " ", "看", "x"], 4) || "t";
+    for (const [field, clear, open] of [["edJobSearch", "sc-jq-clear", () => {}], ["edSessSearch", "sc-ss-clear", () => { p.click("sc-new", {}); p.click("sc-sb-old", {}); }]]) {
+      open();
+      p.view[field].set_value(typed); ui.focus = null;
+      const { [clear]: press } = p.view.render(p.cx).clicks;
+      assert.ok(press, `${what}, ${field}: "${typed}" can be cleared`);
+      press({}, p.cx);
+      assert.deepEqual([p.view[field].value(), ui.focus === p.view[field], p.view.render(p.cx).clicks[clear]], ["", true, undefined], `${what}, ${field}`);
+    }
+    p.view.endForm(); await p.calm();
+    const other = await mount(t, { standalone: true }, { spawn() {} }); // before any answer
+    const first = other.texts();
+    for (const j of jobs) assert.ok(first.includes(j.name), `${what}: ${j.name} is there at once`);
+    const fields = Object.entries(p.view).filter(([, v]) => typeof v?.release === "function" && typeof v.set_value === "function" && v.constructor.name === "Field");
+    p.view.close(); asked = 0;
+    p.tick(); await p.calm();
+    assert.equal(asked, 0, `${what}: closed, it asks no more`);
+    assert.ok(fields.length > 15);
+    assert.deepEqual(fields.filter(([, v]) => !v.released).map(([k]) => k), [], `${what}: closed, it holds no field`);
+    other.view.close();
+  }
+});
+
+const noPrograms = (t) => { const { exec } = ui; ui.exec = async () => ({ code: 1, stdout: "", stderr: "" }); t.after(() => { ui.exec = exec; }); };
+/** Any task as the form can make it. */
+function formJob(id, { rnd, int, pick, some }) {
+  const two = (n) => String(n).padStart(2, "0"), at = () => `${two(int(24))}:${two(int(60))}`, list = (n, f) => [...new Set(Array.from({ length: n }, f))].sort(), days = some([0, 1, 2, 3, 4, 5, 6], 0.6), daysOfWeek = days.length ? days : [3];
+  const schedule = {
+    windows: () => ({ mode: "windows", daysOfWeek, windows: list(1 + int(3), () => { const h = int(22); return `${two(h)}:${two(int(60))}-${two(h + 1 + int(23 - h))}:${two(int(60))}`; }).map((w) => ({ start: w.slice(0, 5), end: w.slice(6) })), everyMinutes: 1 + int(90), extraTimes: list(int(3), at) }),
+    times: () => ({ mode: "times", daysOfWeek, daysOfMonth: list(int(3), () => 1 + int(28)).sort((a, b) => a - b), times: list(1 + int(3), at) }),
+    interval: () => ({ mode: "interval", everyMinutes: 1 + int(300), daysOfWeek }),
+    once: () => ({ mode: "once", at: `2090-${two(1 + int(12))}-${two(1 + int(28))} ${at()}` }),
+    cron: () => ({ mode: "cron", expr: `${int(60)} ${int(24)} * * ${1 + int(6)}` }),
+  }[pick(["windows", "times", "interval", "once", "cron"])]();
+  const agent = pick(["claude", "codex", "antigravity", "opencode", "pi", "shell"]), shell = agent === "shell";
+  return {
+    ...anyJob(id, { rnd, int, pick }), agent, model: shell ? "" : pick(["", "m-1"]), reasoningEffort: shell ? "" : pick(["", "high"]), schedule, sessionMode: pick(["single-session", "ephemeral", "live-terminal"]), sessionBindMode: pick(["new", "existing"]), sessionInitialized: rnd() < 0.5, sessionId: pick([null, `sess-${id}`]),
+    yolo: rnd() < 0.5, overlapPolicy: pick(["skip", "queue"]), timeoutSec: 30 * (1 + int(2880)), missedRunGraceMinutes: int(1441), maxTurnsPerSession: int(50), prompt: pick(["do it", "line 1\nline 2", "看 $x"]), precheck: pick(["", "test -e x"]),
+  };
+}
+
+test("SR62: a task opened in the form and saved is the same task, only a conversation that exists is shown as chosen, and what could never run is refused before anything is sent", async (t) => {
+  const SEED = 0x5462, seen = { same: 0, past: 0, none: 0 };
+  noPrograms(t);
+  for (let i = 0; i < 120; i++) {
+    const c = chance(SEED + i), { rnd, int, pick } = c, job = formJob("a", c), sent = [], kind = pick(Object.keys(seen)), what = `seed ${SEED + i}, ${kind}: ${JSON.stringify(job)}`;
+    if (job.sessionBindMode === "existing") job.sessionId = "sess-a";
+    const p = await desk(t, (ep, body) => ep === "/jobs" ? { jobs: [job] } : ep === "/jobs/save" ? (sent.push(body), { job: body }) : { runs: [] });
+    await p.calm();
+    p.click("sc-rn-edit", {});
+    const { draft } = p.view, has = job.sessionId && (job.sessionBindMode === "existing" || job.sessionInitialized);
+    assert.equal(draft.sessionBindMode === "existing", Boolean(has), `${what}: the conversation`);
+    ui.notes.length = 0;
+    if (kind === "same") {
+      p.click("sc-ed-save", {}); await p.calm();
+      assert.equal(sent.length, 1, `${what}: ${JSON.stringify(ui.notes)}`);
+      const { sessionBindMode, sessionId, ...body } = sent[0];
+      assert.deepEqual([sessionBindMode, sessionId], [undefined, undefined], `${what}: a run may have changed its conversation meanwhile`);
+      assert.deepEqual(body, Object.fromEntries(Object.keys(body).map((k) => [k, job[k]])), what);
+    } else {
+      p.view.edPrompt.set_value("typed just now");
+      if (kind === "past") { p.click("sc-m-one", {}); const at = new Date(Date.now() - 61000 - int(1e9)), two = (n) => String(n).padStart(2, "0"); p.view.edOnce.set_value(`${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`); }
+      else {
+        if (draft.agent === "shell") p.click("sc-ag-pi", {});
+        p.click("sc-sm-single-session", {}); p.click("sc-sb-new", {}); p.click("sc-sb-old", {});
+      }
+      p.click("sc-ed-save", {}); await p.calm();
+      assert.deepEqual([sent.length, ui.notes.map((n) => n.level), p.view.edPrompt.value()], [0, ["warning"], "typed just now"], what);
+    }
+    seen[kind]++;
+    p.view.endForm(); p.view.close();
+  }
+  for (const [k, n] of Object.entries(seen)) assert.ok(n > 20, `${k}: ${n}`);
+});
+
+test("SR63: what was typed into the task form is in the form, in the task or waits for the next form, whatever is clicked or closed, until the person drops it", async (t) => {
+  const SEED = 0x5463, seen = {};
+  noPrograms(t);
+  for (let round = 0; round < 40; round++) {
+    const c = chance(SEED + round), { rnd, int, pick } = c, log = [];
+    let jobs = ["a", "b"].map((id) => formJob(id, c)), typed = {}, fails = false, n = 0;
+    let p = await desk(t, async (ep, body) => {
+      if (ep === "/jobs") return { jobs };
+      if (ep !== "/jobs/save") return { runs: [] };
+      await sleep(1);
+      if (fails) return Response.json({ error: "disk full" }, { status: 500 });
+      jobs = [...jobs.filter((j) => j.id !== body.id), { ...jobs.find((j) => j.id === body.id), ...body }];
+      return { job: { id: body.id } };
+    });
+    await p.calm();
+    const { cx } = p;
+    for (let i = 0; i < 25; i++) {
+      const at = p.view.render(cx).clicks, asks = Boolean(at["leave-drop"]), act = asks ? pick(["leave-drop", "leave-save", "leave-stay", "enter", "escape", "close"]) : pick(["type", "type", "type", "a", "b", "sc-new", "sc-ed-cancel", "sc-rn-edit", "escape", "sc-ed-save", "poll", "close"]);
+      const clean = p.view.view === "edit" && !p.view.unsaved();
+      fails = rnd() < 0.3; log.push(fails ? `${act} (disk full)` : act); seen[act] = (seen[act] ?? 0) + 1;
+      if (act === "type") { if (p.view.view === "edit") { const f = pick(["edName", "edPrompt", "edPrecheck", "edCwd"]); typed[f] = `typed${round}x${n++}.`; p.view[f].set_value(typed[f]); if (rnd() < 0.3) p.click("sc-ed-save", {}); } }
+      else if (act === "a" || act === "b") p.click("sc-jobs-vlist", act);
+      else if (act === "enter" || act === "escape") at.on_key_down({ key: act }, cx);
+      else if (act === "poll") p.tick();
+      else if (act === "close") { p.view.close(); p = { ...p, ...await mount(t, { standalone: true }, cx) }; p.texts(); p.calm = async () => { for (const end = performance.now() + 5000; p.going.size > 1 + log.filter((x) => x.startsWith("close")).length;) { if (performance.now() > end) assert.fail("no rest"); await sleep(1); } }; }
+      else at[act]?.({}, cx);
+      if (act === "leave-drop") typed = {};
+      await p.calm(); p.texts(); await p.calm();
+      const what = `seed ${SEED + round}: ${log.join(", ")}`, form = p.view.view === "edit" ? p.view.formFields().map((f) => f.value()).join("\n") : "";
+      const there = `${form}\n${JSON.stringify(ui.shared["scheduler.drafts"] ?? [])}\n${JSON.stringify(jobs)}`;
+      for (const [f, x] of Object.entries(typed)) assert.ok(there.includes(x), `${what}: "${x}" from ${f} is lost`);
+      if (p.view.view !== "edit" && !ui.shared["scheduler.drafts"]?.length) typed = {}; // saved
+      if (clean && act !== "type") assert.equal(p.view.render(cx).clicks["leave-drop"], undefined, `${what}: it asks although nothing was typed`);
+    }
+    typed = {}; p.view.endForm(); p.view.close();
+  }
+  for (const [k, count] of Object.entries(seen)) assert.ok(count > 5, `${k}: ${count}`);
+});
+
+test("SR64: the current project has the tasks of its folder, of those inside it and around it, however they are written, and a conversation opens in the space nearest to it", async (t) => {
+  const SEED = 0x5464, seen = { root: 0, shown: 0, not: 0, near: 0, far: 0 };
+  noPrograms(t);
+  for (let i = 0; i < 150; i++) {
+    const c = chance(SEED + i), { rnd, int, pick } = c, windows = rnd() < 0.5;
+    // A folder is a list of names below a root. It may be written with either slash and with one at its end.
+    const folder = () => [windows ? pick(["C:", "D:"]) : "", ...Array.from({ length: int(4) }, () => pick(["a", "ab", "b"]))];
+    const write = (f) => { const sep = windows ? pick(["\\", "/"]) : "/"; return f.length === 1 ? f[0] + sep : f.join(sep) + (rnd() < 0.3 ? sep : ""); }, read = (s) => { const f = s.replaceAll("\\", "/").split("/"); while (f.length > 1 && !f.at(-1)) f.pop(); return f; };
+    const within = (f, g) => g.every((x, k) => f[k] === x), same = (f, g) => f.length === g.length && within(f, g);
+    const spaces = Array.from({ length: 1 + int(3) }, (_, n) => { const f = folder(); return { id: `s${n}`, f, folder: write(f), active: n === 0, tabs: [] }; });
+    const jobs = Array.from({ length: 1 + int(5) }, (_, n) => { const f = folder(); return { ...anyJob(`j${n}`, c), agent: "codex", lastStatus: null, f, cwd: write(f) }; });
+    const p = await desk(t, (ep) => ep === "/jobs" ? { jobs } : { runs: [] }), what = `seed ${SEED + i}: ${JSON.stringify([spaces.map((s) => s.folder), jobs.map((j) => j.cwd)])}`;
+    ui.spaces = spaces; ui.platform = windows ? "windows" : "macos";
+    await p.calm();
+    p.click("sc-sc-prj", {});
+    const here = spaces[0].f, shown = p.view.filteredJobs().map((j) => j.id), want = jobs.filter((j) => within(j.f, here) || within(here, j.f)).map((j) => j.id);
+    assert.deepEqual(shown, want, what);
+    seen.shown += want.length; seen.not += jobs.length - want.length;
+    p.click("sc-sc-all", {});
+    const job = pick(jobs), near = spaces.filter((s) => within(job.f, s.f)).sort((a, b) => b.f.length - a.f.length)[0];
+    p.click("sc-jobs-vlist", job.id); await p.calm();
+    ui.ran.length = 0;
+    p.click("sc-rn-open", {}); await p.calm();
+    const [cmd, o] = ui.ran.at(-1);
+    assert.deepEqual([cmd, o.space, same(read(o.folder), job.f), o.folder.length > 2 || !windows], ["tab.new", (near ?? spaces[0]).id, true, true], `${what}: ${job.cwd} opens in ${JSON.stringify(o)}`);
+    seen[near ? "near" : "far"]++; if (job.f.length === 1 || here.length === 1) seen.root++;
+    p.view.close();
+  }
+  for (const [k, n] of Object.entries(seen)) assert.ok(n > 15, `${k}: ${n}`);
+});
+
+test("SR65: the part of the scheduler that is always there starts the daemon when a task is on or a pull request is watched, and only then, and the open panel says what waits for Herdr after a reboot", async (t) => {
+  const SEED = 0x5465, layout = JSON.parse(fs.readFileSync(new URL("../overlay/layouts/herdr-powertools.json", import.meta.url), "utf8")), always = [];
+  (function walk(n) { if (n?.content?.mod === "scheduler" && n.size?.px === 0) always.push(n.content.props ?? {}); for (const x of Object.values(n ?? {})) if (x && typeof x === "object") walk(x); })(layout);
+  assert.equal(always.length, 1);
+  noPrograms(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  for (let i = 0; i < 120; i++) {
+    const c = chance(SEED + i), { rnd, int, pick } = c, app = fs.mkdtempSync(path.join(os.tmpdir(), "sched-svc-")), dir = path.join(app, "data/scheduler"), boots = [];
+    t.after(() => fs.rmSync(app, { recursive: true, force: true }));
+    const jobs = Array.from({ length: int(4) }, (_, n) => ({ ...anyJob(`j${n}`, c), enabled: pick([true, false, false, undefined]) })), watches = Array.from({ length: pick([0, 0, 1, 2]) }, (_, n) => ({ id: `w${n}`, provider: "github", repo: "o/r", number: 1, title: "t", agent: { name: "Claude" }, on: rnd() < 0.6, why: "", lookedAt: 5 })), file = pick(["there", "there", "there", "missing", "broken"]);
+    fs.mkdirSync(dir, { recursive: true });
+    if (file !== "missing") fs.writeFileSync(path.join(dir, "jobs.json"), file === "broken" ? pick(["", "{", "[]", "null"]) : JSON.stringify({ v: 1, jobs }));
+    if (watches.length || rnd() < 0.5) fs.mkdirSync(path.join(dir, "watches"));
+    for (const w of watches) fs.writeFileSync(path.join(dir, "watches", `${w.id}.json`), JSON.stringify(w));
+    const what = `seed ${SEED + i}: ${JSON.stringify([file, jobs.map((j) => j.enabled), watches.map((w) => w.on)])}`, on = file === "there" && jobs.some((j) => j.enabled !== false);
+    ui.appHome = app; now += 60000;
+    ui.exec = async (cmd, args) => { if (args.includes("sched-boot")) boots.push(args); return { code: 0, stdout: process.execPath, stderr: "" }; };
+    const work = [], p = await mount(t, always[0], { sleep: async (ms) => { now += ms; }, begun: (w) => work.push(w) });
+    await work[0];
+    assert.deepEqual([p.texts(), boots.length], [[], on || watches.length ? 1 : 0], what);
+    p.view.close();
+
+    const la = { supported: true, installed: rnd() < 0.5, loaded: rnd() < 0.7 }, open = await mount(t, { standalone: true }, { spawn() {} });
+    Object.assign(open.view, { jobs: jobs.map((j) => ({ ...j, enabled: j.enabled !== false })), watches, launchAgent: la });
+    const tasks = jobs.some((j) => j.enabled !== false), waits = tasks || watches.some((w) => w.on), said = open.texts().filter((x) => x.includes("电脑重启后"));
+    assert.deepEqual(said, waits && !(la.installed && la.loaded) ? [`电脑重启后，要先打开 Herdr，${tasks ? "任务才会执行" : "才会接着盯"}`] : [], `${what}, ${JSON.stringify(la)}`);
+    open.view.close();
+  }
+});
+
+test("SR67: the command line tool, too, waits for a daemon that is slow to start", { skip: NO_SH }, async (t) => {
+  const SEED = 0x5467, { int } = chance(SEED), dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-cli-slow-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Its clock goes 5 times as fast. The daemon has the real one.
+  const slow = path.join(dir, "slow.mjs");
+  fs.writeFileSync(slow, `if (process.argv[1]?.endsWith("scheduler-daemon.mjs")) await new Promise((r) => setTimeout(r, Number(process.env.SLOW) / 5));
+    else { const { setTimeout: later } = globalThis, { now } = Date, from = now(); globalThis.setTimeout = (fn, ms, ...a) => later(fn, ms / 5, ...a); Date.now = () => from + (now() - from) * 5; }`);
+  await Promise.all([0, 4000, 9000].map(async (base, i) => {
+    const takes = base + int(1000), app = path.join(dir, String(i)), state = path.join(app, "data/scheduler/daemon.json");
+    fs.mkdirSync(path.dirname(state), { recursive: true });
+    fs.writeFileSync(path.join(app, "data/scheduler/jobs.json"), JSON.stringify({ v: 1, jobs: [{ id: "a", name: `nightly ${i}`, agent: "shell", prompt: "true", enabled: false, schedule: never }] }));
+    const r = await new Promise((done) => { execFile(process.execPath, [path.join(path.dirname(DAEMON), "sched-cli.mjs"), "list"], { env: { ...process.env, HERDR_APP_HOME: app, NODE_OPTIONS: `--import ${slow}`, SLOW: String(takes) } }, (_e, stdout, stderr) => done({ stdout, stderr })); });
+    const pid = await until("the daemon is there in the end", () => { try { return JSON.parse(fs.readFileSync(state, "utf8")).pid; } catch { return 0; } });
+    process.kill(pid); await until("it ends", () => !alive(pid));
+    assert.equal(JSON.parse(r.stdout || "{}").jobs?.[0].name, `nightly ${i}`, `seed ${SEED}, ${takes} ms: ${r.stderr}`);
+  }));
+});
+
+test("SR69: a model picked in a menu goes to the form that opened this menu last, and to no other", async (t) => {
+  const SEED = 0x5469, { rnd, int, pick } = chance(SEED), seen = { last: 0, old: 0 };
+  noPrograms(t);
+  const p = await desk(t, (ep) => ep === "/jobs" ? { jobs: [] } : { runs: [] }), forms = [p, await mount(t, { standalone: true }, p.cx), await mount(t, { standalone: true }, p.cx)], last = new Map(), menus = [];
+  const rest = async () => { for (let i = 0; i < 6; i++) await sleep(1); };
+  await rest();
+  for (const f of forms) f.click("sc-new", {});
+  await rest();
+  for (let i = 0; i < 120; i++) {
+    const f = pick(forms);
+    if (!menus.length || rnd() < 0.5) { f.click("sc-choose-model", {}); last.set(f, ui.overlay.props.modelMenu); menus.push(ui.overlay.props.modelMenu); continue; }
+    const menu = rnd() < 0.7 ? pick([...last.values()]) : pick(menus), to = forms.find((x) => last.get(x) === menu), model = `m${i}`;
+    ui.shared["scheduler.modelPick"] = { nonce: menu.nonce, tool: "codex", model, id: "", at: Date.now() };
+    for (const x of forms.toSorted(() => rnd() - 0.5)) { x.texts(); if (rnd() < 0.5) await sleep(1); }
+    await rest();
+    assert.deepEqual(forms.map((x) => x.view.draft.model === model), forms.map((x) => x === to), `seed ${SEED}, step ${i}: menu ${menu.nonce}`);
+    seen[to ? "last" : "old"]++;
+    ui.shared["scheduler.modelPick"] = null;
+  }
+  for (const f of forms) f.view.endForm();
+  assert.ok(seen.last > 20 && seen.old > 5, JSON.stringify(seen));
+});
+
+test("SR70: a command that goes wrong is one command: the panel hears the next ones", async (t) => {
+  const SEED = 0x5470, { rnd, pick } = chance(SEED), log = [];
+  noPrograms(t);
+  let asked = 0;
+  const p = await desk(t, (ep) => { if (ep === "/jobs") asked++; return ep === "/jobs" ? { jobs: [] } : { runs: [] }; });
+  await p.calm();
+  for (let i = 0; i < 60; i++) {
+    const cmd = pick(["new", "new", "refresh", "what?"]), fails = cmd === "new" && rnd() < 0.5;
+    p.view.endForm(); asked = 0;
+    ui.spacesFail = fails ? () => { throw new Error("no answer from the window"); } : null;
+    log.push(fails ? `${cmd} (fails)` : cmd);
+    ui.command(cmd); await sleep(1); ui.spacesFail = null; await p.calm();
+    assert.deepEqual([p.view.view === "edit", asked > 0], [cmd === "new" && !fails, cmd === "refresh"], `seed ${SEED}: ${log.slice(-4).join(", ")}`);
+  }
+  p.view.endForm();
+});
+
+test("SR71: wherever hopback is installed, the form offers the conversations it knows, of the agent that is chosen", async (t) => {
+  const SEED = 0x5471, at = ["/opt/homebrew/bin/hb", "/usr/local/bin/hb", path.join(HOME, ".cargo/bin/hb"), path.join(HOME, ".local/bin/hb"), "hb"];
+  noPrograms(t);
+  for (let i = 0; i < 40; i++) {
+    const { rnd, int, pick } = chance(SEED + i), where = pick(at), sessions = Array.from({ length: 1 + int(9) }, (_, n) => ({ id: `id${n}`, title: `talk ${n}`, agent: pick(["claude", "claude-code", "codex", "agy", "pi"]), cwd: "/w" }));
+    // As the real one does, it takes a word that is no option for a text to look for.
+    ui.exec = async (cmd, args) => cmd !== where ? { code: 127, stdout: "", stderr: "" } : { code: 0, stdout: args[0] === "--version" ? "hb 1" : JSON.stringify(args.some((x, k) => !x.startsWith("-") && args[k - 1] !== "--limit") ? [] : rnd() < 0.5 ? sessions : { sessions }), stderr: "" };
+    const p = await desk(t, (ep) => ep === "/jobs" ? { jobs: [] } : { runs: [] });
+    await p.calm();
+    p.click("sc-new", {}); await p.calm(); p.click("sc-sb-old", {});
+    for (const [agent, names] of [["claude", ["claude", "claude-code"]], ["codex", ["codex"]], ["antigravity", ["agy"]], ["pi", ["pi"]]]) {
+      p.click(`sc-ag-${agent}`, {});
+      assert.deepEqual(p.texts().filter((x) => /^talk \d$/.test(x)), sessions.filter((s) => names.includes(s.agent)).map((s) => s.title), `seed ${SEED + i}, ${where}: ${agent}`);
+    }
+    p.view.endForm(); p.view.close();
+  }
 });

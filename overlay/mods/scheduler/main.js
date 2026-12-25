@@ -143,9 +143,12 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
 }
 
 function normalizeDir(p) {
-  const s = normSlash(String(p ?? "").trim()).replace(/\/+$/, "");
-  return /^[a-zA-Z]:$/.test(s) ? `${s}/` : s;
+  const s = normSlash(String(p ?? "").trim()), clean = s.replace(/\/+$/, "");
+  return s && /^([a-zA-Z]:)?$/.test(clean) ? `${clean}/` : clean;
 }
+
+/** Is `dir` this folder or in it? Both from normalizeDir: only a root ends with a slash. */
+const inFolder = (dir, folder) => dir === folder || dir.startsWith(folder.endsWith("/") ? folder : `${folder}/`);
 
 function baseName(p) {
   const clean = normalizeDir(p);
@@ -166,7 +169,7 @@ function spaceForDir(dir) {
   for (const sp of spaces() ?? []) {
     if (sp.machine || !sp.folder) continue;
     const f = normalizeDir(sp.folder);
-    if (target === f || target.startsWith(f + "/")) {
+    if (inFolder(target, f)) {
       if (!best || f.length > normalizeDir(best.folder).length) best = sp;
     }
   }
@@ -1067,7 +1070,7 @@ export default class SchedulerView extends View {
       if (cur) {
         arr = arr.filter((j) => {
           const jc = normalizeDir(j.cwd);
-          return jc && (jc === cur || jc.startsWith(cur + "/") || cur.startsWith(jc + "/"));
+          return jc && (inFolder(jc, cur) || inFolder(cur, jc));
         });
       }
     }
