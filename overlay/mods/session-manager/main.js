@@ -65,6 +65,7 @@ if (!(cacheState.suspendBusy instanceof Map)) cacheState.suspendBusy = new Map()
 // What to tell the person while a record file can't be used: by machine for the list's own, and for the resume queue.
 if (!(cacheState.damaged instanceof Map)) cacheState.damaged = new Map();
 cacheState.damagedQueue ??= "";
+if (!(cacheState.changing instanceof Map)) cacheState.changing = new Map(); // by machine: the last change of its records
 if (typeof cacheState.suspendRev !== "number") cacheState.suspendRev = 0;
 if (typeof cacheState.ts !== "number") cacheState.ts = 0;
 if (typeof cacheState.source !== "string") cacheState.source = "";
@@ -157,6 +158,16 @@ function setDetailCached(s, val) {
 
 async function findNode() {
   return findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+}
+
+// A pin, rename or delete made during a read may not be in what it read: then read again, once the change is written.
+async function readAfterChanges(machine, read) {
+  for (;;) {
+    const last = cacheState.changing.get(machine);
+    await last;
+    const data = await read();
+    if (cacheState.changing.get(machine) === last) return data;
+  }
 }
 
 const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
@@ -557,7 +568,7 @@ export default class SessionManager extends View {
     const p = (async () => {
       try {
         const pyText = await loadRemotePyScript();
-        const r = await withDeadline(
+        const r = await readAfterChanges(mName, () => withDeadline(
           runRemotePython(exec, mName, pyText, ["index", mName, "1000"], {
             timeout: REMOTE_SYNC_EXEC_TIMEOUT_MS,
             totalTimeout: REMOTE_SYNC_DEADLINE_MS,
@@ -566,7 +577,7 @@ export default class SessionManager extends View {
           REMOTE_SYNC_DEADLINE_MS,
           sleepFn,
           `远程同步超时 (${mName})`,
-        );
+        ));
         if (cacheState.machineInFlight.get(mName) !== entry) return cacheState.byMachine.get(mName) || [];
         if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n")[0] || `exit ${r.code}`);
         const data = JSON.parse((r.stdout || "").trim());
@@ -828,14 +839,16 @@ export default class SessionManager extends View {
           const args = [`${appHome()}/mods/session-manager/session-index.mjs`, outFile, "2000"];
           if (this.includeHidden) args.push("--include-hidden");
           if (force) args.push("--force");
-          const r = await withDeadline(
-            exec(node, args, { timeout: LOCAL_SYNC_DEADLINE_MS - 2000 }),
-            LOCAL_SYNC_DEADLINE_MS,
-            sleepFn,
-            "本地会话索引超时",
-          );
-          if (r.code !== 0) throw new Error(r.stderr?.trim() || `session-index failed (${r.code})`);
-          const data = JSON.parse(await readFile(outFile, "utf8"));
+          const data = await readAfterChanges("", async () => {
+            const r = await withDeadline(
+              exec(node, args, { timeout: LOCAL_SYNC_DEADLINE_MS - 2000 }),
+              LOCAL_SYNC_DEADLINE_MS,
+              sleepFn,
+              "本地会话索引超时",
+            );
+            if (r.code !== 0) throw new Error(r.stderr?.trim() || `session-index failed (${r.code})`);
+            return JSON.parse(await readFile(outFile, "utf8"));
+          });
           const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: "" }));
           cacheState.byMachine.set("", list);
           setTrashed("", data?.trashed);
@@ -1210,6 +1223,7 @@ export default class SessionManager extends View {
     };
     const next = this.opQueue.then(task, task);
     this.opQueue = next.catch(() => {});
+    if (action !== "running") for (const it of payload?.items ?? []) cacheState.changing.set(normalizeMachine(it?.machine), this.opQueue);
     return next;
   }
 

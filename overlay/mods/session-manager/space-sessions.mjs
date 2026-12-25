@@ -22,7 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildShellResumeArgv, cleanSessionTitle, collectCandidateTitles, inferAgentFromTerminal, isDirMatch, isShellWrappedTerminal, isTerminalBusy,
-  liveSessionKey, matchStrictSessionFallback, normalizeDir, normalizeMachine, normalizeResumeArgv, parseResumeFromArgv, parseResumeFromScreen, prepareSessions, RUNNING_ELSEWHERE,
+  liveSessionKey, matchStrictSessionFallback, normalizeDir, normalizeMachine, normalizeResumeArgv, parseResumeFromArgv, prepareSessions, RUNNING_ELSEWHERE,
   isAutomatedHelperPrompt, isConfirmedShell, isScheduledSession, reconcileLiveTerminals, sessionItemKey, SUSPEND_STORE_VERSION, withoutSkipPermissions,
 } from "./core.js";
 import {
@@ -680,9 +680,9 @@ export async function runClose({ dataDir, payload = {}, homeDir = os.homedir(), 
     if (res.status === "aborted-became-busy") return { ok: false, confirm: "busy" };
     return { ok: false, reason: "这个会话没有响应退出，已保持原样" };
   }
-  const resume = running || parseResumeFromScreen(res.screen);
-  let key = preKey || "";
-  if (!key && resume && agent) key = sessionItemKey({ machine, agent, id: resume.sessionId });
+  // What it says as it ends comes first: after /clear or /new another conversation is open than the one it was started with.
+  const printed = agent ? printedResume({ agent, fgArgv: info.foreground?.argv ?? info.argv, screen: res.screen }) : null;
+  let key = printed?.sessionId ? sessionItemKey({ machine, agent, id: printed.sessionId }) : preKey || "";
   if (!key && agent) key = findFallbackKey();
   const id = key ? key.slice(key.indexOf(":", machine ? machine.length + 1 : 0) + 1) : "";
   // Never leave a stale tab/pane/terminal binding after closing or detaching to shell:

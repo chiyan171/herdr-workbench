@@ -1194,8 +1194,9 @@ def purge_session_on_host(home_dir, ag, sid, source_path=""):
         trash = os.path.join(get_data_dir(home_dir), "trash")
         found = glob.glob(os.path.join(root, "projects", "*", sid + ".jsonl"))
         prune_jsonl(os.path.join(root, "history.jsonl"), lambda o: str(o.get("sessionId") or "").strip() == sid, left)
-        for fp in found:
-            rm_safe(fp[:-6], root, removed, left)
+        # What its subagents did stands beside the transcript, and stays there when that one goes to the trash.
+        for fp in glob.glob(os.path.join(root, "projects", "*", sid)):
+            rm_safe(fp, root, removed, left)
         check_files()
         for fp in found + [source_path]:
             rm_safe(fp, root, removed, left)

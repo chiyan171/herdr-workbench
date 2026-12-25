@@ -8,10 +8,9 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { acquireRestartLock, readLockFile, releaseRestartLock, runEndDirectAction, runPreflightAction, runRetryLaunchAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
-import { AGENTS, NAMES, makeDesk, split } from "./agent-desk.mjs";
+import { AGENTS, NAMES, makeDesk, noTime } from "./agent-desk.mjs";
 import { dice } from "./fuzz-rng.mjs";
 
-const TIMINGS = { ctrlC2: 200, sigIntWait: 2, sigTermWait: 2, sigKillWait: 2, settleWait: 1, preSendClearMs: 1, verifyPollMs: 1, verifyAttempts: 40, settleVerifyMs: 1, codexLockCheckMs: 1 };
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-restart-"));
 process.on("exit", () => fs.rmSync(HOME, { recursive: true, force: true }));
 
@@ -24,19 +23,19 @@ function launch(d, agent, id = "") {
 }
 const restart = (desk, t, agent, payload = {}, more = {}) => runShellWrappedRestart({
   lockPath: path.join(HOME, `${crypto.randomUUID()}.json`), homeDir: HOME, runner: desk.runner, killFn: desk.kill, ...more,
-  payload: { address: t.address, agent, mode: "resume", machine: t.address.includes("/") ? "box" : "", expectedFgPid: t.fg.pid, timings: TIMINGS, ...payload },
+  payload: { address: t.address, agent, mode: "resume", machine: t.address.includes("/") ? "box" : "", expectedFgPid: t.fg.pid, ...payload },
 });
 /** `n` cases side by side, each with its own seed: they mostly wait. */
 async function cases(n, first, run) {
   let i = 0;
-  await Promise.all(Array.from({ length: 12 }, async () => { while (i < n) { const seed = first + i++; await run(seed, dice(seed)); } }));
+  await noTime(() => Promise.all(Array.from({ length: 12 }, async () => { while (i < n) { const seed = first + i++; await run(seed, dice(seed)); } })));
 }
 const where = (d) => d.pick(["t1", "box/t1"]);
 
 test("RS1: the conversation on the screen comes back, with every flag and nothing said again, by one line typed into the same shell", async () => {
   await cases(100, 20271600, async (seed, d) => {
     const agent = d.pick(NAMES), a = AGENTS[agent], now = d.uuid(), old = d.chance(0.5) ? d.pick([now, d.uuid()]) : "";
-    const { argv, keep } = launch(d, agent, old), desk = makeDesk({ sendMs: 5000, clearFails: d.chance(0.3) });
+    const { argv, keep } = launch(d, agent, old), desk = makeDesk({ clearFails: d.chance(0.3) });
     const above = d.chance(0.5) ? ["% " + a.bin, ...a.exit(d.uuid())] : [];
     // The program that the installed command starts, not the command itself.
     if (agent === "codex" && d.chance(0.4)) argv[0] = "/opt/lib/node_modules/@openai/codex/vendor/arm64/bin/codex";
@@ -88,7 +87,7 @@ test("RS3: whatever stands at the prompt, a restart, a retry and a reset of the 
     } else {
       await desk.runner.hcExec(["keys", t.address, "ctrl+c", "ctrl+c"]);
       t.typed = typed;
-      const payload = way === "reset" ? { address: t.address, mode: "shell-reset", timings: TIMINGS } : { address: t.address, agent, machine: t.address.includes("/") ? "box" : "", mode: "resume", sessionId: id, launchCmd: line, timings: TIMINGS };
+      const payload = way === "reset" ? { address: t.address, mode: "shell-reset" } : { address: t.address, agent, machine: t.address.includes("/") ? "box" : "", mode: "resume", sessionId: id, launchCmd: line };
       res = await (way === "reset" ? runShellWrappedRestart : runRetryLaunchAction)({ lockPath: path.join(HOME, `${seed}.json`), homeDir: HOME, runner: desk.runner, payload });
     }
     assert.equal(res.ok, true, `${told}: ${res.reason}`);
@@ -101,7 +100,7 @@ test("RS4: an agent that hears no key is ended by its own pid; Claude comes back
   await cases(48, 20272050, async (seed, d) => {
     const agent = d.pick(NAMES), id = d.uuid(), old = d.chance(0.5) ? d.uuid() : "", { argv } = launch(d, agent, old), desk = makeDesk();
     const t = desk.add({ address: "box/t1", agent, argv, id, deaf: d.pick([true, "very"]), record: d.chance(0.7) }), was = t.fg.pid, told = `seed ${seed}: ${argv.join(" ")}`;
-    const res = await restart(desk, t, agent, { sessionId: old, timings: { ...TIMINGS, ctrlC2: 5 } });
+    const res = await restart(desk, t, agent, { sessionId: old });
     assert.equal(t.closed, undefined, told);
     assert.ok(desk.signals.length > 0 && desk.signals.every(([p]) => p === was), `${told}: ${JSON.stringify(desk.signals)}`);
     if (agent === "claude" && t.record !== false) {
@@ -118,7 +117,7 @@ test("RS5: an agent without a shell under it is ended, and what is to be started
   await cases(80, 20272150, async (seed, d) => {
     const agent = d.pick(NAMES), a = AGENTS[agent], id = d.chance(0.8) ? d.uuid() : "", old = id && d.chance(0.5) ? d.uuid() : "", { argv, keep, first } = launch(d, agent, old), desk = makeDesk();
     const t = desk.add({ address: where(d), agent, argv, id, direct: true, busy: d.chance(0.3) }), told = `seed ${seed}: ${argv.join(" ")}`;
-    const res = await runEndDirectAction({ homeDir: HOME, runner: desk.runner, killFn: desk.kill, payload: { address: t.address, agent, fgArgv: argv, expectedFgPid: t.fg.pid, timings: TIMINGS } });
+    const res = await runEndDirectAction({ homeDir: HOME, runner: desk.runner, killFn: desk.kill, payload: { address: t.address, agent, fgArgv: argv, expectedFgPid: t.fg.pid } });
     assert.equal(res.ok, true, `${told}: ${res.reason}`);
     assert.equal(t.closed, true, told);
     assert.deepEqual(res.launchArgv, id ? [a.bin, ...keep, ...a.resume(id)] : [a.bin, ...keep, ...first], told);

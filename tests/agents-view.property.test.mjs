@@ -111,13 +111,13 @@ test("AV5: while an agent is restarted its row stays and the list does not scrol
     const s = view(list, d.pick(["priority", "grouped"]), { focused: { pane: `p${look}`, agent: `t${look}` } });
     s.draw();
     const rows = () => order(s.draw(), /^ag-t\d+$/).sort(), was = rows(), scrolls = W.scrolls.length, told = `seed ${seed}: t${k} of ${n}`;
-    W.shared["pane-names.restarting"] = { [`t${k}`]: { expiresAt: Date.now() + 60000 } };
+    W.shared["session-manager.restarting"] = { [`t${k}`]: { expiresAt: Date.now() + 60000 } };
     W.D.agents = list.filter((_, j) => j !== k); // at its shell
-    if (look === k) W.D.focused = { pane: `p${k}` };
+    if (look === k) W.D.focused = d.pick([{ pane: `p${k}` }, null]); // the focus may leave with it
     assert.deepEqual(rows(), was, told);
     W.D.agents = list;
     W.D.focused = { pane: `p${look}`, agent: `t${look}` };
-    if (d.chance(0.5)) W.shared["pane-names.restarting"] = {};
+    if (d.chance(0.5)) W.shared["session-manager.restarting"] = {};
     assert.deepEqual(rows(), was, told);
     assert.equal(W.scrolls.length, scrolls, told);
   }
