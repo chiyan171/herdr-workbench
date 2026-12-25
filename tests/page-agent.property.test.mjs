@@ -200,6 +200,19 @@ test("what an agent filled in or ticked counts as work until it is undone, so th
   }
 });
 
+test("each choice of a group is listed with the name of its own group", async () => {
+  for (let seed = 1; seed <= 100; seed++) {
+    const d = dice(seed), names = ["Size", "Colour", "Speed", "Payment"].slice(0, 2 + d.int(3)), wanted = [], within = d.rnd() < 0.3;
+    const html = names.map((g, i) => {
+      const kind = within ? "radio" : d.pick(["radio", "checkbox"]), all = ["A", "B", "C"].slice(0, within ? 2 : 2 + d.int(2)).map((o) => { wanted.push(`${o} in ${g}`); return `<label><input type="${kind}" name="g${i}"> ${o}</label>`; }).join(" ");
+      if (within) return `<div><p>${g}</p>${all}</div>`; // several questions in one group, with the same answers
+      return d.pick([`<fieldset><legend>${g}</legend>${all}</fieldset>`, `<div role="group" aria-label="${g}">${all}</div>`, `<p id="n${i}">${g}</p><div role="radiogroup" aria-labelledby="n${i}">${all}</div>`]);
+    }).join("");
+    const a = await pageOf(`<h1>Order</h1><form>${within ? `<fieldset><legend>Checkout</legend>${html}</fieldset>` : html}<button>Go</button></form>`).read();
+    assert.deepEqual([...a.elements].filter((e) => e.kind !== "button").map((e) => `${e.name} in ${within ? e.in.split(" ")[0] : e.in}`), wanted, `seed ${seed}: ${html}`);
+  }
+});
+
 // The agent's program, against a host that is faked here.
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "page-agent-")), state = path.join(home, "data/web-viewer/daemon.json"), stopped = path.join(home, "data/web-viewer/agents-stopped");
 let answer = () => ({}), site;

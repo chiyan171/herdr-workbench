@@ -3610,8 +3610,8 @@ const tell = (part, bare = false, but = null, others = "") => {
 /** What stands on the page about everything on it: its headings, and what is chosen or ticked, each with its row. */
 const chosen = () => own.all().filter((el) => own.is(el, "h1, h2, h3, h4, h5, h6, [role=heading]") ? seen(el) : own.is(el, "input, select, [aria-checked], [aria-pressed], [aria-selected], [aria-expanded], [aria-current]") && state(el).on)
   .map((el) => { const row = around(el, ROW); return [inner(el) || named(el), state(el).says, el instanceof HTMLSelectElement ? "" : el.value ?? "", row ? inner(row) : ""].join("|"); }).join("\n");
-/** The name that a group of choices has of its own. */
-const group = (el) => { const p = around(el, "fieldset, [aria-label]:not(form), [aria-labelledby]:not(form)"), legend = p && [...p.children].find((n) => n.localName === "legend"); return p ? [p.getAttribute("aria-label"), ...byIds(p, p.getAttribute("aria-labelledby")).map(label), legend && label(legend)].find((s) => one(s, 1)) ?? "" : ""; };
+/** The name that a group of choices has of its own. With `by` only a group inside that part of the page. */
+const group = (el, by = doc.documentElement) => { const p = around(el, "fieldset, [aria-label]:not(form), [aria-labelledby]:not(form)"), legend = p && [...p.children].find((n) => n.localName === "legend"); return p && within(p, by) ? [p.getAttribute("aria-label"), ...byIds(p, p.getAttribute("aria-labelledby")).map(label), legend && label(legend)].find((s) => one(s, 1)) ?? "" : ""; };
 const ROW = "tr, li, article, [role=row], [role=listitem], [role=article], [role=option], [role=treeitem]", DIALOG = "dialog, [role=dialog], [role=alertdialog]";
 const textBefore = (el, part) => { const walk = doc.createTreeWalker(part, NodeFilter.SHOW_TEXT); walk.currentNode = el; let n; while ((n = walk.previousNode()) && !n.data.trim()); return n?.data; };
 const cache = new Map(), told = (part) => cache.get(part) ?? cache.set(part, tell(part)).get(part), words = new Map(), talk = (part) => words.get(part) ?? words.set(part, tell(part, true)).get(part);
@@ -3644,7 +3644,7 @@ if (what === "read") {
     by ??= el;
     // The other choices of a group, and other links beside this one, do not say what this one is for.
     const choice = /^(option|radio|checkbox|tab|switch|menuitem\w*)$/.test(kind(el)), others = !row && (choice || !twins) ? kind(el) : "";
-    const beside = by === el || by === doc.body || (field(el) && !own.choice(el) && !row && !twins) ? "" : one(count.get(by) > 1 ? textBefore(el, by) : tell(by, true, el, others), 80), its = hide(beside && beside !== name ? beside : choice ? one(group(el), 80) : ""), secret = field(el) && own.secret(own.host(el));
+    const beside = by === el || by === doc.body || (field(el) && !own.choice(el) && !row && !twins) ? "" : one(count.get(by) > 1 ? textBefore(el, by) : tell(by, true, el, others), 80), its = hide((!row && choice && one(group(el, by), 80)) || (beside && beside !== name ? beside : choice ? one(group(el), 80) : "")), secret = field(el) && own.secret(own.host(el));
     const item = { ref, kind: kind(el), name, in: its, disabled: el.matches(":disabled"), states: STATES.filter((s) => (s === "checked" && /^(checkbox|radio)$/.test(el.type) ? el.checked : /^(?!false)./.test(el.getAttribute(`aria-${s}`) ?? ""))),
       ...(secret ? { secret } : { holds: field(el) && !/^(checkbox|radio)$/.test(el.type) ? (inside(own.host(el)) ? HELD : hide(one(own.text(own.host(el)), 200))) : "" }), ...(el instanceof HTMLSelectElement ? { options: [...el.options].slice(0, 30).map((o) => one(o.text, 60)) } : {}) };
     if ((room -= JSON.stringify(item).length) < 0) break;
