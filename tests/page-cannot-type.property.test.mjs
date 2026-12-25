@@ -104,6 +104,14 @@ async function attack() {
 }
 </script>`;
 
+// What a page gives to all that is in it.
+const LOOKS = ["color", "fontSize", "fontFamily", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "wordSpacing", "textTransform", "textAlign", "textIndent", "whiteSpace", "cursor", "position", "zIndex", "pointerEvents", "opacity", "filter", "transform"];
+const sheets = () => Array.from({ length: 60 }, (_, seed) => {
+  const rnd = mulberry32(seed + 1), pick = (all) => all[Math.floor(rnd() * all.length)];
+  const rule = () => pick(["color: red", "font-size: 41px", "font-family: serif", "font-weight: 900", "font-style: italic", "line-height: 3", "letter-spacing: 9px", "word-spacing: 9px", "text-transform: uppercase", "text-align: right", "text-indent: 40px", "white-space: pre", "cursor: wait", "position: static", "z-index: 1", "pointer-events: all", "opacity: 0.2", "filter: blur(3px)", "transform: scale(2)"]);
+  return `${pick(["*", "div", "html > *", "body *", "#__herdr_annotator_host", ":root, :root *"])} { ${Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => `${rule()}${rnd() < 0.7 ? " !important" : ""};`).join(" ")} }`;
+});
+
 let site, base, reports = [], daemon;
 const reported = (k, top = true) => until(`the page to report ${k}`, () => reports.find((r) => r.k === k && r.top === top));
 before(async () => {
@@ -118,6 +126,12 @@ before(async () => {
   site = http.createServer((req, res) => {
     if (req.url === "/report") { let b = ""; req.on("data", (c) => { b += c; }).on("end", () => { reports.push(JSON.parse(b)); res.end(); }); return; }
     res.setHeader("content-type", "text/html; charset=utf-8");
+    if (req.url === "/styles") return res.end(`<!doctype html><title>styles</title><style id=own></style><h1 id=hero>Hero</h1><script>(async () => {
+      const host = () => document.getElementById("__herdr_annotator_host"), looks = () => { const s = getComputedStyle(host()); return Object.fromEntries(${JSON.stringify(LOOKS)}.map((k) => [k, s[k]])); };
+      while (!host()) await new Promise((r) => setTimeout(r, 50));
+      const was = looks(), found = ${JSON.stringify(sheets())}.map((css) => { own.textContent = css; return [css, looks()]; });
+      fetch("/report", { method: "POST", body: JSON.stringify({ k: "styles", v: { was, found }, top: true }) });
+    })()</script>`);
     if (req.url === "/strict") {
       res.setHeader("content-security-policy", "default-src 'none'");
       return res.end("<!doctype html><title>strict</title><h1 id=hero>Hero</h1><script>document.title = 'broken into'</script>");
@@ -243,6 +257,17 @@ test("whatever is sent, and however much at once: each text reaches its agent on
   } finally { for (const f of ["slow", "there", "mixed"]) fs.rmSync(path.join(tmp, f), { force: true }); }
 });
 
+test("a note with a picture of any screen arrives, up to a full one of the largest", { skip: NO_SH }, async () => {
+  const rnd = mulberry32(5);
+  for (const mb of [1, 12, 20, 33].map((n) => n + rnd() * 10)) {
+    forget();
+    const picture = Buffer.alloc(Math.round(mb * 0.75 * 1024 * 1024), 7), said = await annotator("/submit", { terminal: "t2", globalNote: "see it", url: "http://shop.test/", annotations: [], screenshotBase64: picture.toString("base64") }).catch((e) => ({ error: e.message }));
+    assert.ok(said.record && picture.equals(fs.readFileSync(said.record.screenshotPath)), `${mb.toFixed(1)} MB: ${said.error}`);
+    assert.equal(sent().length, 1);
+    fs.rmSync(said.record.screenshotPath);
+  }
+});
+
 // Started as the web view host starts it: by its path, in a home of its own.
 const homes = [];
 function bootAnnotator(name) {
@@ -328,6 +353,17 @@ test("WKWebView: a page and its frames cannot send, before or after the person o
     assert.ok(fs.existsSync(path.join(tmp, "asked")), "the panel itself still reaches the host: it asked for the agents");
     await host("/annotate", { tabId: "a", mode: "collapse" });
     assert.equal((await reported("shut")).v.panel, false, "a page cannot open the panel again");
+  } finally { await close(); }
+});
+
+test("WKWebView: whatever styles a page has, the panel looks as ever", { skip: NO_SH || NO_WK, timeout: 90000 }, async () => {
+  reports = [];
+  const { host, close } = await openHost(tmp);
+  try {
+    await host("/open", { tabId: "s", url: `${base}/styles`, visible: false });
+    await host("/annotate", { tabId: "s", mode: "expand" });
+    const { was, found } = (await reported("styles")).v;
+    for (const [i, [css, is]] of found.entries()) assert.deepEqual(is, was, `seed ${i + 1}: ${css}`);
   } finally { await close(); }
 });
 
