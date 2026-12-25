@@ -4,11 +4,12 @@ import { exec, window as app } from "herdr";
 import { isWinPlatform } from "./platform-runtime.js";
 import { resolveTargetPlatform } from "./profiles-core.js";
 
-const WHO = "-c user.name=Herdr -c user.email=herdr@localhost";
+const WHO = "-c user.name=Herdr -c user.email=herdr@localhost", QUIET = "-c core.hooksPath=/dev/null"; // a hook runs for the copy too
+// With the time of the original: git looks closer at files as new as the index, and would miss a change made in the same second.
 const SH = `index=$(git rev-parse --git-path index) && copy="$index-herdr-$$" && trap 'rm -f "$copy" "$copy.lock"' EXIT || exit 1
-if [ -f "$index" ]; then cp "$index" "$copy" || exit 1; fi
+if [ -f "$index" ]; then cp -p "$index" "$copy" || exit 1; fi
 GIT_INDEX_FILE=$copy; export GIT_INDEX_FILE
-git add -A && tree=$(git write-tree) || exit 1
+git ${QUIET} add -A && tree=$(git ${QUIET} write-tree) || exit 1
 if [ "$tree" = "$(git rev-parse 'HEAD^{tree}')" ]; then git rev-parse HEAD; else git ${WHO} commit-tree -p HEAD -m snapshot "$tree"; fi`;
 const PS = `$ErrorActionPreference = 'Stop'
 $index = git rev-parse --git-path index; if ($LASTEXITCODE) { exit 1 }
@@ -16,8 +17,8 @@ $copy = "$index-herdr-$PID"
 try {
   if (Test-Path -LiteralPath $index) { Copy-Item -LiteralPath $index -Destination $copy }
   $env:GIT_INDEX_FILE = $copy
-  git add -A; if ($LASTEXITCODE) { exit 1 }
-  $tree = git write-tree; if ($LASTEXITCODE) { exit 1 }
+  git ${QUIET} add -A; if ($LASTEXITCODE) { exit 1 }
+  $tree = git ${QUIET} write-tree; if ($LASTEXITCODE) { exit 1 }
   if ($tree -eq (git rev-parse 'HEAD^{tree}')) { git rev-parse HEAD } else { git ${WHO} commit-tree -p HEAD -m snapshot $tree }
   exit $LASTEXITCODE
 } finally { Remove-Item -LiteralPath $copy, "$copy.lock" -ErrorAction SilentlyContinue }`;

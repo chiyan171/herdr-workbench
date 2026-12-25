@@ -40,7 +40,7 @@ export default class PullReview {
     this.chosen = new Set();
     this.unfolded = new Set();
     this.readAt = shared(READ_AGAIN)?.at;
-    this.pull = null; this.busy = null; this.said = null; this.asking = false; this.agents = null;
+    this.pull = null; this.busy = null; this.said = null; this.asking = null; this.agents = null; // `asking`: the commit that the last step is about
     this.replying = null; this.editing = null;
     this.handle = cx.focus_handle();
     const field = (placeholder, keep, submit) => {
@@ -81,6 +81,7 @@ export default class PullReview {
       if (o.tip) { this.tip = o.tip; this.fork = o.fork; }
       await this.read();
       if (this.refreshing) { this.refreshing = false; this.said = o.error ? { text: `没有读到：${o.error}` } : null; }
+      if (this.asking && this.asking !== this.tip) { this.asking = null; this.said = { text: "没有提交：刚读到新的提交。先看过它，再提交" }; }
       cx.notify();
     });
   }
@@ -121,8 +122,11 @@ export default class PullReview {
     if (!thread || !body) return;
     this.run("正在回复…", async () => {
       const said = await this.tell("reply", { thread, body }, "已回复");
-      this.change((s) => ({ replies: { ...s.replies, [thread.id]: undefined } }));
-      if (this.replying === thread.id) { this.replying = null; this.reply.set_value(""); }
+      // What was typed meanwhile is another reply.
+      if (this.state().replies?.[thread.id]?.trim() === body) {
+        this.change((s) => ({ replies: { ...s.replies, [thread.id]: undefined } }));
+        if (this.replying === thread.id) { this.replying = null; this.reply.set_value(""); }
+      }
       return said;
     }, cx);
   }
@@ -194,7 +198,7 @@ export default class PullReview {
   ask() {
     const { why } = this.plan();
     if (why) { this.said = { text: why }; return; }
-    this.said = null; this.asking = true; this.editing = null;
+    this.said = null; this.asking = this.tip; this.editing = null;
     this.handle.focus();
   }
 
@@ -202,7 +206,7 @@ export default class PullReview {
 
   submit(cx) {
     const plan = this.plan();
-    this.asking = false;
+    this.asking = null;
     if (plan.why) { this.said = { text: plan.why }; return; }
     const sendId = this.state().sendId ?? newId(), { tip, fork } = this;
     this.change(() => ({ sendId })); // the same one when it is sent again
@@ -214,7 +218,7 @@ export default class PullReview {
       };
       let r;
       try {
-        r = await askReview("submit", this.pr, { me: this.pull.me, event: plan.verdict, head: tip, sendId, body: plan.text, comments: plan.ready.map(({ id, body, at }) => ({ id, body, at })) }, this.runtime());
+        r = await askReview("submit", this.pr, { event: plan.verdict, head: tip, sendId, body: plan.text, comments: plan.ready.map(({ id, body, at }) => ({ id, body, at })) }, this.runtime());
       } catch (e) {
         over(e.sent, e.refused);
         throw e;
@@ -227,6 +231,7 @@ export default class PullReview {
       this.sentUrl = r.url;
       const refused = Object.keys(r.refused ?? {}).length, unread = r.state ? "" : UNREAD;
       if (r.verdict) return { text: `评论已发出。${r.verdict}` };
+      if (r.dismissed) return { text: "上次其实已经提交，后来又有新的提交，服务器把它作废了。先看过新的提交，再提交一次" };
       if (r.before) return { ok: true, text: `上次其实已经发出，没有重复发送${this.drafts().length ? `。还有 ${this.drafts().length} 条草稿没有发` : ""}${unread}` };
       if (refused) return { text: `有 ${refused} 条没有发出，原因写在草稿上。其余的已发到 ${this.pr.repo} ${this.name}` };
       return { ok: true, text: `已提交到 ${this.pr.repo} ${this.name}：${EVENTS.find(([id]) => id === plan.verdict)[1]}，${this.count(plan)}${unread}` };
@@ -297,7 +302,7 @@ export default class PullReview {
         .child(this.editing === d.id ? button("edit-end", "写好了", t, () => { this.editing = null; }) : button(`edit-${d.id}`, "修改", t, () => this.startEdit(d.id)))
         .child(button(`drop-${d.id}`, "删除", t, () => this.drop(d))))
       .child(div().truncate().text_size(11.5).text_color(t.dim).child(d.anchor.text || "(empty line)"))
-      .when(Boolean(stale), (e) => e.child(div().text_size(11.5).text_color(t.blocked).child(`不会发出：${stale}`)))
+      .when(Boolean(stale), (e) => e.child(div().text_size(11.5).text_color(t.blocked).child(`不会发出：${stale}${at ? "" : "。请点“复制”，在差异里点对的那一行再写一次"}`)))
       .child(this.editing === d.id ? Textarea.new(this.text).h(66).px(8).py(6).border_1().border_color(t.input).rounded(6).bg(t.background) : div().child(d.body));
   }
 
@@ -325,12 +330,13 @@ export default class PullReview {
       .child(hold(v_flex().id("pr-last-card")).w(420).p(16).gap(8).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
         .child(div().text_size(14).font_semibold().child("提交这次评审？"))
         .child(line("发到", `${this.gitlab ? "GitLab" : "GitHub"} ${this.pr.repo} ${this.name}`))
+        .child(line("提交", this.asking.slice(0, 7)))
         .child(line("内容", this.count(plan)))
         .child(line("结论", EVENTS.find(([id]) => id === plan.verdict)[1]))
         .when(plan.left > 0, (e) => e.child(line("留下", `${plan.left} 条草稿不会发出`)))
         .child(div().text_size(11.5).text_color(t.muted).child("提交后，别人马上就能看到。"))
         .child(h_flex().pt(4).gap(8).justify_end()
-          .child(button("last-no", "取消", t, () => { this.asking = false; }))
+          .child(button("last-no", "取消", t, () => { this.asking = null; }))
           .child(button("last-yes", "确认提交（Enter）", t, (cx) => this.submit(cx), { strong: true }))));
   }
 
@@ -358,6 +364,6 @@ export default class PullReview {
       .when(Boolean(this.said || this.busy), (e) => e.child(h_flex().flex_none().gap(8).items_center()
         .child(div().flex_1().min_w(0).text_size(11.5).text_color(this.busy ? t.muted : this.said.ok ? t.ansi2 : t.ansi1).child(this.busy ?? this.said.text))
         .when(Boolean(this.said?.ok && this.sentUrl), (x) => x.child(button("sent-web", "在网页查看", t, (cx) => cx.open_url(this.sentUrl))))))
-      .when(this.asking, (e) => e.child(this.lastStep(t)));
+      .when(Boolean(this.asking), (e) => e.child(this.lastStep(t)));
   }
 }

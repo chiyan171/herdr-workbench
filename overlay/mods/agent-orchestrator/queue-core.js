@@ -189,17 +189,26 @@ export function hasQueuedCompact(store, addr, predicate = null) {
   return false;
 }
 
-export function removeItem(store, addr, itemId) {
-  const entry = store.byTerminal[addr];
-  if (!entry) return false;
-  const before = entry.items.length;
-  entry.items = entry.items.filter((x) => x.id !== itemId);
-  return entry.items.length !== before;
+/** Takes items away, also when their queue has gone to another terminal since the click. What is on its way can't be taken back, but it does not come back into the queue either. */
+function takeAway(store, ids) {
+  let some = false;
+  for (const entry of Object.values(store.byTerminal)) {
+    if (ids.includes(entry.inFlightItem?.id)) entry.inFlightItem.dropped = true;
+    const left = entry.items.filter((x) => !ids.includes(x.id));
+    some ||= left.length < entry.items.length;
+    entry.items = left;
+  }
+  return some;
 }
 
+/** Which of the items have been sent: a click can come just too late. */
+export const sentOf = (store, ids) => ids.filter((id) => store.sent?.includes(id));
+
+export const removeItem = (store, itemId) => takeAway(store, [itemId]);
+
 /** False when the item is not in the queue any more: it is on its way, sent or deleted. */
-export function editItem(store, addr, itemId, text) {
-  const item = store.byTerminal[addr]?.items.find((x) => x.id === itemId), clean = String(text ?? "").trim();
+export function editItem(store, itemId, text) {
+  const item = Object.values(store.byTerminal).flatMap((e) => e.items).find((x) => x.id === itemId), clean = String(text ?? "").trim();
   if (!item || !clean) return false;
   item.text = clean;
   return true;
@@ -252,9 +261,9 @@ export function moveItem(store, addr, itemId, delta) {
 /** Takes the items the person saw off the queue. One that was added meanwhile stays. */
 export function clearQueue(store, addr, ids) {
   const entry = store.byTerminal[addr];
-  if (!entry) return;
-  entry.items = ids ? entry.items.filter((x) => !ids.includes(x.id)) : [];
-  if (!entry.items.length && !entry.paused) entry.lastError = null;
+  if (ids) takeAway(store, ids);
+  else if (entry) entry.items = [];
+  if (entry && !entry.items.length && !entry.paused) entry.lastError = null;
 }
 
 /** What an undo needs of the entry, which may go with its last item: whose it was, and that it stood still, and why. */
@@ -262,13 +271,14 @@ export function beforeRemoval({ title, created, gone, goneAt, paused, lastError,
   return { title, created, gone, goneAt, paused, lastError: lastError || (restartHold && !restartHold.prevPaused ? "会话重启过，队列已暂停，确认后点「恢复队列」" : null) };
 }
 
-/** Puts items that were taken off the queue back at `at`. `was`: beforeRemoval(). */
+/** Puts items that were taken off the queue back at `at`, but none that was sent after all. `was`: beforeRemoval(). */
 export function putBackItems(store, addr, items, at, was) {
   const known = store.byTerminal[addr], entry = ensureEntry(store, addr);
   if (!known) Object.assign(entry, was);
   else if (was?.lastError) halt(entry, was.lastError); // it may have been sent already
   else if (was?.created && was.created !== (entry.created ??= was.created)) halt(entry, REPLACED);
-  const there = Object.values(store.byTerminal).flatMap((e) => [...e.items, e.inFlightItem]).map((x) => x?.id); // it may have gone to another terminal
+  if (items.some((x) => x.id === entry.inFlightItem?.id)) delete entry.inFlightItem.dropped;
+  const there = Object.values(store.byTerminal).flatMap((e) => [...e.items, e.inFlightItem]).map((x) => x?.id).concat(store.sent ?? []); // it may have gone to another terminal
   entry.items.splice(at, 0, ...items.filter((x) => !there.includes(x.id)));
 }
 
@@ -457,8 +467,8 @@ export function claimItem(store, addr, itemId, now = Date.now()) {
 export function requeueInFlight(store, addr) {
   const entry = store?.byTerminal?.[addr];
   if (!entry?.inFlightItem) return;
-  const { dispatchedAt: _when, at, ...item } = entry.inFlightItem;
-  entry.items.splice(at ?? 0, 0, item);
+  const { dispatchedAt: _when, at, dropped, ...item } = entry.inFlightItem;
+  if (!dropped) entry.items.splice(at ?? 0, 0, item);
   entry.inFlight = false;
   entry.inFlightItem = null;
   entry.idleSince = null;
@@ -471,8 +481,9 @@ export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null
   entry.inFlight = false;
   entry.inFlightItem = null;
   entry.idleSince = null;
+  if (ok && prevItem) store.sent = [...(store.sent ?? []), prevItem.id].slice(-200); // longer than an undo is offered
   if (!ok) {
-    const restore = itemToRequeue || prevItem;
+    const restore = !prevItem?.dropped && (itemToRequeue || prevItem);
     if (restore && !entry.items.some((x) => x.id === restore.id)) {
       entry.items.splice(prevItem?.at ?? 0, 0, restore);
     }

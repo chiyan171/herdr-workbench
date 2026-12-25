@@ -8,7 +8,7 @@ import { countHostStart } from "./link-router.js";
 import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
 
 // As in web-viewer/main.js.
-const HOST_VERSION = 8;
+const HOST_VERSION = 12;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -155,7 +155,7 @@ export async function wvRequest(method, ep, body = null, { retry = true, sleepFn
   }
 }
 
-export async function wvOpen(tabId, target, rect, visible, appearance = "light", force = false, sleepFn = null, readRoot = null) {
+export async function wvOpen(tabId, target, rect, visible, appearance = "light", force = false, sleepFn = null, readRoot = null, beside = undefined) {
   const isObj = target && typeof target === "object";
   const url = isObj ? target.url : (typeof target === "string" && /^https?:\/\//i.test(target) ? target : null);
   const file = isObj ? target.file : (!url && typeof target === "string" ? target : null);
@@ -169,15 +169,16 @@ export async function wvOpen(tabId, target, rect, visible, appearance = "light",
     visible: Boolean(visible),
     appearance,
     force: Boolean(force),
+    beside,
   }, { sleepFn });
 }
 
 const askByFile = (ep, body, sleepFn) => askHost(dataRoot(), (shared("web.daemon") ?? cachedDaemon)?.port, ep, body, sleepFn);
 
-export async function wvSync(tabId, rect, visible, appearance = "light", sleepFn = null) {
+export async function wvSync(tabId, rect, visible, appearance = "light", sleepFn = null, beside = undefined) {
   const body = {
     tabId,
-    ...(visible ? { activeTabId: tabId } : {}),
+    ...(visible ? { activeTabId: tabId, beside } : {}),
     rect: rect || undefined,
     visible: Boolean(visible),
     appearance,
@@ -198,9 +199,8 @@ export async function wvAnnotate(tabId, mode = "toggle", sleepFn = null) {
   return wvRequest("POST", "/annotate", { tabId, mode }, { sleepFn, timeoutMs: 6000 });
 }
 
-export async function wvBackdrop(tabId, action = "capture", sleepFn = null, format = "png") {
-  if (!tabId) return null;
-  return wvRequest("POST", "/backdrop", { tabId, action, ...(action === "capture" ? { format } : {}) }, { retry: false, sleepFn, timeoutMs: 1200 });
+export async function wvBackdrop(tabId, action, sleepFn, format = undefined) {
+  return askByFile("/backdrop", { tabId, action, format }, sleepFn);
 }
 
 export async function wvClose(tabId, sleepFn = null) {

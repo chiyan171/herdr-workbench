@@ -1,11 +1,16 @@
 // Differential oracle & invariant property tests for git-panel/git.js against real git check-ref-format.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
+  READ,
   ago,
   hash,
   initials,
+  logArgs,
   nameError,
   parseLog,
   parseNameStatus,
@@ -13,6 +18,7 @@ import {
   parseRefs,
   parseStashes,
   parseStatus,
+  stashArgs,
 } from "../overlay/mods/git-panel/git.js";
 
 function gitRefValid(name) {
@@ -71,6 +77,25 @@ test("GR1 [CE-15]: nameError rejects all invalid git branch names including @, /
     assert.equal(nameError(name), null, `nameError must accept ${JSON.stringify(name)}`);
   }
   assert.equal(nameError(""), "");
+});
+
+test("GR1b: the person's own Git settings change nothing in the commits that are read", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gr1b-")), env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(dir, "none"), GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (args, input) => execFileSync("git", args, { cwd: dir, env, input, stdio: ["pipe", "pipe", "ignore"] });
+  try {
+    git(["init", "-q", "-b", "main"]);
+    git(["config", "user.name", "a"]); git(["config", "user.email", "a@b"]);
+    fs.writeFileSync(path.join(dir, "f"), "1"); git(["add", "."]); git(["commit", "-qm", "première 提交"]);
+    fs.writeFileSync(path.join(dir, "f"), "2"); git(["stash", "push", "-qm", "贮藏 é"]);
+    // A commit with a signature: Git calls the program to check it, and shows what that says.
+    const raw = git(["cat-file", "commit", "HEAD"]).toString().replace("\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----\n\n");
+    git(["update-ref", "refs/heads/main", git(["hash-object", "-t", "commit", "-w", "--stdin"], raw).toString().trim()]);
+    const read = () => [parseLog(git([...READ, ...logArgs(10)]).toString()).map((c) => c.subject), parseStashes(git([...READ, ...stashArgs]).toString()).map((s) => s.subject)];
+    const plain = read();
+    assert.deepEqual(plain, [["première 提交"], ["On main: 贮藏 é"]]);
+    for (const [name, value] of [["log.showSignature", "true"], ["i18n.logOutputEncoding", "GBK"], ["color.ui", "always"], ["log.decorate", "full"], ["log.date", "iso"], ["format.pretty", "oneline"]]) git(["config", name, value]);
+    assert.deepEqual(read(), plain);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 // GR2: parseStatus, parseLog, parseRefs, parseStashes, parseNumstat, parseNameStatus round-trip invariants

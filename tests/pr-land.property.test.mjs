@@ -252,6 +252,31 @@ both("a lost answer never makes a second one that takes it back", async (provide
   }
 });
 
+test("GitLab: a target whose last commit is a revert itself does not pass for the one that is asked for", posix, async () => {
+  const w = await landing("gitlab");
+  await w.open(); await w.press("fg-mm-ok");
+  w.at(w.root, "fetch", "-q", "origin"); w.at(w.root, "checkout", "-q", "-B", "main", "origin/main"); w.commit('Revert "something else"', { "z.txt": "z\n" }); w.at(w.root, "push", "-q", "origin", "main");
+  await w.press("fg-gitlab-st-merged"); await w.show(); await w.press(`fg-rv-${w.key}`);
+  // Also when the first try broke off with the branch made and nothing on it.
+  w.change({ faults: [{ match: "/revert$", times: 1, how: "down", blind: true }] });
+  await w.press("fg-rv-ok");
+  assert.equal(w.read().pulls.length, 1);
+  w.change({ faults: [], blind: false }); await w.press(`fg-rv-${w.key}`); await w.press("fg-rv-ok");
+  assert.match(w.note(), /已建好 !12/);
+  w.at(w.root, "fetch", "-q", "origin");
+  const branch = w.read().pulls.at(-1).branch;
+  assert.notEqual(w.at(w.root, "diff", "--stat", `origin/main...origin/${branch}`), "", "it takes something back");
+});
+
+test("GitHub gives up waiting for its own work: what became of it is looked up, not called refused", posix, async () => {
+  const w = await landing("github", { checks: RUNNING });
+  await w.open();
+  w.change({ faults: [{ match: "graphql Enable$", times: 1, how: "timeout" }] });
+  await w.press("fg-mm-auto");
+  assert.equal(w.pull().auto.by, "me");
+  assert.doesNotMatch(w.note(), /失败|拒绝/);
+});
+
 test("a GitLab that cannot take it back says so, and leaves no branch behind", posix, async () => {
   for (const [rules, moved, why] of [[{ off: ["revert"] }, false, /这个 GitLab 没有撤回的接口/], [{}, true, /不能自动撤回：main 后来改过同样的地方/]]) {
     const w = await landing("gitlab", { rules });

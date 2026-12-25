@@ -138,7 +138,7 @@ test("HI-3 [I-HC-NO-CALLER-LEAK]: sanitizeHcEnv strips all caller env keys acros
 
   // Every background `hc run --bg` in overlay/mods must pass --no-parent and --no-notify
   const schedSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/scheduler/scheduler-daemon.mjs"), "utf8");
-  const runBgMatch = schedSrc.match(/spawnSync\("hc",\s*\[([^\]]*"run"[^\]]*"--bg"[^\]]*)\]/);
+  const runBgMatch = schedSrc.match(/runSpawnCapture\("hc",\s*\[([^\]]*"run"[^\]]*"--bg"[^\]]*)\]/);
   assert.ok(runBgMatch, "scheduler-daemon.mjs must spawn hc run --bg");
   assert.ok(runBgMatch[1].includes('"--no-parent"') && runBgMatch[1].includes('"--no-notify"'), "scheduler-daemon.mjs hc run --bg must pass --no-parent and --no-notify");
 });
@@ -174,8 +174,8 @@ test("HI-4 [I-REVEAL-IN-FINDER-SAFE]: resolveRevealInFinderCommand safely handle
   assert.deepEqual(linUri, { command: "xdg-open", args: ["/home/demo/sub"] });
 
   // Windows drive roots must open directly without broken /select,C:\
-  assert.deepEqual(resolveRevealInFinderCommand("C:\\", "windows"), { command: "explorer.exe", args: ["C:\\"] });
-  assert.deepEqual(resolveRevealInFinderCommand("D:/", "windows"), { command: "explorer.exe", args: ["D:\\"] });
+  assert.deepEqual(resolveRevealInFinderCommand("C:\\", "windows").args.at(-1), "Start-Process -FilePath 'C:\\'");
+  assert.deepEqual(resolveRevealInFinderCommand("D:/", "windows").args.at(-1), "Start-Process -FilePath 'D:\\'");
 
   // 400 randomized adversarial path trials
   const prefixes = ["/home/demo/My Docs", "/home/demo/个人/项目 2026", "/tmp/a'b\"c", "/tmp/$(id)/`uname`", "file:///home/demo/encoded%20dir"];
@@ -188,8 +188,8 @@ test("HI-4 [I-REVEAL-IN-FINDER-SAFE]: resolveRevealInFinderCommand safely handle
     assert.ok(!mac.args[1].startsWith("-"), `round ${i}: macOS open -R arg must never start with '-'`);
 
     const win = resolveRevealInFinderCommand(raw, "windows");
-    assert.ok(win && win.command === "explorer.exe" && win.args.length === 1);
-    assert.ok(!win.args[0].includes("file://"));
+    assert.ok(win && win.command === "powershell.exe" && win.args.length === 4);
+    assert.ok(!win.args[3].includes("file://"));
 
     const lin = resolveRevealInFinderCommand(raw, "linux");
     assert.ok(lin && lin.command === "xdg-open" && lin.args[0].startsWith("/"));

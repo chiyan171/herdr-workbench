@@ -7,7 +7,7 @@ import { readFile } from "fs/promises";
 import { findNodeBin } from "./platform-runtime.js";
 import { agentsFor } from "./pr-agent.js";
 
-const WHAT = "检查失败、有新评论、出现冲突、合并或关闭时，自动告诉你选的 Agent。关掉窗口也有效。\n公开仓库里，只有有写权限的人的评论会叫醒它，其他人的只告诉它有几条。";
+const what = (provider) => `检查失败、有新评论、出现冲突、合并或关闭时，自动告诉你选的 Agent。关掉窗口也有效。\n公开仓库里，只有${provider === "gitlab" ? "有写权限的人" : "协作者和组织成员"}的评论会叫醒它，其他人的只告诉它有几条。`;
 const dir = () => `${appHome()}/data/scheduler/watches`;
 const idOf = (provider, repo, number) => encodeURIComponent(`${provider}:${repo.toLowerCase()}:${number}`); // as the scheduler names it
 const clock = (ms) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
@@ -80,7 +80,7 @@ export function prWatch(panel, ctx, it, repo, t, cx) {
   return v_flex().gap(4).text_size(11)
     .child(h_flex().gap(6).items_center().flex_wrap()
       .child(h_flex().id("fg-w-switch").h(23).px(8).gap(5).flex_none().items_center().rounded(5).bg(t.raised).cursor_pointer().text_color(on ? t.ansi2 : t.foreground).when(Boolean(me.busy), (e) => e.opacity(0.5)).hover((s) => s.bg(t.hover))
-        .tooltip(WHAT).on_click(act(on ? () => scheduler("unwatch", id) : choose))
+        .tooltip(what(it.provider)).on_click(act(on ? () => scheduler("unwatch", id) : choose))
         .child(div().w(6).h(6).rounded(3).bg(on ? t.ansi2 : t.dim))
         .child(me.busy ? "请稍候…" : on ? `盯着这个 ${kind}: 开` : `盯着这个 ${kind}: 关`))
       .when(on, (e) => e

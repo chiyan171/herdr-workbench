@@ -6,7 +6,7 @@
 // `expect`: what must still be true when it runs (below). A request is one of:
 //   { op: "fetch" }                              every remote, pruning branches gone from them
 //   { op: "pull" }                               the current branch, fast-forward only
-//   { op: "push", branch, remote, remoteBranch?, track }   never forced; track: also set the
+//   { op: "push", branch, remote, remoteBranch?, track, told? }   never forced, and asks before it goes to another branch; track: also set the
 //                                                upstream; remoteBranch: when its name differs
 //   { op: "forward", branch, remote, remoteBranch }  a branch that is not the current one, up to
 //                                                its remote's: git refuses unless it is a fast-forward
@@ -38,7 +38,7 @@
 
 import { exec, shared, setShared, home, window as app } from "herdr";
 import { readdir } from "fs/promises";
-import { READ, parseStatus, parseWorktrees } from "./git.js";
+import { isOwnPlace, READ, parseStatus, parseWorktrees } from "./git.js";
 import { guard, probe } from "./git-guard.js";
 import { fileExists, isWinPlatform, normSlash, pathParent } from "./platform-runtime.js";
 import { goneLoss, losesMore, lossCount, worktreeLoss } from "./worktree-loss.js";
@@ -49,6 +49,7 @@ const KEY = "git-panel.request";
 const FRESH = 10000;
 // A push or a fetch waits for the network, and a commit for the repository's hooks.
 const LONG = 120000;
+const CHECKOUT = 600000; // a whole folder is written or deleted: cut off, half of it is left
 
 export function request(r) {
   setShared(KEY, { ...r, at: Date.now() });
@@ -158,7 +159,7 @@ async function unresolved(git, paths) {
   const named = paths?.length ? new Set(paths) : null, sides = await conflicts(git);
   const all = [...sides.keys()].filter((path) => !named || named.has(path)), clean = new Set();
   for (const batch of chunkPaths(all.filter((path) => sides.get(path).endsWith("23")))) {
-    const text = await git(["--literal-pathspecs", "grep", "-I", "-L", "-z", "-E", "-e", MARKS, "--", ...batch]);
+    const text = await git(["--literal-pathspecs", "grep", "--no-color", "-I", "-L", "-z", "-E", "-e", MARKS, "--", ...batch]);
     if (text.code > 1) throw new Error(complaint(text, "The files in conflict could not be read"));
     for (const path of text.stdout.split("\0")) clean.add(path);
   }
@@ -278,7 +279,12 @@ export async function perform(r) {
     switch (r.op) {
       case "fetch": return done(await net(["fetch", "--all", "--prune"]), "The fetch failed");
       case "pull": return done(await net(["pull", "--ff-only"]), "The pull failed");
-      case "push": return done(await net(["push", ...(r.track ? ["--set-upstream"] : []), r.remote, `refs/heads/${r.branch}:refs/heads/${r.remoteBranch ?? r.branch}`]), "The push failed");
+      case "push": {
+        const there = r.remoteBranch ?? r.branch;
+        if (!r.told && !isOwnPlace(r.branch, there)) return { error: `没有推送：${r.remote}/${there} 是别的分支`, confirm: { title: `推送到别的分支 ${there}？`,
+          detail: `${r.branch} 的提交会直接进入 ${r.remote}/${there}，用这个分支的人都会拿到。`, button: `推送到 ${there}`, request: { ...r, told: true } } };
+        return done(await net(["push", ...(r.track ? ["--set-upstream"] : []), r.remote, `refs/heads/${r.branch}:refs/heads/${there}`]), "The push failed");
+      }
       case "forward": return done(await net(["fetch", r.remote, `refs/heads/${r.remoteBranch}:refs/heads/${r.branch}`]), "It could not be fast-forwarded");
       case "switch": return done(await write(["switch", "--", r.branch]), "The branch could not be switched to");
       case "track": return done(await write(["switch", "--track", "--", r.name]), "The branch could not be switched to");
@@ -406,24 +412,26 @@ export async function perform(r) {
           args.push(target);
           if (r.ref) args.push(String(r.ref).trim());
         }
-        return done(await exec("git", args, { ...at, timeout: LONG }), "创建 Worktree 失败", `已创建 Worktree: ${target}`);
+        return done(await exec("git", args, { ...at, timeout: CHECKOUT }), "创建 Worktree 失败", `已创建 Worktree: ${target}`);
       }
       case "worktree-remove": {
         const target = String(r.path ?? "").trim();
         if (!target) return { error: "Worktree 路径不能为空" };
         const known = parseWorktrees((await git(["worktree", "list", "--porcelain"])).stdout).find((w) => w.path === target);
         const loss = known?.prunable ? await goneLoss([known], r.root, r.on) : await worktreeLoss(target, r.on);
-        if (loss.changes.length && !r.force) return { error: `没有移除：有 ${loss.changes.length} 项改动未提交。先提交，或用「强制移除」` };
+        const locked = known?.locked ? `已锁定${known.lockReason ? `（${known.lockReason}）` : ""}` : "";
+        const no = loss.changes.length ? `有 ${loss.changes.length} 项改动未提交。先提交，或用「强制移除」` : locked ? `${locked}。先解锁，或用「强制移除」` : loss.submodules ? "里面有子模块，Git 只肯强制移除。请用「强制移除」" : "";
+        if (no && !r.force) return { error: `没有移除：${no}` };
         if (!r.seen || losesMore(loss, r.seen)) {
           const n = lossCount(loss), what = r.force ? "强制移除" : "移除";
           return { error: "Removing it needs a yes", confirm: {
             title: `${what} Worktree “${target.slice(target.lastIndexOf("/") + 1)}”?`,
-            detail: `将删除目录 ${target} 及其 worktree 注册信息。${n ? `${r.seen ? "列表有变化，请再看一遍：" : ""}下面 ${n} 项会永久删除，不进废纸篓：` : "里面没有会丢失的内容。"}`,
+            detail: `将删除目录 ${target} 及其 worktree 注册信息。${locked ? `它${locked}，可能有人或程序还在用。` : ""}${n ? `${r.seen ? "列表有变化，请再看一遍：" : ""}下面 ${n} 项会永久删除，不进废纸篓：` : "里面没有会丢失的内容。"}`,
             loss: n ? loss : null, button: n ? `永久删除 ${n} 项并移除` : `${what} Worktree`, danger: true, request: { ...r, seen: loss },
           } };
         }
-        const args = ["worktree", "remove", ...(r.force ? ["--force"] : []), target];
-        return done(await exec("git", args, { ...at, timeout: LONG }), "移除 Worktree 失败", "已移除 Worktree");
+        const args = ["worktree", "remove", ...(r.force ? ["--force"] : []), ...(r.force && locked ? ["--force"] : []), target];
+        return done(await exec("git", args, { ...at, timeout: CHECKOUT }), "移除 Worktree 失败", "已移除 Worktree");
       }
       case "worktree-lock": {
         const target = String(r.path ?? "").trim();

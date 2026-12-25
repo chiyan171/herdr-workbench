@@ -141,6 +141,7 @@ test("an annotation goes to a running agent only, and nothing in it can end the 
   for (const terminal of ["t1", "t3", "t5", ""]) {
     assert.ok((await annotator("/submit", { terminal, globalNote: "touch pwned" })).error, `${terminal || "no terminal"}: says it did not send`);
   }
+  assert.match((await annotator("/submit", { terminal: "t1", globalNote: "touch pwned" })).error, /^终端 t1：没有发出：./, "and why");
   assert.deepEqual(sent(), []);
   const { record } = await annotator("/submit", {
     terminal: "t2", title: `Shop${ESCAPE}`, url: "http://shop.test/", globalNote: "第一行\n第二行",

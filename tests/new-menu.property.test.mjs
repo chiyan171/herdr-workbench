@@ -170,7 +170,7 @@ test("NM5: + menu uses non-colliding workbench-new-menu, eliminates Launch Profi
   assert.match(newMenuSrc, /New worktree \(\+ Agent\)/, "workbench-new-menu must keep New worktree (+ Agent) row");
   assert.match(newMenuSrc, /Open worktree/, "workbench-new-menu must keep Open worktree row");
 
-  const openNewMenuCall = tabsNamesSrc.match(/openOverlay\(\{\s*mod:\s*"workbench-new-menu"[^}]*\}\)/)?.[0] ?? "";
+  const openNewMenuCall = tabsNamesSrc.match(/openOverlay(?:AfterWebViewHide)?\(\{\s*mod:\s*"workbench-new-menu"[^}]*\}/)?.[0] ?? "";
   assert.ok(openNewMenuCall, "tabs-names must open non-colliding workbench-new-menu overlay");
   assert.doesNotMatch(openNewMenuCall, /height\s*:\s*512/, "tabs-names must not hard-lock workbench-new-menu popup height to 512px");
 });

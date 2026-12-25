@@ -11,7 +11,7 @@ const FAST = 2 * MIN;  // between two rounds while something changes; each quiet
 const SLOWEST = 3;     // doublings: 16 minutes
 const WATCHED = 1;     // while checks run, or a server did not answer: 4 minutes
 const GAP = 10000;     // before a branch that was never asked about is asked about alone
-const CI = { pass: ["✓", "检查通过", "ansi2"], fail: ["✕", "检查没有通过", "ansi1"], pending: ["●", "检查还在跑", "working"] };
+const CI = { pass: ["✓", "检查通过", "ansi2"], fail: ["✕", "检查没有通过", "ansi1"], part: ["!", "必需的检查通过，有的任务失败", "blocked"], pending: ["●", "检查还在跑", "working"] };
 const ENDED = { merged: ["已合并", "ansi5"], closed: ["已关闭", "dim"] };
 const machineOf = (g) => { try { return JSON.parse(g.repo)[0]; } catch { return null; } };
 const keyOf = (g) => `${g.repo}\0${g.branch}`;

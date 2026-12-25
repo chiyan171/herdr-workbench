@@ -9,6 +9,7 @@ import {
   deleteForgeProfile, extractForgeAttachments, filterForgeItems, filterForgeRepos,
   formatShortAge, maskForgeToken, normalizeForgeMarkdown, normalizeGithubPr, normalizeGitlabMr, resolveForgeRepoTarget,
   resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, resolveVerifiedRemoteEntry, shortRepoName,
+  hostTrouble,
   upsertForgeProfile,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
@@ -116,7 +117,7 @@ export class ForgeController {
     this.repoFilterInput = InputState.new({ placeholder: "搜索我的仓库…" });
     this.repoInput = InputState.new({ placeholder: provider === "gitlab" ? "自定义仓库（如 group/project 或 host/group/project）" : "自定义仓库（如 owner/repo）" });
     this.cfgName = InputState.new({ placeholder: provider === "gitlab" ? "配置名称（如 公司主账号 / 客户实例）" : "配置名称（如 个人账号 / 企业 GHE）" });
-    this.cfgHost = InputState.new({ placeholder: provider === "gitlab" ? "GitLab 域名（如 gitlab.com 或自建域名）" : "github.com（或 GHE 域名）" });
+    this.cfgHost = InputState.new({ placeholder: provider === "gitlab" ? "GitLab 域名（填了令牌又留空，就是 gitlab.com）" : "github.com（或 GHE 域名）" });
     this.cfgRepo = InputState.new({ placeholder: provider === "gitlab" ? "默认仓库（留空自动取 git remote）" : "默认仓库（留空自动取 git remote）" });
     this.cfgToken = InputState.new({ placeholder: provider === "gitlab" ? "可选：覆盖 GITLAB_TOKEN（留空用 glab 登录态）" : "可选：覆盖 GH_TOKEN（留空用 gh 登录态）" });
     this.cfgToken.set_masked?.(true);
@@ -401,6 +402,8 @@ export class ForgeController {
 
   saveConfig(ctx, cx) {
     if (this.busy) return;
+    const trouble = hostTrouble(this.cfgHost.value());
+    if (trouble) { this.testResult = { ok: false, detail: `没有保存。${trouble}` }; cx.notify(); return; }
     this.commitFormToLocalProfiles();
     const defHost = this.provider === "github" ? "github.com" : "";
     const activeId = this.cfgEditingId || this.cfgProfiles[0]?.id || "default";
@@ -1339,7 +1342,7 @@ export class ForgeController {
           .child(cfgField("配置名称（便于多 Token 快速区分，如 公司主账号 / 客户实例）", this.cfgName))
           .child(cfgField(isGl ? "GitLab 实例域名 (GITLAB_HOST)" : "GitHub 域名 (GH_HOST)", this.cfgHost))
           .child(cfgField(
-            isGl ? "个人访问令牌 GITLAB_TOKEN（默认脱敏掩码，仅保存在本机 0600 配置文件）" : "个人访问令牌 GH_TOKEN（默认脱敏掩码，仅保存在本机 0600 配置文件）",
+            isGl ? "个人访问令牌 GITLAB_TOKEN（只存在本机；在 SSH 机器上检出时，会临时交给那台机器用一次）" : "个人访问令牌 GH_TOKEN（只存在本机；在 SSH 机器上检出时，会临时交给那台机器用一次）",
             this.cfgToken,
             div().id(`fg-cfg-tok-vis-${this.provider}`).flex_none().px(5).py(2).rounded(4).text_size(10.5).text_color(t.muted).cursor_pointer()
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1554,10 +1557,10 @@ export class ForgeController {
                     this.comment.sent(commentKey, [text]);
                   }, cx, { reloadDetail: true });
                 }, { accent: true, noNotify: true }))
-                .child(actBtn(`fg-rev-ap-${it.key}`, "✓ Approve", (cx) => {
+                .child(actBtn(`fg-rev-ap-${it.key}`, `✓ Approve ${it.headSha?.slice(0, 7) ?? ""}`, (cx) => {
                   const text = this.commentInput.value();
                   this.runAction(ctx, "Approve", async () => {
-                    const left = await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
+                    const left = await forge.reviewItem(this.provider, it.number, { action: "approve", body: text, sha: it.headSha }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
                     if (left?.noteError) return { notice: { title: "已批准，但评论没有发出", body: `文字还在，可点「发表评论」重发。${left.noteError}`, level: "warning" } };
                     this.comment.sent(commentKey, [text]);
                   }, cx, { reloadList: true, reloadDetail: true });
@@ -1565,7 +1568,7 @@ export class ForgeController {
                 .when(!isGl, (x) => x.child(actBtn(`fg-rev-rc-${it.key}`, "Request Changes", (cx) => {
                   const text = this.commentInput.value() || "Please address the feedback.";
                   this.runAction(ctx, "Request Changes", async () => {
-                    await forge.reviewItem(this.provider, it.number, { action: "request-changes", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
+                    await forge.reviewItem(this.provider, it.number, { action: "request-changes", body: text, sha: it.headSha }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
                     this.comment.sent(commentKey, [text]);
                   }, cx, { reloadList: true, reloadDetail: true });
                 }, { danger: true }))))))

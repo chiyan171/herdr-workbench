@@ -20,7 +20,7 @@ import { mkdir, unlink, writeFile } from "fs/promises";
 import { draftState } from "./agent-draft.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
-import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, openExternalTarget } from "./platform-runtime.js";
+import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, openExternalTarget, psQuote } from "./platform-runtime.js";
 import {
   buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
 } from "./restart-ui.js";
@@ -1043,7 +1043,8 @@ export default class Pane extends View {
     if (!html?.path || html.on) return;
     const plat = app()?.platform || "macos";
     const [command, args] = plat === "windows"
-      ? ["explorer.exe", [`/select,${html.path.replace(/\//g, "\\")}`]]
+      // Not explorer.exe itself: it ends with 1 also when all went well.
+      ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Start-Process -FilePath 'explorer.exe' -ArgumentList ${psQuote(`/select,"${html.path.replace(/\//g, "\\")}"`)}`]]
       : plat === "linux"
         ? ["xdg-open", [html.path.replace(/\/+$/, "").slice(0, Math.max(1, html.path.replace(/\/+$/, "").lastIndexOf("/"))) || "/"]]
         : ["open", ["-R", html.path]];

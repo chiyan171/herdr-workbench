@@ -46,8 +46,7 @@ export default class PowerToolsSettings extends View {
     this.picker = null;
     this.installedCache = null;
     if (!checking()) {
-      if (this.overlay) enterOverlay(this.overlay, shared, setShared);
-      else setShared("herdr.modalOpen", true);
+      enterOverlay(this.overlay, shared, setShared);
       bindEscape("powertools-settings", keys(), cx);
       this.load(cx);
       if (this.section === "guide") this.setGuide("status", cx);
@@ -56,10 +55,7 @@ export default class PowerToolsSettings extends View {
 
   close() {
     if (this.unsaved()) keepDraft(DRAFTS, this.formDraft(), EN);
-    if (!checking()) {
-      if (this.overlay) leaveOverlay(this.overlay, shared, setShared);
-      else setShared("herdr.modalOpen", false);
-    }
+    if (!checking()) leaveOverlay(this.overlay, shared, setShared);
     this.bodyScroll?.release?.();
     this.timeout?.release?.();
   }

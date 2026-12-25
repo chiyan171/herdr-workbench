@@ -17,14 +17,17 @@ import {
 import { askHost } from "./host-files.js";
 import { openTunnel, tunnelTo } from "./port-tunnel.js";
 import { HOST_GAVE_UP, WIDTH_NAMES, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
-import { OPEN_OVERLAYS_KEY, hasActiveOverlay } from "./overlay-guard.js";
 import {
-  BACKDROP_MODES, commitBackdropFrame, computeAlignedBackdropBox,
-  resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
+  OPEN_OVERLAYS_KEY, OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, WEB_PANEL_LIVE_KEY,
+  ackOverlayPrep, clearWebPanelLive, hasActiveOverlay, isOverlayPrepPending,
+  modsBeside, prepAckIdForHost, setWebPanelLive,
+} from "./overlay-guard.js";
+import {
+  BACKDROP_MODES, computeAlignedBackdropBox, resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
 } from "./backdrop-core.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 8;
+const HOST_VERSION = 12;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -234,6 +237,14 @@ export default class WebViewer extends View {
         return;
       }
       this.scheduleSync(cx, false, { allowBind: Boolean(this._renderedOnce) });
+      if (this.opened && this.tabId && this.lastSyncSig.includes("|1|")
+        && !this.underOverlay()) {
+        const now = Date.now();
+        if (now - (this._webPanelLiveAt ?? 0) >= 5000) {
+          this._webPanelLiveAt = now;
+          setWebPanelLive("web-viewer", this.tabId, setShared, now);
+        }
+      }
       if (this._tickCount % (this.loading ? 3 : 20) === 0) this.syncStateTick(cx);
     });
 
@@ -307,6 +318,8 @@ export default class WebViewer extends View {
 
   async close(cx) {
     this.disposed = true;
+    this._webPanelLiveAt = 0;
+    clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
     if (this.tunnel) {
       const mine = tunnelTabs.get(this.tabId), t = tunnelTo(this.tunnel);
       tunnelTabs.delete(this.tabId);
@@ -362,13 +375,44 @@ export default class WebViewer extends View {
     });
   }
 
+  // Is a menu or a dialog over the page, or about to be? A window of ours beside it is not.
+  underOverlay(rect = this.rect) {
+    return hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), rect) || isOverlayPrepPending(shared(OVERLAY_PREP_KEY));
+  }
+
+  // Puts a picture of the page in its place. The page does not wait for it: a menu does, and half of it would open under the page.
+  async takePicture(job, cx) {
+    const mine = this.picture = {};
+    const bd = await askByFile("/backdrop", { tabId: this.tabId, action: "capture", format: job.backdropFormat }, cx);
+    if (this.picture !== mine) return;
+    if (!bd?.backdropRel || this.disposed) { this.picture = null; return; }
+    this.backdropRel = bd.backdropRel;
+    this.backdropRect = job.rect;
+    cx.notify();
+  }
+
+  // The host removes the file when it shows the page again.
+  forgetPicture() {
+    this.picture = null;
+    this.backdropRel = null;
+    this.backdropRect = null;
+  }
+
+  dropPicture(cx) {
+    this.forgetPicture();
+    askByFile("/backdrop", { tabId: this.tabId, action: "clear" }, cx);
+  }
+
   scheduleSync(cx, forceOpen = false, { allowBind = true } = {}) {
     if (this.disposed || checking() || (this.cut && !this.opened)) return;
     if (this.error === HOST_GAVE_UP && !forceOpen && !shared("web.daemon")) return;
     const { inActiveSpace, isActiveTab } = this.findOwnTab(allowBind);
     const rawRect = this.computeCurrentRect();
-    const rect = rawRect ? snapRectToBackingPixels(rawRect, this.backingScale || 2) : null;
-    const hiddenByOverlay = hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen"));
+    const rect = this.rect = rawRect ? snapRectToBackingPixels(rawRect, this.backingScale || 2) : null;
+    const prep = shared(OVERLAY_PREP_KEY);
+    const prepReqId = prepAckIdForHost(prep, "web-viewer", this.tabId);
+    const hiddenByOverlay = this.underOverlay(rect);
+    const beside = modsBeside(shared(OPEN_OVERLAYS_KEY), rect);
     const backdropMode = resolveBackdropMode(shared("web.overlayBackdropMode"));
     const backdropFormat = resolveBackdropFormat(shared("web.overlayBackdropFormat"));
     const visible = shouldShowLiveWebView({
@@ -389,8 +433,9 @@ export default class WebViewer extends View {
       disposed: this.disposed,
     });
     const keepBackdrop = Boolean(backdropMode !== BACKDROP_MODES.HIDE_ONLY && hiddenByOverlay && inActiveSpace && isActiveTab && this.backdropRel);
-    const sig = rectSignature(rect, visible, this.tabId, this.lastAppearance);
-    if (shouldSkipWebSync({
+    const sig = `${rectSignature(rect, visible, this.tabId, this.lastAppearance)}|${beside}`;
+    const needsPrepAck = Boolean(prepReqId && prepReqId !== this._lastAckedPrepReqId);
+    if (!needsPrepAck && shouldSkipWebSync({
       forceOpen,
       opened: this.opened,
       syncInFlight: this.syncInFlight,
@@ -398,7 +443,7 @@ export default class WebViewer extends View {
       sig,
       lastSyncSig: this.lastSyncSig,
     })) return;
-    this.pendingSync = { rect, visible, forceOpen: forceOpen || Boolean(this.pendingSync?.forceOpen), sig, captureBackdrop, keepBackdrop, backdropFormat };
+    this.pendingSync = { rect, visible, forceOpen: forceOpen || Boolean(this.pendingSync?.forceOpen), sig, captureBackdrop, keepBackdrop, backdropFormat, prepReqId, beside };
     if (this.syncInFlight) return;
     this.flushSync(cx);
   }
@@ -412,29 +457,10 @@ export default class WebViewer extends View {
       try {
         const ep = (!this.opened || job.forceOpen) ? "/open" : "/sync";
         if (ep === "/sync" && !job.visible) {
-          if (job.captureBackdrop) {
-            const bd = await daemonReq("POST", "/backdrop", { tabId: this.tabId, action: "capture", format: job.backdropFormat || "png" }, false, (ms) => cx.sleep(ms)).catch(() => null);
-            if (this.disposed || this.pendingSync?.visible) {
-              if (bd?.backdropRel) daemonReq("POST", "/backdrop", { tabId: this.tabId, action: "clear" }, false, (ms) => cx.sleep(ms)).catch(() => {});
-              return;
-            }
-            if (bd?.ok && bd.backdropRel) {
-              this.backdropRel = bd.backdropRel;
-              this.backdropRect = job.rect;
-              cx.notify();
-              await commitBackdropFrame(cx, (ms) => cx.sleep(ms));
-              if (this.disposed || this.pendingSync?.visible) {
-                this.backdropRel = null;
-                this.backdropRect = null;
-                daemonReq("POST", "/backdrop", { tabId: this.tabId, action: "clear" }, false, (ms) => cx.sleep(ms)).catch(() => {});
-                cx.notify();
-                return;
-              }
-            }
-          } else if (!job.keepBackdrop && this.backdropRel) {
-            this.backdropRel = null;
-            this.backdropRect = null;
-            daemonReq("POST", "/backdrop", { tabId: this.tabId, action: "clear" }, false, (ms) => cx.sleep(ms)).catch(() => {});
+          if (job.captureBackdrop && !this.picture) {
+            cx.spawn((cx) => this.takePicture(job, cx));
+          } else if (!job.keepBackdrop && !job.captureBackdrop && this.backdropRel) {
+            this.dropPicture(cx);
           }
         }
         const body = ep === "/open"
@@ -447,11 +473,12 @@ export default class WebViewer extends View {
             visible: job.visible,
             appearance: this.lastAppearance,
             force: Boolean(job.forceOpen),
+            beside: job.beside,
             agent: this.agent || undefined,
           }
           : {
             tabId: this.tabId,
-            ...(job.visible ? { activeTabId: this.tabId } : {}),
+            ...(job.visible ? { activeTabId: this.tabId, beside: job.beside } : {}),
             rect: job.rect || undefined,
             visible: job.visible,
             appearance: this.lastAppearance,
@@ -467,18 +494,27 @@ export default class WebViewer extends View {
         }
         this.opened = true;
         this.lastSyncSig = job.sig;
+        if (job.visible) {
+          this._webPanelLiveAt = Date.now();
+          setWebPanelLive("web-viewer", this.tabId, setShared, this._webPanelLiveAt);
+        } else {
+          this._webPanelLiveAt = 0;
+          clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
+          if (job.prepReqId && job.prepReqId !== this._lastAckedPrepReqId) {
+            this._lastAckedPrepReqId = job.prepReqId;
+            ackOverlayPrep(job.prepReqId, "web-viewer", setShared, true);
+          }
+        }
         if (!job.visible && this.pendingSync && !this.pendingSync.visible && !this.pendingSync.forceOpen && this.pendingSync.sig === job.sig) {
           this.pendingSync = null;
         }
         this.applyRemoteState(res);
-        if (job.visible && this.backdropRel) {
-          this.backdropRel = null;
-          this.backdropRect = null;
-          daemonReq("POST", "/backdrop", { tabId: this.tabId, action: "clear" }, false, (ms) => cx.sleep(ms)).catch(() => {});
-        }
+        // While something else is open over the page, as the palette of Herdr, the picture stays.
+        if (job.visible && res?.panelVisible !== false) this.forgetPicture();
       } catch (e) {
         this.error = String(e?.message ?? e);
         this.loading = false;
+        clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
       } finally {
         this.syncInFlight = false;
         cx.notify();
@@ -516,7 +552,7 @@ export default class WebViewer extends View {
       isActiveSpace: inActiveSpace,
       isActiveTab,
       windowVisible: app()?.visible !== false,
-      hasBlockingOverlay: hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen")),
+      hasBlockingOverlay: this.underOverlay(),
       hasValidRect: Boolean(this.computeCurrentRect()),
       disposed: this.disposed || this.cut,
     });
@@ -531,6 +567,7 @@ export default class WebViewer extends View {
           this.scheduleSync(cx, false);
           return;
         }
+        if (res?.panelVisible && !this.syncInFlight && this.lastSyncSig.includes("|1|")) this.forgetPicture();
         const prevLoading = this.loading, prevTitle = this.title, prevBack = this.canGoBack, prevFwd = this.canGoForward;
         this.applyRemoteState(res);
         if (prevLoading !== this.loading || prevTitle !== this.title || prevBack !== this.canGoBack || prevFwd !== this.canGoForward) {
@@ -540,6 +577,7 @@ export default class WebViewer extends View {
         // Daemon exited/restarted or heartbeat failed transiently: force re-sync on next tick
         if (!this.disposed && expectVisible) {
           this.lastSyncSig = "";
+          clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
         }
       }
     });
@@ -639,7 +677,7 @@ export default class WebViewer extends View {
     const t = theme();
     const wasRendered = Boolean(this._renderedOnce);
     this._renderedOnce = true;
-    const blockingOverlay = hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen"));
+    const blockingOverlay = this.underOverlay();
     if (!checking() && wasRendered && this._lastBlockingOverlay !== blockingOverlay) {
       this._lastBlockingOverlay = blockingOverlay;
       this.scheduleSync(cx, false);

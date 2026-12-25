@@ -12,6 +12,7 @@ import { isConfirmedShell } from "./agent-state.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 import { scrollLane } from "./scroll-lane.js";
+import { openOverlayAfterWebViewHide } from "./overlay-guard.js";
 import * as dock from "./dock-core.js";
 
 
@@ -201,13 +202,13 @@ export default class Tabs extends View {
     const lead = held[why.indexOf(said[0])];
     const tab = spaces().flatMap((s) => s.tabs ?? []).find((x) => x.id === dec.tabId) ?? { name: "" };
     const name = shared("names.hidden") === true ? alias.label(label(tab, lead), lead.program?.name) : label(tab, lead);
-    openOverlay({ mod: "spaces-sidebar", kind: "dialog", width: 440, height: 170 + 24 * said.length, props: { confirm: {
+    openOverlayAfterWebViewHide({ mod: "spaces-sidebar", kind: "dialog", width: 440, height: 170 + 24 * said.length, props: { confirm: {
       key: tabTools.SAFE_CLOSE_KEY, danger: true,
       title: `关闭${dec.kind === "pane" ? "窗格" : "标签页"}「${name}」？`,
       detail: `${said.map((k) => `${held.length > 1 ? `${why.filter((w) => w === k).length} 个 ` : ""}Agent ${CLOSE_WHY[k]}`).join("；")}。对话之后可从历史恢复。`,
       button: "关闭",
       request: { kind: dec.kind, tabId: dec.tabId, paneId: dec.paneId, force: true },
-    } } });
+    } } }, { cx, shared, setShared, openOverlay });
     return false;
   }
 
@@ -915,7 +916,7 @@ export default class Tabs extends View {
         })
         // names: the drop lands at the gap drawn (release()), not on the tab released over.
         .on_mouse_up("left", (_e, cx) => this.release(c, shown, cx))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu-names", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlayAfterWebViewHide({ mod: "menu-names", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }, { cx, shared, setShared, openOverlay }); })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
@@ -1032,7 +1033,7 @@ export default class Tabs extends View {
           .children(shown.map(item)))
         .when(shown.length > 0, el => el.child(scrollLane("tab-scroll", "horizontal", { top: 6 }))))
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
-        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "workbench-new-menu", kind: "popup", width: 250 }))))
+        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", (_e, cx) => openOverlayAfterWebViewHide({ mod: "workbench-new-menu", kind: "popup", width: 250 }, { cx, shared, setShared, openOverlay }))))
       .child(div().flex_1().min_w(compact ? 4 : 16))
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         // D1: workspace inspectors (Files, Git) stay at top-right as crisp pure icons;

@@ -1,91 +1,12 @@
 // The changes of one turn of an agent (git-diff/turns.mjs): taking a snapshot changes nothing of the person's, and a turn
 // that is taken back and put back again leaves the checkout byte for byte as it was. With real Git, in real folders.
+// What happens when it is stopped, or the person saves at the same time: turns-safe.property.test.mjs.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const ENGINE = path.join(ROOT, "overlay/mods/git-diff/turns.mjs");
-const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-turns-")));
-after(() => { execFileSync("chmod", ["-R", "u+rwX", tmp]); fs.rmSync(tmp, { recursive: true, force: true }); });
-const posix = { skip: process.platform === "win32" && "needs POSIX names and modes" };
-const env = { ...process.env, LC_ALL: "C", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" };
-
-const sha = (b) => createHash("sha1").update(b).digest("hex");
-const run = (root, args, input) => execFileSync("git", args, { cwd: root, env, input: input && Buffer.from(input), stdio: ["pipe", "pipe", "pipe"] }).toString("utf8").trim();
-
-let count = 0;
-function repo(files = {}, { commit = true, dir } = {}) {
-  const root = dir ?? path.join(tmp, `r${++count}`);
-  fs.mkdirSync(root, { recursive: true });
-  const r = {
-    root,
-    git: (...args) => run(root, args),
-    at: (name) => path.join(root, name),
-    put: (name, text, mode) => { fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true }); fs.writeFileSync(path.join(root, name), text); if (mode) fs.chmodSync(path.join(root, name), mode); },
-    text: (name) => { try { return fs.readFileSync(path.join(root, name), "utf8"); } catch { return null; } },
-    store: () => path.resolve(root, run(root, ["rev-parse", "--absolute-git-dir"]), "herdr-turns"),
-  };
-  if (!dir) r.git("init", "-q", "-b", "main");
-  for (const [name, text] of Object.entries(files)) r.put(name, text);
-  if (commit && !dir) { r.git("add", "-A"); r.git("commit", "-q", "--allow-empty", "-m", "base"); }
-  return r;
-}
-
-// Windows is played by a node that says it is on Windows.
-const AS_WINDOWS = `data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" });')}`;
-const tell = (command, data, { windows, more } = {}) => new Promise((resolve) => {
-  const child = spawn(process.execPath, [...(windows ? ["--import", AS_WINDOWS] : []), ENGINE, command, JSON.stringify(data)], { env: { ...env, ...more } });
-  let out = "", err = "";
-  child.stdout.on("data", (d) => { out += d; });
-  child.stderr.on("data", (d) => { err += d; });
-  child.on("close", () => { try { resolve(JSON.parse(out)); } catch { resolve({ error: `${out}${err}` }); } });
-});
-const ask = async (...a) => { const r = await tell(...a); assert.ok(!r.error, r.error); return r; };
-
-const begin = async (r, o = {}) => (await ask("start", { cwd: r.root, terminal: "t7", agent: "Claude Code", title: "a task", ...o.data }, o)).id;
-const finish = (r, id, o) => ask("end", { root: r.root, id }, o);
-const plan = (r, id, agents = [], o) => ask("plan", { root: r.root, id, agents }, o);
-const kept = async (r, o) => (await ask("list", { cwd: r.root }, o)).turns;
-async function takeBack(r, id, o) {
-  const p = await plan(r, id, [], o);
-  assert.deepEqual([p.refused, p.blocked], [null, []]);
-  return { ...await ask("back", { root: r.root, id, agents: [], sure: p.sure }, o), plan: p };
-}
-async function turn(r, work, o) {
-  const id = await begin(r, o);
-  await work();
-  return { id, ...await finish(r, id, o) };
-}
-
-// Every file of the checkout: its kind, who may read it and its bytes.
-function files(r) {
-  const out = {};
-  const walk = (dir) => {
-    for (const e of fs.readdirSync(Buffer.from(dir), { withFileTypes: true, encoding: "buffer" })) {
-      const full = Buffer.concat([Buffer.from(`${dir}/`), e.name]), key = full.toString("latin1").slice(r.root.length + 1);
-      if (key === ".git") continue;
-      if (e.isDirectory()) walk(full.toString());
-      else if (e.isSymbolicLink()) out[key] = `link ${fs.readlinkSync(full)}`;
-      else { const mode = fs.lstatSync(full).mode & 0o777; out[key] = `${mode.toString(8)} ${(mode & 0o400) ? sha(fs.readFileSync(full)) : "closed"}`; }
-    }
-  };
-  walk(r.root);
-  return out;
-}
-
-// What the person has in Git: the index byte for byte, HEAD, branches, stashes, the status, and every file in .git but the snapshots.
-function theirs(r) {
-  const dir = path.dirname(r.store()), all = {};
-  const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const full = path.join(d, e.name); if (e.name.startsWith("herdr-turns")) continue; if (e.isDirectory()) walk(full); else all[path.relative(dir, full)] = sha(fs.readFileSync(full)); } };
-  walk(dir);
-  return { all, status: run(r.root, ["--no-optional-locks", "status", "--porcelain=v2", "-z", "--ignored", "-uall", "--branch"]), stash: r.git("stash", "list"), refs: r.git("for-each-ref"), log: r.git("log", "--all", "--oneline") };
-}
+import { test } from "node:test";
+import { DAY, age, ahead, ask, begin, env, files, finish, kept, plan, posix, repo, run, sha, takeBack, tell, theirs, tmp, turn } from "./turns-repo.mjs";
 
 function random(seed) {
   let a = seed >>> 0;
@@ -175,7 +96,7 @@ async function round(seed, o = {}) {
 test("TU1: a snapshot changes nothing of the person's, and a turn taken back and put back leaves every byte as it was", { ...posix, timeout: 300000 }, async () => {
   const seeds = Array.from({ length: Number(process.env.TURN_ROUNDS) || 16 }, (_, i) => Number(process.env.TURN_SEED ?? 100) + i);
   await Promise.all([0, 1, 2].map(async (lane) => {
-    for (const seed of seeds.filter((_, i) => i % 3 === lane)) await round(seed).catch((e) => { e.message = `seed ${seed}: ${e.message}`; throw e; });
+    for (const seed of seeds.filter((_, i) => i % 3 === lane)) await round(seed).catch((e) => { throw new Error(`seed ${seed}: ${e.message}`, { cause: e }); });
   }));
 });
 
@@ -276,7 +197,7 @@ test("TU3: what was changed since stays, also in the same file. Where that is no
 
   // The list the person agreed to is no longer what would happen.
   const p = await plan(r, two.id);
-  r.put("b.txt", lines({ 5: "mine", 9: "and more" }));
+  r.put("a.txt", lines({ 9: "mine", 27: "second turn" }));
   const was = all(r);
   assert.ok((await ask("back", { root: r.root, id: two.id, agents: [], sure: p.sure })).again);
   same(r, was);
@@ -506,23 +427,36 @@ test("TU11: old turns go, by number and by age, and what only they had goes with
   for (let i = 0; i < 60; i++) own("update-ref", `refs/turns/${now - 60000 + i}-t1`, tip);
   own("update-ref", `refs/turns/${now - 8 * 86400000}-t1`, tip);
   await turn(r, () => r.put("a.txt", "newest\n"));
+  assert.equal((await kept(r)).length, 50);
+  await ask("trim", { root: r.root });
   const names = () => own("for-each-ref", "--format=%(refname:lstrip=2)", "refs/turns").split("\n").filter(Boolean);
   assert.equal(names().length, 50);
   assert.ok(!names().some((n) => Number(n.slice(0, 13)) < now - 7 * 86400000));
 
-  // A day later the objects that only the dropped ones had are deleted, but nothing of the last hour.
+  // The objects that only the dropped ones had are deleted, but nothing of the last hour. Then it is to be asked again in an hour. A turn that
+  // ends looks once an hour.
   const lost = own("hash-object", "-w", "--stdin"), old = new Date(now - 2 * 3600000), blob = (id) => path.join(r.store(), "objects", id.slice(0, 2), id.slice(2));
   const fresh = run(r.root, [`--git-dir=${r.store()}`, "hash-object", "-w", "--stdin"], "a snapshot under way");
   fs.utimesSync(blob(lost), old, old);
-  fs.utimesSync(path.join(r.store(), "pruned"), new Date(now - 90000000), new Date(now - 90000000));
-  await turn(r, () => r.put("a.txt", "newer\n"));
+  const { next: first } = await turn(r, () => r.put("a.txt", "new\n"));
+  assert.ok(fs.existsSync(blob(lost)) && first > Date.now() && first <= Date.now() + 3600000);
+  fs.utimesSync(path.join(r.store(), "old"), old, old);
+  const { next: soon } = await turn(r, () => r.put("a.txt", "newer\n"));
   assert.deepEqual([fs.existsSync(blob(lost)), fs.existsSync(blob(fresh))], [false, true]);
+  assert.ok(soon > Date.now() && soon <= Date.now() + 3600000);
 
   // Nobody works there any more: the last turns go by age, and the folder with them.
-  for (const n of names()) own("update-ref", "-d", `refs/turns/${n}`);
-  own("update-ref", `refs/turns/${now - 8 * 86400000}-t1`, tip);
-  assert.deepEqual(await kept(r), []);
-  assert.deepEqual(await ask("trim", { root: r.root }), { left: 0 });
+  for (const n of names().slice(1)) own("update-ref", "-d", `refs/turns/${n}`);
+  const week = { load: [ahead(7 * DAY + 1000)] };
+  assert.deepEqual(await kept(r, week), []);
+  const { left, next } = await ask("trim", { root: r.root }, week);
+  assert.deepEqual([left, Math.round((next - Date.now()) / DAY)], [1, 8], "a day later it goes from the disk");
+  // What was written within the hour can belong to a turn that begins just now. So the folder stays for one hour more.
+  own("update-ref", "-d", `refs/turns/${names()[0]}`);
+  const rest = await ask("trim", { root: r.root });
+  assert.ok(rest.left > 0 && rest.next > Date.now() && rest.next <= Date.now() + 3600000);
+  age(path.join(r.store(), "objects"), 2 * 3600000);
+  assert.equal((await ask("trim", { root: r.root })).left, 0);
   assert.ok(!fs.existsSync(r.store()));
 });
 
@@ -556,24 +490,30 @@ test("TU13: when it fails it says why, and the checkout is as it was", posix, as
   const r = repo({ "a.txt": "a\n", "dir/x": "x\n", "dir/y": "y\n" }), bin = path.join(tmp, "old-git");
   assert.deepEqual(await ask("start", { cwd: tmp, terminal: "t1" }), { none: true });
   assert.deepEqual(await ask("start", { cwd: r.at("no/such"), terminal: "t1" }), { none: true });
-  assert.ok((await tell("start", { cwd: r.root, terminal: "../../x" })).error, "a name that is no name of a ref");
   fs.chmodSync(r.at(".git"), 0o500);
   assert.match((await tell("start", { cwd: r.root, terminal: "t1" })).error, /EACCES/);
   fs.chmodSync(r.at(".git"), 0o755);
+  assert.ok((await tell("start", { cwd: r.root, terminal: "../../x" })).error, "a name that is no name of a ref");
 
   const t = await turn(r, () => { r.put("a.txt", "b\n"); r.put("dir/x", "turn\n"); fs.unlinkSync(r.at("dir/y")); });
-  // A Git that does not know `merge-tree --write-tree`.
+  // A Git that does not know `merge-tree --write-tree` is enough where nothing is to be merged.
   fs.mkdirSync(bin); const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nfor a; do [ "$a" = merge-tree ] && { echo usage >&2; exit 129; }; done\nexec '${real}' "$@"\n`, { mode: 0o755 });
-  assert.match((await tell("plan", { root: r.root, id: t.id, agents: [] }, { more: { PATH: `${bin}:${env.PATH}` } })).error, /Git 2\.40/);
+  const old = { more: { PATH: `${bin}:${env.PATH}` } };
+  assert.equal((await plan(r, t.id, [], old)).files.length, 3);
+  r.put("a.txt", "b\nmine\n");
+  assert.match((await tell("plan", { root: r.root, id: t.id, agents: [] }, old)).error, /Git 2\.40/);
+  r.put("a.txt", "b\n");
 
   // A folder that cannot be written: part of it is done, it says so, and putting it back makes the start again.
   const was = files(r), p = await plan(r, t.id);
   fs.chmodSync(r.at("dir"), 0o500);
   const b = await tell("back", { root: r.root, id: t.id, agents: [], sure: p.sure });
   fs.chmodSync(r.at("dir"), 0o755);
-  if (b.error) assert.deepEqual(files(r), was);
-  else { assert.match(b.partly, /dir\/x/); await takeBack(r, b.id); assert.deepEqual(files(r), was); }
+  assert.deepEqual([b.files, b.left], [1, [{ path: "dir/x", why: "没有权限" }, { path: "dir/y", why: "没有权限" }]]);
+  assert.deepEqual([r.text("a.txt"), r.text("dir/x"), r.text("dir/y")], ["a\n", "turn\n", null]);
+  await takeBack(r, b.id);
+  assert.deepEqual(files(r), was);
 });
 
 test("TU14: on Windows the same, with names and paths as they are there", { ...posix, timeout: 120000 }, async () => {

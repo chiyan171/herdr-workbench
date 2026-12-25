@@ -1,6 +1,6 @@
 # Herdr Workbench
 
-在 Herdr Desktop 中一站式完成**项目文档预览、HTML 实时渲染、跨 Agent 会话管理、Prompt 模板化、定时自动化、Git 差异审查与 Worktree 多 Agent 编排**。安装器将 31 个 Mod 与 `herdr-powertools` 布局无损装入现有桌面应用，现已全面支持 **macOS (Apple Silicon / Intel)** 与 **Windows 11 x64** 双端原生体验。
+在 Herdr Desktop 中一站式完成**项目文档与网页预览、跨 Agent 会话管理、Prompt 模板化、定时自动化、Git 差异审查与 Worktree 多 Agent 编排**。安装器将 31 个 Mod 与 `herdr-powertools` 布局无损装入现有桌面应用，现已全面支持 **macOS (Apple Silicon / Intel)** 与 **Windows 11 x64** 双端原生体验。
 
 [安装](#安装) · [模块图文导览](#模块图文导览) · [双端默认快捷键](#双端默认快捷键) · [升级与恢复](#升级与恢复) · [变更日志](CHANGELOG.md) · [版本下载](https://github.com/chiyan171/herdr-workbench/releases) · [三平台 CI](https://github.com/chiyan171/herdr-workbench/actions/workflows/ci.yml)
 
@@ -16,7 +16,7 @@
 
 ### Windows 11 x86_64（正式完整支持）
 
-无需安装 `sh.exe` 或 `bash.exe` 即可完整运行全部 31 个 Mod 与本地工作区（零 `sh` 文件树/检索/Git/Diff、原生 PowerShell 调度、Chrome/Edge HTML 实时预览、Fluent 窗控与原生快捷键自动映射）。可选安装便携版 `ripgrep`、`poppler`、`LibreOffice`、`gh` 以解锁 PDF/Office 高清逐页渲染与 PR 面板。
+无需安装 `sh.exe` 或 `bash.exe` 即可完整运行全部 31 个 Mod 与本地工作区（零 `sh` 文件树/检索/Git/Diff、原生 PowerShell 调度、Chrome/Edge HTML 画面预览、Fluent 窗控与原生快捷键自动映射）。可选安装便携版 `ripgrep`、`poppler`、`LibreOffice`、`gh` 以解锁 PDF/Office 高清逐页渲染与 PR 面板。
 
 ```powershell
 & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.ps1')))
@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 | :--- | :--- | :--- | :--- |
 | **安装 / 升级 / 回滚 / 卸载** | Bash (`install.sh`)，原子快照 | PowerShell 5.1/7 (`install.ps1`)，原子快照 | Bash (`install.sh`) |
 | **导航与窗口外观** | Codex 风格侧栏全局导航 + 纯图标右上角 | 同左 + 原生 Fluent 分隔线与红悬停窗控 | 同左 |
-| **文档与 HTML 预览** | DocView（Poppler + LibreOffice）、原生 `WKWebView` | DocView（Poppler + LibreOffice 提速模式 + 内置 OOXML）、Chrome/Edge CDP 实时预览 | 依赖 Poppler / LibreOffice |
+| **文档与 HTML 预览** | DocView（Poppler + LibreOffice）、原生 `WKWebView`（可操作的网页） | DocView（Poppler + LibreOffice 提速模式 + 内置 OOXML）、Chrome/Edge 后台生成整页画面 | 依赖 Poppler / LibreOffice |
 | **文件树、搜索、快速跳转** | `rg` + 原生脚本 | `rg` + 零 `sh` Node 引擎（支持中文路径、大小写重命名与回收站） | `rg` + POSIX 脚本 |
 | **会话、Prompt、定时调度** | Node.js + LaunchAgent | Node.js + 原生 PowerShell 调度 + `[::1]` 双栈防端口耗尽 | Node.js |
 | **Git、Diff、Worktree、SSH** | 完整支持 + 跨平台 SSH `--stdin` 流式传输 | 零 `sh` 本地 Git/Diff + 跨平台 SSH 目标环境自动判定 | 基础支持 |
@@ -81,18 +81,20 @@ flowchart LR
 
 - **44 种格式即点即看**：覆盖 PDF、Word/PPT、Excel/CSV、Markdown、HTML 与多格式图片，Docs 标签页自动按类型聚合项目文档。
 - **进入此目录与手动刷新**：本地与 SSH 任意子目录均可通过行尾 `进入 ›`、双击、右键 `进入此目录` 或 `⌘↓`（Windows/Linux `Ctrl+↓`）临时置顶为目录树根；`⌘↑` / `↑` 返回上级，`重置` 回到 Space 根目录。工具栏提供手动 `↻` 刷新，远端文件读取启用 SWR 缓存与条件树同步，SSH 大文件（>8 MB）完整流式传输。
-- **零 `sh` 原生加速**：Windows 11 下文件浏览、中文路径检索、大小写重命名与回收站恢复全程原生 Node 执行；PDF 与 Office 由 Poppler + LibreOffice 后台高 DPI 渲染并缓存复开，底部一键 **`Ask agent`** 直接让当前 Agent 解读文档。
+- **零 `sh` 原生加速**：Windows 11 下文件浏览、中文路径检索、大小写重命名与回收站恢复全程原生 Node 执行；PDF 与 Office 由 Poppler + LibreOffice 后台高 DPI 渲染并缓存复开，底部 **`Ask agent`** 可写一句问题，选一个运行中的 Agent 来解读文档。
 
 ![Files 与 DocView：高 DPI PDF 页面渲染、顶部快捷定位/外部打开工具栏与底部 Ask agent 按钮](docs/images/02-files-docview.png)
 
 ---
 
-### 3. HTML 实时渲染预览与网页标注（`file-editor` / `web-viewer` / `browser-annotator`）
+### 3. HTML 预览、内置浏览器与网页标注（`file-editor` / `web-viewer` / `browser-annotator`）
 
-- **所见即所得网页预览与离线 Mermaid**：macOS 走原生 `WKWebView`，Windows 11 走 Chrome/Edge Headless CDP 双栈守护进程（兼容高权限终端），打开本地 HTML 报告、原型页或文档即刻实时渲染。Markdown 内置离线 Mermaid 打包引擎，自动渲染明暗主题 2x 缓存图，支持源码切换与放大灯箱预览。
+- **所见即所得网页预览与离线 Mermaid**：macOS 用原生 `WKWebView` 打开可以操作的网页，支持登录弹窗、下载、页内查找、手机/平板宽度和深浅色，本地网页保存后自动刷新。Windows 与 Linux 由 Chrome/Edge 在后台生成整页画面，文件改动后自动更新；画面里不能点击或输入，需要操作时用 `Open HTML in Browser`。Markdown 内置离线 Mermaid 打包引擎，自动渲染明暗主题 2x 缓存图，支持源码切换与放大灯箱预览。
 - **可视化标注闭环**：配合 Browser Annotator 直接在页面框选问题区域、批注说明并生成结构化修复 Prompt 发给对应 Agent 终端；标注仅投递至运行中的 Agent，网页无法直接向普通 shell 注入命令。
+- **Agent 操作网页（仅 macOS）**：Agent 要先在标签页里得到你的允许，才能读取、截图、点击和填写。你一动手它就停下，按「交给 Agent」才继续；密码、验证码和网址里的密钥不会给它。
+- **Space 的端口**：右键 Space 可看到其中程序监听的端口，点一下即可打开；SSH 机器上的端口自动建隧道。
 
-![HTML 实时渲染预览：Windows 11 Chrome/Edge CDP 在 Herdr 内实时渲染交互式 HTML 架构概览页](docs/images/03-html-preview.png)
+![HTML 预览：Windows 11 上由 Chrome/Edge 生成的 HTML 架构概览页画面](docs/images/03-html-preview.png)
 
 ---
 
@@ -118,6 +120,7 @@ flowchart LR
 
 - **灵活调度策略**：支持工作日双时段、多时刻、固定间隔、一次性定时与标准 5 段 Cron；支持前置条件检查（precheck）、防并发重叠（skip/queue）与漏跑宽限窗口。
 - **双端原生后台执行**：Windows 11 原生驱动 PowerShell 与各类 Agent CLI，macOS 支持 LaunchAgent 开机常驻；右侧实时查看下 3 次触发时间、手动立即运行与历史执行结果日志。
+- **如实记录结果**：区分成功、失败、超时、等你确认、权限被拒与中断，出问题会通知你；新任务默认不跳过权限确认。
 
 ![定时任务：多任务列表、调度规则详情、下次触发预告、立即运行操作条与通过执行日志](docs/images/06-scheduler.png)
 
@@ -126,7 +129,9 @@ flowchart LR
 ### 7. Git 变更审查与语法高亮 Diff（`git-panel` / `git-diff`）
 
 - **零 `sh` 本地工作区审查**：左侧展示提交图谱与分支，右侧展示已暂存 / 未暂存变更与 AI 提交说明生成，支持逐文件与逐代码块（Hunk）暂存或撤销；支持仓库级提交信息持久化、手动 `↻` 刷新，以及 merge / rebase / cherry-pick 冲突在面板内收尾。
-- **语法高亮差异对比与 Forge 账号预设**：内置 Unified 与 Side-by-Side 两种视图，支持行内词级高亮、自动换行、快捷键 `J/K` 切文件与审阅标记，集成 GitHub PR（`gh`）与 GitLab MR（`glab`）命名账号预设、缓存复用及 HTTPS/SSH 本地仓库同步。
+- **语法高亮差异对比与 Forge 账号预设**：内置 Unified 与 Side-by-Side 两种视图，支持行内词级高亮、自动换行、快捷键 `J/K` 切文件与审阅标记，集成 GitHub PR（`gh`）与 GitLab MR（`glab`）命名账号预设、缓存复用及 HTTPS/SSH 本地仓库同步；账号可以固定到某个仓库或所有者。支持页内查找和忽略空白改动。
+- **逐行评审 PR / MR**：查看真实差异和讨论，评论先存草稿，再作为一次评审提交；可标记已看文件、只看上次之后的新提交、让 AI 代写标题和描述、检查通过后自动合并、重跑失败的检查，也可以盯着一个 PR，有变化时通知 Agent。
+- **每轮改动**：按轮次查看 Agent 改了哪些文件，并可撤回其中一轮，你之后的改动会保留，撤回后还能恢复。需要 Git 2.40 及以上，内容最多保留约 8 天。
 
 ![Git 面板与 Diff 对比：左侧提交历史图谱与分支、中间变更文件列表、右侧语法高亮红绿行级差异视图](docs/images/07-git-diff.png)
 
@@ -139,6 +144,8 @@ flowchart LR
   - **隔离 Worktree Space**：输入分支名或 PR/MR 编号一键创建独立 Worktree 并自动拉起指定 Agent，关闭或移除前列出会永久丢失的内容（未提交改动、`.env` 等被 Git 忽略的文件、不在任何分支上的提交），并检查锁与未合并分支。
   - **1-RTT Handoff、Prompt Queue 与一键 Compact**：一键采集终端上下文与 Git 摘要交接给已有或新开 Agent；终端忙碌或含未发送草稿时指令自动安全排队且不拼入草稿。窗格标题栏提供 Agent 专属 `Compact` 图标与右键预设菜单（macOS `⌘⌥K` / Windows `Alt+Shift+C`），按 Agent CLI 解析 `/compact` 或 `/compress`，忙碌自动插队至队首，严禁向普通 shell 发送。
   - **Agent Launch Profiles**：通过命令面板（`Ctrl+Shift+P` / `Cmd+Shift+P` → `Agent Launch Profiles`）管理自定义模型、CLI 参数与环境变量预设，自动按本机与远端 SSH 平台切换 PowerShell / POSIX 环境变量注入。
+  - **并行与额度**：同一任务可交给 2 到 4 个 Agent，各用独立 Worktree 并对比结果；队列里的指令可以等 Claude 或 Codex 额度恢复后再发送。
+  - **Agent 指南（默认关闭）**：开启后，Claude Code、Codex 和 OpenCode 会用 Herdr 找别的 Agent 帮忙、打开网页和文件、建定时任务。
 
 ![+ 新建菜单：无重复 Agent 入口、包含打开网页与 New worktree (+ Agent) 入口，弹窗紧贴内容](docs/images/08-new-menu.png)
 
@@ -172,6 +179,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | 查看安装计划 | `bash install.sh --dry-run` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun` |
 | 安装或升级 | `bash install.sh` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` |
+| 安装并开启 Agent 指南 | `bash install.sh --agent-guide` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -AgentGuide` |
 | 回滚至上次安装前 | `bash install.sh --rollback` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Rollback` |
 | 卸载（保留个人数据） | `bash install.sh --uninstall` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall` |
 
@@ -208,7 +216,7 @@ flowchart LR
 | **`libreoffice` (`soffice`)** + **`poppler` (`pdftoppm`)** | 推荐 | Office / PDF 高清逐页预览（DocView） |
 | **Chrome / Chromium / Brave / Edge**（任一） | 推荐 | HTML 快照与 Mermaid 图预览 |
 | **`gh` / `glab`** | 推荐 | GitHub PR / GitLab MR 工作台 |
-| **`terminal-browser`** | 可选 | 内置浏览器降级兜底（macOS 默认 `WKWebView`，Windows 默认 Chrome/Edge CDP，缺失自动降级系统浏览器） |
+| **`terminal-browser`** | 可选 | 内置浏览器降级兜底（macOS 默认 `WKWebView`，Windows 默认 Chrome/Edge 画面，缺失自动降级系统浏览器） |
 | **`sips` / `imagemagick`** | 可选 | `heic / avif / ico / tiff` 转码预览 |
 | **`hopback` (`hb`)** | 可选 | 跨 Agent 会话搜索与恢复兜底 |
 

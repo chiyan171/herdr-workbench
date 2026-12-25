@@ -294,7 +294,7 @@ test("LK7: resolveRevealInFinderCommand handles adversarial paths across platfor
     assert.equal(mac.args[1], raw, "macOS open -R must pass exact path via argv without shell interpolation");
 
     const win = resolveRevealInFinderCommand(raw, "windows");
-    assert.deepEqual(win, { command: "explorer.exe", args: [`/select,${raw.replace(/\//g, "\\")}`] });
+    assert.deepEqual([win.command, win.args.at(-1)], ["powershell.exe", `Start-Process -FilePath 'explorer.exe' -ArgumentList '/select,"${raw.replace(/\//g, "\\").replaceAll("'", "''")}"'`]);
 
     const lin = resolveRevealInFinderCommand(raw, "linux");
     const slash = trimmed.lastIndexOf("/");

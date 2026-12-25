@@ -10,7 +10,8 @@ export const DEFAULT_PROFILES = [
   { id: "opencode-default", name: "OpenCode", command: "opencode", args: [], env: {}, badge: "OpenCode", builtin: true },
 ];
 
-export function splitArgs(raw) {
+/** `win`: a backslash is part of a path there (C:\\tools, \\\\box\\share) and only keeps a quote from being one. */
+export function splitArgs(raw, win = /(^|[\s"'=])([A-Za-z]:\\|\\\\[\w.-]+\\)/.test(raw)) {
   const s = String(raw ?? "").trim();
   if (!s) return [];
   const out = [];
@@ -18,7 +19,7 @@ export function splitArgs(raw) {
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (esc) { cur += ch; esc = false; continue; }
-    if (ch === "\\" && quote !== "'") { esc = true; continue; }
+    if (ch === "\\" && quote !== "'" && (!win || /["']/.test(s[i + 1]))) { esc = true; continue; }
     if (quote) {
       if (ch === quote) quote = null;
       else cur += ch;
@@ -181,7 +182,8 @@ export function buildLaunchArgv(profile, { platform = "" } = {}) {
     if (platform === "windows" || platform === "win32") {
       const psQ = (s) => `'${String(s ?? "").replace(/['‘’‚‛]/g, "$&$&")}'`;
       const assigns = envEntries.map(([k, v]) => `$env:${k}=${psQ(v)}`);
-      const cmd = `& ${[norm.command, ...norm.args].map(psQ).join(" ")}`;
+      // Windows PowerShell hands a program its quotes without an escape, so half of the argument is lost.
+      const cmd = `& ${[psQ(norm.command), ...norm.args.map((a) => psQ(a.replace(/(\\*)"/g, '$1$1\\"')))].join(" ")}`;
       return ["powershell.exe", "-NoProfile", "-Command", `${assigns.join("; ")}; ${cmd}`];
     }
     return ["/usr/bin/env", ...envEntries.map(([k, v]) => `${k}=${v}`), norm.command, ...norm.args];

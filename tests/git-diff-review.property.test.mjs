@@ -228,6 +228,15 @@ test("GD9: a note made while whitespace is ignored finds its line in the diff th
   assert.equal(review.relocate({ ...without.get("old3"), line: 9 }, plain), null);
 });
 
+test("GD9b: a note on one of several equal lines stays on that one, or says that it lost its place", () => {
+  const lines = (...text) => review.anchors(diff.parse(`@@ -0,0 +1,${text.length} @@\n${text.map((l) => `+${l}\n`).join("")}`, true)), block = ["{", "r", "}"];
+  const note = JSON.parse(JSON.stringify(lines(...block, ...block).get("new5"))); // as the store keeps it
+  assert.equal(review.relocate(note, lines(...block, ...block))?.line, 5);
+  assert.equal(review.relocate(note, lines("a", "b", "c", ...block, ...block))?.line, 8, "the second one, also when the first is where it was");
+  assert.equal(review.relocate(note, lines(...block, ...block, ...block)), null);
+  assert.equal(review.relocate(note, lines(...block)), null, "it can be the one that went");
+});
+
 // The pane on the uncommitted changes of a repository, as the person sees it.
 async function uncommitted(root) {
   W.reset(); kept.clear(); W.programs = ["sh", "head"];

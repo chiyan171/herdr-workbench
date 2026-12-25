@@ -32,6 +32,7 @@ Preconditions:
 
 ## Gotchas
 
+- The person's own Git settings change nothing here: `git -C $D config diff.suppressBlankEmpty true` leaves empty lines and line numbers as they are.
 - With the screen locked, take each screenshot twice and read the second: the first can show the picture before.
 - Find looks through the lines shown. `W` shows the whole file, and the lines that did not change with it.
 - With Wrap off, a match far to the right is on the line in the middle but can be out of view.

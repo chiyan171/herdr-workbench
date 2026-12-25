@@ -14,21 +14,18 @@ export const BACKDROP_MODES = Object.freeze({
 });
 
 export const BACKDROP_FORMATS = Object.freeze({
+  TIFF: "tiff",
   PNG: "png",
   JPG: "jpg",
 });
-
-// Named commit wait for GPUI image() after cx.notify(), because gpui-kit.d.ts
-// currently exposes no on_load callback for image(path). Two 60Hz frames (~34ms)
-// gives the QuickJS render + image decode pass time to commit before orderOut.
-export const BACKDROP_COMMIT_WAIT_MS = 34;
 
 export function resolveBackdropMode(raw) {
   return raw === BACKDROP_MODES.HIDE_ONLY ? BACKDROP_MODES.HIDE_ONLY : BACKDROP_MODES.EXACT;
 }
 
+// TIFF is not packed: written in 7 ms where PNG takes 43 (2004 x 1358 pixels). Until it is there, the place of the page is empty.
 export function resolveBackdropFormat(raw) {
-  return raw === BACKDROP_FORMATS.JPG ? BACKDROP_FORMATS.JPG : BACKDROP_FORMATS.PNG;
+  return Object.values(BACKDROP_FORMATS).includes(raw) ? raw : BACKDROP_FORMATS.TIFF;
 }
 
 export function normalizeBackingScale(raw) {
@@ -77,11 +74,6 @@ export function computeAlignedBackdropBox(rect, exactBounds, uiZoom = 1) {
     width: rect.w / z,
     height: rect.h / z,
   };
-}
-
-export async function commitBackdropFrame(cx, sleepFn = null) {
-  const sleeper = typeof sleepFn === "function" ? sleepFn : (cx?.sleep ? (ms) => cx.sleep(ms) : null);
-  if (sleeper) await sleeper(BACKDROP_COMMIT_WAIT_MS);
 }
 
 export function createBackdropState() {

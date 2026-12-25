@@ -180,6 +180,7 @@ const inConflict = (r) => /^(UU|AA) src\/app\.js$/m.test(r.status());
 for (const state of Object.keys(start)) {
   test(`NLG1: a ${state} with a conflict is finished from the panel, and a file with conflict marks is never staged unasked`, async () => {
     const r = repo();
+    r.git("config", "color.grep", "always"); // colours in what is read would leave every file unresolved
     start[state](r);
     assert.ok(inConflict(r), r.status());
     const ask = (op, more = {}) => perform({ op, root: r.root, on: null, state, ...more });
@@ -280,6 +281,39 @@ test("NLG4: the + of a file in conflict asks in the panel's dialog, and its yes 
   assert.ok(inConflict(r));
   p.ask(asked.props.confirm.request, cx); await settle();
   assert.equal(inConflict(r), false);
+});
+
+test("NLG4b: a push goes to the branch's own place, and to another branch only when the person said so", async () => {
+  const r = repo(), bare = `${r.root}.git`, there = (name) => r.git("ls-remote", bare, `refs/heads/${name}`).out.split("\t")[0];
+  r.git("clone", "-q", "--bare", r.root, bare); r.git("remote", "add", "origin", bare);
+  for (const name of ["develop", "alice/own"]) r.git("push", "-q", bare, `main:refs/heads/${name}`);
+  r.git("fetch", "-q", "origin");
+  const was = there("develop"), work = (name, from) => { r.git("checkout", "-q", "-b", name, from); r.put(`${name}.txt`, "x\n"); r.git("add", "-A"); r.git("commit", "-qm", name); };
+
+  work("feat", "origin/develop");
+  let p = await panel(r.root);
+  p.push(cx); await settle();
+  assert.deepEqual([there("develop"), there("feat")], [was, ""], "nothing goes out before the answer");
+  let { confirm } = W.overlays.at(-1).props;
+  assert.match(confirm.title + confirm.detail, /推送到 origin\/feat[^]*origin\/develop 是别的分支，不会推到那里/);
+  p.ask(confirm.request, cx); await settle();
+  assert.deepEqual([there("develop"), there("feat")], [was, r.git("rev-parse", "HEAD").out]);
+  assert.equal(r.git("rev-parse", "--abbrev-ref", "feat@{upstream}").out, "origin/feat");
+
+  // Chosen by name in the branch's menu, and still said first.
+  work("next-try", "origin/develop");
+  p = await panel(r.root);
+  p.ask({ op: "push", branch: "next-try", remote: "origin", remoteBranch: "develop", track: false }, cx); await settle();
+  assert.equal(there("develop"), was);
+  ({ confirm } = W.overlays.at(-1).props);
+  assert.match(confirm.detail, /next-try 的提交会直接进入 origin\/develop/);
+  p.ask(confirm.request, cx); await settle();
+  assert.equal(there("develop"), r.git("rev-parse", "HEAD").out);
+
+  work("own", "origin/alice/own");
+  p = await panel(r.root); W.overlays = [];
+  p.push(cx); await settle();
+  assert.deepEqual([W.overlays, there("alice/own"), there("own")], [[], r.git("rev-parse", "HEAD").out, ""], "its own name with a prefix is no question");
 });
 
 test("NLG5: a hunk of a file that is not in conflict can be staged from the diff during a merge", async () => {
@@ -587,7 +621,7 @@ test("NLG10: a pull request goes to an agent, never into a shell, and the person
         assert.equal(W.notes.length, 1, what);
         if (to) { assert.match(W.typed[0][1], /#7 \(Fix \$\(touch pwned\)\)/); assert.match(W.notes[0].title, /成功/); continue; }
         assert.equal(W.notes[0].level, "error", what);
-        assert.match(W.notes[0].body, /没有发送.*请先.*(Agent|它)/, `${what}: says what to do`);
+        assert.match(W.notes[0].body, /没有发[送出].*请先.*(Agent|它)/, `${what}: says what to do`);
         assert.ok(W.notes[0].body.length <= 30, "the toast cuts it off after one line");
         assert.doesNotMatch(W.notes[0].body, /[{}]/, "in words");
       }
@@ -811,6 +845,55 @@ test("NLG12: a worktree with nothing to lose goes at one yes, one with uncommitt
   d = await panelMenu(r, w);
   await d.go();
   assert.doesNotMatch(r.git("worktree", "list").out, /-wt/, d.error());
+});
+
+test("NLG12b: a worktree with submodules or a lock goes when forced, after the person has read what is in them and why it is locked", async (t) => {
+  const lib = repo(), r = repo(), file = ["-c", "protocol.file.allow=always"], limits = [];
+  W.exec = (cmd, args, opts) => { if (args.includes("remove")) limits.push(opts.timeout); return W.run(cmd, args, opts); };
+  t.after(() => { W.exec = null; });
+  r.git(...file, "submodule", "add", "-q", lib.root, "my lib"); r.git("commit", "-qm", "a submodule");
+  const populated = () => { const w = worktree(r, "--detach"); assert.equal(w.git(...file, "submodule", "update", "-q", "--init").status, 0); return w; };
+  // Nothing to lose, but git wants to be forced.
+  let w = populated(), d = await cleanupDialog(r, w);
+  assert.match(d.says(), /没有会丢失的文件或提交[^]*里面有子模块，Git 只肯强制清理/);
+  assert.equal(d.can(), false, "not before the tick for it");
+  await d.tick(); await d.go();
+  assert.equal(w.there(), false, d.error());
+  w = populated(); d = await panelMenu(r, w);
+  assert.match(d.error(), /没有移除.*子模块.*强制移除/);
+  d = await panelMenu(r, w, "强制移除 Worktree (-f)…");
+  assert.match(d.says(), /没有会丢失的内容/);
+  await d.go();
+  assert.equal(w.there(), false, d.error());
+
+  // Work that is in a submodule only.
+  for (const open of [cleanupDialog, panelMenu]) {
+    w = populated();
+    const sub = (...args) => w.git("-C", path.join(w.at, "my lib"), "-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args);
+    w.put("my lib/src/app.js", "stashed\n"); sub("stash", "push", "-q", "-m", "put aside");
+    w.put("my lib/new.js"); sub("add", "."); sub("commit", "-qm", "not pushed yet"); w.put("my lib/untracked.js");
+    d = await open(r, w, "强制移除 Worktree (-f)…");
+    for (const name of ["not pushed yet", "On (no branch): put aside", "untracked.js"]) assert.ok(d.says().split("\n").includes(name), `${open.name} lists ${name}: ${d.says()}`);
+    if (d.tick) { assert.equal(d.can(), false); await d.tick(); }
+    await d.go();
+    assert.equal(w.there(), false, d.error());
+  }
+
+  // Locked: why, and gone with one yes.
+  for (const open of [cleanupDialog, panelMenu]) {
+    w = worktree(r, "--detach");
+    r.git("worktree", "lock", "--reason", "an agent works here (pid 1)", w.at);
+    if (open === panelMenu) {
+      d = await open(r, w);
+      assert.match(d.error(), /没有移除：已锁定（an agent works here \(pid 1\)）。先解锁/);
+    }
+    d = await open(r, w, "强制移除 Worktree (-f)…");
+    assert.match(d.says(), /已锁定.*an agent works here \(pid 1\).*可能有人或程序/);
+    if (d.tick) { assert.equal(d.can(), false); await d.tick(); }
+    await d.go();
+    assert.equal(w.there(), false, d.error());
+  }
+  assert.ok(limits.length >= 6 && limits.every((ms) => ms >= 600000), `cut off, git leaves half a folder: ${limits}`);
 });
 
 test("NLG13: commits that only a worktree without a branch has are named before it goes, also in the bulk cleanup", async () => {

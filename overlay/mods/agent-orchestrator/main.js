@@ -13,7 +13,7 @@ import {
   openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
-import { detectUnsentDraftHeuristic, draftState } from "./agent-draft.js";
+import { boxText, draftState } from "./agent-draft.js";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, isWholeProfilesStore, joinArgs, loadProfilesStore,
@@ -23,7 +23,7 @@ import {
   GONE_KEEP_DAYS, LIMIT_GRACE_MS, beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
   isLockActive, isWholeQueueStore, isReadyFor, limitReset, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
-  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused, setWait,
+  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, sentOf, setPaused, setWait,
   stopAtLimit, trackGoneTerminals,
 } from "./queue-core.js";
 import {
@@ -36,9 +36,10 @@ import {
   branchEnds, buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
   evaluateWorktreeCleanup, mainCheckout, parseWorktreeInspectOutput, slugifyBranch,
 } from "./worktree-core.js";
+import { sendToAgent } from "./send-to-agent.js";
 import { snapshot } from "./snapshot.js";
 import { limitKind, readLimits } from "./usage-limit.js";
-import { SH_WORKTREES, STEPS, WorktreeRuns, isWholeWorktreeStore, parseWorktrees, setupKey } from "./worktree-runs.js";
+import { SH_WORKTREES, STEPS, WorktreeRuns, herdr, isWholeWorktreeStore, parseWorktrees, setupKey } from "./worktree-runs.js";
 import { openTurns, TurnWatch } from "./turn-watch.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -171,32 +172,31 @@ function dialogSize(mode) {
 // waits for text the person starts meanwhile. 60s after their last key it types behind that text and sends both
 // (`draft_wait`). A send that is cut off before then is dropped by the core.
 const HC_SEND_TIMEOUT_MS = 55000;
-const UNSENT = { draft: "输入框里还有没发送的内容", unread: "没能读到它的屏幕", away: "终端里没有空闲的 Agent（已退出、正忙或在等确认）" };
-const unsent = (why) => ({ code: 1, stdout: "", stderr: `${UNSENT[why]}，没有发出`, held: true, away: why === "away" });
+const LATER = { draft: "发出或清空后会自动投递", unread: "读到后会自动投递", away: "Agent 就绪后会自动投递" };
 
-/** draftState(), but the grey text an agent puts into an empty box itself is no draft. */
-async function unsentText(addr, cx) {
-  const why = await draftState(hc, addr, (ms) => cx.sleep(ms));
-  if (why !== "draft") return why;
+/** What keeps a text out of the agent's box now: { why, said }, or null. The grey text an agent puts into an empty box itself is no draft. */
+async function inTheWay(addr, cx) {
+  const why = await draftState(hc, addr, (ms) => cx.sleep(ms), boxText);
+  if (!why) return null;
+  if (why === "unread") return { why, said: "没能读到它的屏幕" };
   const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
   const r = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/typed-screen.mjs`, (await findToolBin("hc", at)) || "hc", addr], { timeout: 12000 }).catch(() => null);
-  const sawBox = r?.code === 0 && /^\s*[›❯>]/m.test(r.stdout);
-  return sawBox && !detectUnsentDraftHeuristic("", r.stdout).hasDraft ? "" : why;
+  if (r?.code === 0 && boxText(r.stdout) === "") return null;
+  // What stands at the prompt of a shell or of python is no draft: nobody will send it.
+  const { kind, said } = await sendToAgent(MOD, addr, null, { states: "idle,done,working,blocked,error,none", ms: 10000 });
+  return kind === "status_mismatch" ? { why: "away", said } : { why, said: "输入框里还有没发送的内容" };
 }
 
 /** Tells apart two terminals that had the same address one after the other. */
 const madeAt = (addr) => (terminals() ?? []).find((t) => t.address === addr)?.created_ms;
 
+/** `held`: it was certainly not sent and can go out later. `away`: because no agent is there that could take it now. */
 async function hcSendClean(addr, text, cx, states = "idle,done,none") {
-  const made = madeAt(addr), why = await unsentText(addr, cx);
-  if (why) return unsent(why);
-  if (madeAt(addr) !== made) return unsent("away");
-  const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
-  const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", String(HC_SEND_TIMEOUT_MS), states, addr, text], { timeout: HC_SEND_TIMEOUT_MS + 10000 });
-  if (res.code === 0) return res;
-  if (res.stderr.includes("status_mismatch")) return unsent("away");
-  if (res.stderr.includes("agent_left")) return { ...res, stderr: "Agent 在发送时退出了，不确定它有没有收到，请先看它" };
-  return res.stderr.includes('"timeout"') ? { ...res, stderr: `${HC_SEND_TIMEOUT_MS / 1000} 秒内没有发完，已停下，请先看它`, cut: true } : res;
+  const made = madeAt(addr), first = await inTheWay(addr, cx);
+  if (first) return { code: 1, stdout: "", stderr: first.why === "away" ? first.said : `没有发出：${first.said}`, held: true, away: first.why === "away" };
+  if (madeAt(addr) !== made) return { code: 1, stdout: "", stderr: "没有发出：这个终端已经换了一个", held: true, away: true };
+  const { ok, stdout = "", kind, said = "" } = await sendToAgent(MOD, addr, text, { states, ms: HC_SEND_TIMEOUT_MS });
+  return { code: ok ? 0 : 1, stdout, stderr: said, held: kind === "status_mismatch" || kind === "held_up", away: kind === "status_mismatch" };
 }
 
 async function hcGetJson(addr) {
@@ -610,23 +610,29 @@ export default class AgentOrchestrator extends View {
     while (this.unsaved.has("queues")) await cx.sleep(1000);
   }
 
+  /** Says once why the queue waits. The dialog goes on saying it until something is sent. */
+  sayWaiting(addr, { why, said }) {
+    const entry = this.queueStore.byTerminal[addr], waiting = `${said}。${LATER[why]}`;
+    if (!entry || entry.waiting === waiting) return;
+    entry.waiting = waiting;
+    this.publishQueues();
+    notify({ title: `Prompt Queue 等待中 · ${addr}`, body: waiting, level: "info", timeout: 4000 });
+  }
+
   /** Sends the first item, or leaves it in the queue and says why while the person has unsent text in the agent's box. */
   sendNextItem(addr, cx) {
     this.looking.add(addr);
     cx.spawn(async (cx) => {
       try {
         const term = (terminals() ?? []).find((t) => t.address === addr);
-        const kind = limitKind(term), waits = waitsIn(this.queueStore.byTerminal[addr]), now = Date.now();
-        const [why, { stopped, windows }] = await Promise.all([unsentText(addr, cx), kind === "claude" || kind && waits.length ? readLimits(term).catch(() => ({})) : {}]);
+        const waits = waitsIn(this.queueStore.byTerminal[addr]), now = Date.now();
+        const [first, { stopped, windows }] = await Promise.all([inTheWay(addr, cx), limitKind(term) ? readLimits(term).catch(() => ({})) : {}]);
         if (windows && waits.length) await this.noteReset(waits, windows, now, cx); // the one before it may have run into the next limit
         const entry = this.queueStore.byTerminal[addr];
         if (!entry || this.offerWait(addr, term, stopped, cx)) return;
-        const waiting = why ? `${UNSENT[why]}，${why === "draft" ? "发出或清空" : "读到"}后会自动投递` : "";
-        if (waiting && waiting !== entry.waiting) notify({ title: `Prompt Queue 等待中 · ${addr}`, body: waiting, level: "info", timeout: 4000 });
-        entry.waiting = waiting;
-        this.publishQueues();
-        cx.notify();
-        if (why) {
+        if (first) {
+          this.sayWaiting(addr, first);
+          cx.notify();
           await cx.sleep(4000);
           return;
         }
@@ -640,6 +646,11 @@ export default class AgentOrchestrator extends View {
         this.looking.delete(addr);
       }
     });
+  }
+
+  tooLate(addr, ids) {
+    const sent = sentOf(this.queueStore, ids).length;
+    if (sent) notify({ title: `来不及删了，${ids.length > 1 ? `有 ${sent} 条` : "这一条"}已经发出`, body: addr, level: "warning" });
   }
 
   applyControllerOp(op, cx) {
@@ -667,14 +678,15 @@ export default class AgentOrchestrator extends View {
       if (setWait(this.queueStore, op.terminal, op.itemId, op.on)) qDirty = true;
       else if (op.on && !this.queueStore.byTerminal[op.terminal]?.items.some((x) => x.id === op.itemId)) notify({ title: "来不及等了，这一条已经发出或移走", body: op.terminal, level: "warning" });
     } else if (op.kind === "remove") {
-      if (removeItem(this.queueStore, op.terminal, op.itemId)) qDirty = true;
+      if (removeItem(this.queueStore, op.itemId)) qDirty = true;
+      this.tooLate(op.terminal, [op.itemId]);
     } else if (op.kind === "move") {
       if (moveItem(this.queueStore, op.terminal, op.itemId, op.delta)) qDirty = true;
     } else if (op.kind === "editing") {
       const entry = this.queueStore.byTerminal[op.terminal];
       if (entry) Object.assign(entry, { editing: op.itemId });
     } else if (op.kind === "edit") {
-      if (editItem(this.queueStore, op.terminal, op.itemId, op.text)) qDirty = true;
+      if (editItem(this.queueStore, op.itemId, op.text)) qDirty = true;
     } else if (op.kind === "send-now") {
       const item = claimItem(this.queueStore, op.terminal, op.itemId);
       if (item) this.deliverQueuedItem(op.terminal, item, cx, true);
@@ -684,9 +696,12 @@ export default class AgentOrchestrator extends View {
       if (moveQueue(this.queueStore, op.terminal, op.to)) qDirty = true;
     } else if (op.kind === "clear") {
       clearQueue(this.queueStore, op.terminal, op.ids);
+      this.tooLate(op.terminal, op.ids ?? []);
       qDirty = true;
     } else if (op.kind === "put-back") {
       putBackItems(this.queueStore, op.terminal, op.items, op.at, op.was);
+      const sent = sentOf(this.queueStore, op.items.map((x) => x.id)).length;
+      if (sent) notify({ title: `${sent} 条没有放回，它们已经发出`, body: op.terminal, level: "warning" });
       qDirty = true;
     } else if (op.kind === "pause") {
       setPaused(this.queueStore, op.terminal, op.paused);
@@ -944,21 +959,22 @@ export default class AgentOrchestrator extends View {
         if (meant && there.created_ms && there.created_ms !== meant) throw new Error("这个终端已经不是排队时的那个");
         // WITHOUT --force, so hc rejects a blocked agent and respects draft_wait.
         const isCompact = isCompactCommandText(item.text);
-        const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx, now ? "working,idle,done,error,none" : item.wait ? "idle,done,error,none" : undefined))
-          .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e), cut: true }));
-        // It was not sent and can wait. That also goes for one that was held up, because the person typed, and then cut off, if there is no new turn.
-        // Sent into a running turn it starts none, so there nobody can tell.
-        if (sendRes.held || st !== "working" && sendRes.cut && await hcGetJson(addr).then((r) => JSON.parse(r.stdout).turn === info?.turn).catch(() => false)) {
-          putBack(!sendRes.away ? sendRes.stderr : isCompact && st === "working" ? "要等这一轮结束才能压缩" : "Agent 已退出，或在等你确认");
+        const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx, now ? "working,idle,done,error,none" : item.wait ? "idle,done,error,none" : undefined));
+        if (sendRes.held) {
+          putBack(sendRes.stderr);
           // Herdr may call a terminal idle for good after its agent has quit. Ask again in 10 s, or as soon as the status changes.
           const entry = this.queueStore.byTerminal[addr];
-          if (sendRes.away && entry) Object.assign(entry, { idleSince: Date.now() + 10000, waiting: `${UNSENT.away}，它回来后会自动投递` });
+          if (sendRes.away && entry) entry.idleSince = Date.now() + 10000;
+          if (sendRes.away && !now) this.sayWaiting(addr, { why: "away", said: sendRes.stderr });
           return;
         }
         if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
+        const entry = this.queueStore.byTerminal[addr], dropped = entry?.inFlightItem?.dropped;
         finishInFlight(this.queueStore, addr, true);
+        if (entry) entry.waiting = "";
         if (isCompact) cx.spawn((cx) => this.reportCompact(addr, item.text, sendRes, cx));
-        notify({ title: now ? "已发送" : "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
+        if (dropped) this.tooLate(addr, [item.id]);
+        else notify({ title: now ? "已发送" : "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
       } catch (e) {
         finishInFlight(this.queueStore, addr, false, String(e?.message ?? e), item);
         notify({ title: "Prompt Queue 投递失败（已暂停）", body: `${addr}: ${String(e?.message ?? e)}`, level: "warning", timeout: 3000 });
@@ -1020,7 +1036,7 @@ export default class AgentOrchestrator extends View {
       id: this.editingProfileId === "__NEW__" ? "" : this.editingProfileId,
       name: this.inName.value(),
       command: this.inCmd.value(),
-      args: splitArgs(this.inArgs.value()),
+      args: splitArgs(this.inArgs.value(), isWinPlatform(app()?.platform) || undefined),
       env: parseEnvText(this.inEnv.value()),
     };
     const res = upsertProfile(this.profilesStore, raw);
@@ -1239,32 +1255,22 @@ export default class AgentOrchestrator extends View {
       const place = terminalPlace(this.selectedTerminal);
       const argv = buildLaunchArgv(prof, { platform: resolveTargetPlatform({ on: place.on, folder: place.folder, appPlatform: app()?.platform }) });
       if (!argv) return;
-      const before = new Set((terminals() ?? []).map((t) => String(t.address ?? t.id ?? "")));
       cx.write_to_clipboard(prompt);
-      run("tab.new", { ...(place.space && { space: place.space }), ...(place.folder && { folder: place.folder }), name: `Handoff · ${prof.name}`, argv });
       this.busy = true;
+      this.error = null;
       this.statusMsg = `正在启动 ${prof.name} 并排队投递上下文…`;
       cx.notify();
       cx.spawn(async (cx) => {
         try {
-          let created = null;
-          for (let i = 0; i < 20; i++) {
-            await cx.sleep(250);
-            created = (terminals() ?? []).find((t) => {
-              const a = String(t.address ?? t.id ?? "");
-              return a && !before.has(a) && t.state !== "exited";
-            });
-            if (created) break;
-          }
-          if (created) {
-            this.sendOp({ kind: "enqueue", terminal: String(created.address ?? created.id), text: prompt });
-            notify({ title: "已启动新 Agent 并入队 Handoff", body: `${prof.name} 就绪后自动投递（同时已复制剪贴板）`, level: "success", timeout: 2800 });
-          } else {
-            notify({ title: "已启动新 Agent", body: "上下文已复制到剪贴板，可直接粘贴", level: "info", timeout: 2600 });
-          }
+          const { terminal } = await herdr("tab.new", { ...(place.space && { space: place.space }), ...(place.folder && { folder: place.folder }), name: `Handoff · ${prof.name}`, argv });
+          this.sendOp({ kind: "enqueue", terminal, text: prompt });
+          notify({ title: "已启动新 Agent 并入队 Handoff", body: `${prof.name} 就绪后自动投递（同时已复制剪贴板）`, level: "success", timeout: 2800 });
           this.handedNote = note;
           if (this.overlayId) closeOverlay(this.overlayId);
+        } catch (e) {
+          this.error = `没有启动新 Agent：${e?.message ?? e}。上下文已复制到剪贴板`;
         } finally {
+          this.statusMsg = null;
           this.busy = false;
           cx.notify();
         }
@@ -1547,7 +1553,7 @@ export default class AgentOrchestrator extends View {
         // Not from the worktree: its folder is gone when the branch's turn comes. --git-dir also suits a bare repository.
         const { commonDir } = this.wtInspect;
         const git = (args, timeout) => exec("git", ["--no-optional-locks", `--git-dir=${commonDir}`, ...args], { cwd: commonDir, on, timeout });
-        const rm = await git(plan.gitWorktreeArgs, 20000);
+        const rm = await git(plan.gitWorktreeArgs, 600000); // cut off, it leaves half a folder
         if (rm.code !== 0) throw new Error((rm.stderr || rm.stdout || "git worktree remove failed").trim());
         this.sendOp({ kind: "worktree", act: "forget", path: this.wtInspect.top, on: on ?? null });
         const br = plan.gitBranchArgs && await git(plan.gitBranchArgs, 10000).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
@@ -1855,7 +1861,8 @@ export default class AgentOrchestrator extends View {
         .child(div().text_size(12).child(`分支: ${info.branch || "(detached)"} · ${info.isLinked ? "Linked Worktree" : "主仓库（禁止移除）"}`))
         .when(info.isLinked, (x) => x.child(div().text_size(11.5).text_color(lost ? t.ansi1 : t.ansi2)
           .child(lost ? `⚠ 清理会永久删除下面 ${lost} 项，不进废纸篓` : "✓ 工作区干净，没有会丢失的文件或提交")))
-        .when(info.locked, (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child("⚠ Worktree 处于 locked 状态")))
+        .when(info.locked, (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child(`⚠ 已锁定${info.lockReason ? `：${info.lockReason}` : ""}。可能有人或程序还在用它，确定不用了再强制清理`)))
+        .when(info.submodules, (x) => x.child(div().text_size(11.5).text_color(t.blocked).child("⚠ 里面有子模块，Git 只肯强制清理")))
         .when(Boolean(info.branch), (x) => x.child(div().text_size(11.5).text_color(info.merged && !own ? t.ansi2 : t.blocked)
           .child(own ? `⚠ 有 ${own} 个提交只在这个分支上，删除分支就会丢失` : info.merged ? "✓ 分支已合并至默认分支" : "⚠ 分支尚未合并至默认分支")))))
       .when(Boolean(info?.isLinked), (e) => e.child(h_flex().gap(8).flex_wrap()

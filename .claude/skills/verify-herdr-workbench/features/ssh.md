@@ -48,6 +48,7 @@ Preconditions:
 - With the screen locked the machine list is not refreshed, so a machine that is back can still say `asleep`, `connecting` or `unreachable`. Ask `node $V hc machine ls`.
 - The box shares this disk. To prove a change was made there and not here, cut the link first: nothing under `$Q` may change.
 - A machine added with `--via` gets a tunnel only when that command is `ssh`. `ssh` here would ask for a password in the tunnel's terminal: after 4 s the window shows it.
+- A tunnel says 已通 only when `ssh -v` says that the session has begun, not when something answers at the port here. An `ssh` that prints no `-v` line at all is believed after 3 s if the port answers.
 - The notice that a tunnel dropped waits until the window can be seen, so it does not come while the screen is locked.
 - Each `up` is a new computer to the box, so its spaces stay and the sidebar may say that several people share it.
 - The box still has `/usr/bin/python3`, but no `rg`.

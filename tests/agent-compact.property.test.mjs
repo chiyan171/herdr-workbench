@@ -404,7 +404,7 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
                   const timeoutMs = Number(args[2]);
                   if (timeoutMs >= opts.timeout) throw new Error("the exec ends before the send does");
                   if (timeoutMs < s.simulatedSendMs) {
-                    return { code: 1, stdout: "", stderr: '{"error":{"kind":"timeout"}}' };
+                    return { code: 1, stdout: "", stderr: '{"error":{"kind":"timeout","said":"55 秒内没有发完"}}' };
                   }
                   return { code: 0, stdout: '{"started":true,"status":"idle","turn":9}', stderr: "" };
                 }

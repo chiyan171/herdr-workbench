@@ -45,12 +45,47 @@ private func boldIn(_ field: NSTextField) -> String? {
   return found
 }
 
+/// Some words that are dragged in from another app, on a pasteboard of their own.
+private final class Drag: NSObject, NSDraggingInfo {
+  let board = NSPasteboard(name: NSPasteboard.Name("webview-probe-\(UUID().uuidString)")), at: NSPoint, over: NSWindow
+  init(_ text: String, at: NSPoint, over: NSWindow) {
+    (self.at, self.over) = (at, over)
+    super.init()
+    board.declareTypes([.string], owner: nil)
+    board.setString(text, forType: .string)
+  }
+  deinit { board.releaseGlobally() }
+  var draggingDestinationWindow: NSWindow? { over }
+  var draggingSourceOperationMask: NSDragOperation { .copy }
+  var draggingLocation: NSPoint { at }
+  var draggedImageLocation: NSPoint { at }
+  var draggedImage: NSImage? { nil }
+  var draggingPasteboard: NSPasteboard { board }
+  var draggingSource: Any? { nil }
+  var draggingSequenceNumber: Int { 1 }
+  func slideDraggedImage(to screenPoint: NSPoint) {}
+  var draggingFormation: NSDraggingFormation = .default
+  var animatesToDestination = false
+  var numberOfValidItemsForDrop = 1
+  func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?, classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any], using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+  var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+  func resetSpringLoading() {}
+}
+
+private func shutMenus() {
+  let method = class_getClassMethod(NSMenu.self, NSSelectorFromString("popUpContextMenu:withEvent:forView:"))!
+  method_setImplementation(method, imp_implementationWithBlock({ (_: AnyObject, _: NSMenu, _: NSEvent, _: NSView) in } as @convention(block) (AnyObject, NSMenu, NSEvent, NSView) -> Void))
+  let place: @convention(block) (NSMenu, NSMenuItem?, NSPoint, NSView?) -> Bool = { _, _, _, _ in false }
+  method_setImplementation(class_getInstanceMethod(NSMenu.self, NSSelectorFromString("popUpMenuPositioningItem:atLocation:inView:"))!, imp_implementationWithBlock(place))
+}
+
 private func run(_ ask: [String: Any], _ reply: @escaping (Any) -> Void) {
   if let list = ask["herdrs"] as? [[String: Any]] {
     herdrs = list.map { [kCGWindowNumber as String: $0["number"]!, kCGWindowLayer as String: 0, kCGWindowOwnerName as String: "Herdr", kCGWindowOwnerPID as String: Int32(truncating: $0["pid"] as! NSNumber), kCGWindowBounds as String: $0["bounds"]!] }
     reply(["ok": true])
     return
   }
+  if let seconds = ask["idle"] as? Double { AGENT_IDLE = seconds; reply(["ok": true]); return }
   if let pid = ask["home"] as? NSNumber { reply(["home": appHome(of: pid.int32Value) ?? ""]); return }
   let windows = NSApp.windows.filter { $0 is WebHostPanel }
   // "window" is part of the address of a page a site opened, none is the docked panel.
@@ -77,17 +112,63 @@ private func run(_ ask: [String: Any], _ reply: @escaping (Any) -> Void) {
     if !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
     reply(["ok": true])
   case "click":
-    let at = NSPoint(x: (ask["x"] as? NSNumber)?.doubleValue ?? 5, y: (ask["y"] as? NSNumber)?.doubleValue ?? 5)
-    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-      window.sendEvent(NSEvent.mouseEvent(with: kind, location: at, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
-    }
+    let at = NSPoint(x: (ask["x"] as? NSNumber)?.doubleValue ?? 5, y: (ask["y"] as? NSNumber)?.doubleValue ?? 5), right = ask["right"] as? Bool == true
+    let event = { (kind: NSEvent.EventType) in NSEvent.mouseEvent(with: kind, location: at, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: ask["count"] as? Int ?? 1, pressure: 1)! }
+    // The menu of a right press would wait for the person at this Mac: it does not open. A card's button waits for the end of a press, which has to be on its way already.
+    let button = window.contentView?.hitTest(at) is NSButton
+    if right { shutMenus() } else if button { NSApp.postEvent(event(.leftMouseUp), atStart: false) }
+    window.sendEvent(event(right ? .rightMouseDown : .leftMouseDown))
+    if !right && !button { window.sendEvent(event(.leftMouseUp)) }
     reply(["ok": true])
+  case "scroll":
+    let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -40, wheel2: 0, wheel3: 0)!
+    // It would have the place of the real mouse.
+    wheel.location = CGPoint(x: 200, y: (NSScreen.screens.first?.frame.height ?? 0) - 200)
+    window.sendEvent(NSEvent(cgEvent: wheel)!)
+    window.sendEvent(NSEvent.mouseEvent(with: .mouseMoved, location: NSPoint(x: 200, y: 200), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!)
+    reply(["ok": true])
+  case "insert":
+    // As dictation and the emoji panel do it: no event comes to the window.
+    let text = ask["text"] as? String ?? "", none = NSRange(location: NSNotFound, length: 0), to = web(window) as? NSTextInputClient
+    if ask["marked"] as? Bool == true { to?.setMarkedText(text, selectedRange: NSRange(location: text.count, length: 0), replacementRange: none) } else { to?.insertText(text, replacementRange: none) }
+    reply(["ok": true])
+  case "drop":
+    guard let page = web(window) else { reply(["error": "no page"]); return }
+    let drag = Drag(ask["text"] as? String ?? "", at: NSPoint(x: (ask["x"] as? NSNumber)?.doubleValue ?? 5, y: (ask["y"] as? NSNumber)?.doubleValue ?? 5), over: window)
+    _ = page.draggingEntered(drag)
+    // The page is asked first whether it takes this.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+      _ = page.draggingUpdated(drag)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+        reply(["took": page.prepareForDragOperation(drag) && page.performDragOperation(drag)])
+        // The page reads what was dropped a moment later.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { withExtendedLifetime(drag) {} }
+      }
+    }
   case "keyboard":
     hasKeys = ask["on"] as? Bool ?? true
     window.makeFirstResponder(web(window))
     NotificationCenter.default.post(name: hasKeys ? NSWindow.didBecomeKeyNotification : NSWindow.didResignKeyNotification, object: window)
     reply(["ok": true])
   case "choose": chosen = (ask["files"] as? [String] ?? []).map { URL(fileURLWithPath: $0) }; reply(["ok": true])
+  case "geometry":
+    window.contentView?.layoutSubtreeIfNeeded()
+    guard let card = views.compactMap({ $0 as? Card }).last, let root = window.contentView else { reply(["error": "no card"]); return }
+    let at = { (v: NSView) -> [Int] in let r = root.convert(v.bounds, from: v); return [r.minX, r.minY, r.width, r.height].map { Int($0.rounded()) } }
+    if ask["scroll"] as? Bool == true { card.buttons.last?.scrollToVisible(card.buttons.last!.bounds.insetBy(dx: 0, dy: -12)) }
+    reply(["root": at(root), "card": at(card), "buttons": card.buttons.map(at), "seen": card.buttons.allSatisfy { root.bounds.contains(root.convert($0.bounds, from: $0)) }])
+  case "colors":
+    // How many colours a part of a picture has, in the pixels of the page: over a field that is covered it is one.
+    guard let rep = (try? Data(contentsOf: URL(fileURLWithPath: ask["file"] as? String ?? ""))).flatMap(NSBitmapImageRep.init(data:)), let at = ask["at"] as? [Double], let page = web(window) else { reply(["error": "no picture"]); return }
+    let scale = Double(rep.pixelsWide) / page.bounds.width
+    var found: [String] = []
+    for x in Int(at[0] * scale)..<Int((at[0] + at[2]) * scale) {
+      for y in Int(at[1] * scale)..<Int((at[1] + at[3]) * scale) {
+        let color = rep.colorAt(x: x, y: y).map { "\($0.redComponent) \($0.greenComponent) \($0.blueComponent)" } ?? "none"
+        if !found.contains(color) { found.append(color) }
+      }
+    }
+    reply(["colors": found.count, "first": found.first ?? ""])
   case "shut": window.performClose(nil); reply(["ok": true])
   case "js":
     // For WebKit a script of the app is an act of the person.
@@ -114,6 +195,7 @@ private func answerChooser() {
   put(NSOpenPanel.self, "URLs", urls)
   let key: @convention(block) (NSWindow) -> Bool = { $0 is WebHostPanel && hasKeys && !$0.styleMask.contains(.titled) }
   put(NSWindow.self, "isKeyWindow", key)
+  put(WebHostPanel.self, "canBecomeKeyWindow", { _ in false } as @convention(block) (NSWindow) -> Bool)
   put(NSApplication.self, "activateIgnoringOtherApps:", still)
 }
 

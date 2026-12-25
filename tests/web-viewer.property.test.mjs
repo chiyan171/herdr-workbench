@@ -361,8 +361,9 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "resolveOwnPane",
     "shouldCaptureOverlayBackdrop", "shouldResyncFromDaemonState", "shouldRetryWebViewDaemonError", "shouldShowLiveWebView", "shouldSkipWebSync", "webTabLabel",
     "HOST_GAVE_UP", "WIDTH_NAMES", "countHostStart", "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
-    "OPEN_OVERLAYS_KEY", "hasActiveOverlay",
-    "BACKDROP_MODES", "commitBackdropFrame", "computeAlignedBackdropBox", "resolveBackdropFormat", "resolveBackdropMode", "snapRectToBackingPixels",
+    "OPEN_OVERLAYS_KEY", "OVERLAY_PREP_ACK_KEY", "OVERLAY_PREP_KEY", "WEB_PANEL_LIVE_KEY",
+    "ackOverlayPrep", "clearWebPanelLive", "hasActiveOverlay", "isOverlayPrepPending", "modsBeside", "prepAckIdForHost", "setWebPanelLive",
+    "BACKDROP_MODES", "computeAlignedBackdropBox", "resolveBackdropFormat", "resolveBackdropMode", "snapRectToBackingPixels",
     transformed,
   );
   let inRender = false;
@@ -380,8 +381,9 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane,
     coreMod.shouldCaptureOverlayBackdrop, coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.webTabLabel,
     routerMod.HOST_GAVE_UP, routerMod.WIDTH_NAMES, routerMod.countHostStart, routerMod.resolveExternalOpenCommand, routerMod.resolveRevealInFinderCommand, routerMod.revealInFinderLabel,
-    overlayMod.OPEN_OVERLAYS_KEY, overlayMod.hasActiveOverlay,
-    backdropMod.BACKDROP_MODES, backdropMod.commitBackdropFrame, backdropMod.computeAlignedBackdropBox, backdropMod.resolveBackdropFormat, backdropMod.resolveBackdropMode, backdropMod.snapRectToBackingPixels,
+    overlayMod.OPEN_OVERLAYS_KEY, overlayMod.OVERLAY_PREP_ACK_KEY, overlayMod.OVERLAY_PREP_KEY, overlayMod.WEB_PANEL_LIVE_KEY,
+    overlayMod.ackOverlayPrep, overlayMod.clearWebPanelLive, overlayMod.hasActiveOverlay, overlayMod.isOverlayPrepPending, overlayMod.modsBeside, overlayMod.prepAckIdForHost, overlayMod.setWebPanelLive,
+    backdropMod.BACKDROP_MODES, backdropMod.computeAlignedBackdropBox, backdropMod.resolveBackdropFormat, backdropMod.resolveBackdropMode, backdropMod.snapRectToBackingPixels,
   );
   const prevWin = globalThis.window;
   globalThis.window = { viewport_size: () => ({ width: 1440, height: 900 }), appearance: () => "light" };

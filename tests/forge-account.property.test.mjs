@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -11,8 +12,9 @@ import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { accountEnv, readForgeConfig } from "../overlay/mods/git-panel/account-env.mjs";
-import { accountFor, accountHosts, accountOf, bindAccount, bindPlaces } from "../overlay/mods/git-panel/forge-account.js";
-import { buildForgeEnvPairs, deleteForgeProfile, detectRemotes, extractLocalForgeDefaults, normalizeForgeConfig, repoMatchesConfiguredHost, selectForgeProfile, upsertForgeProfile } from "../overlay/mods/git-panel/forge-core.js";
+import { accountFor, accountHosts, accountOf, bindAccount, bindPlaces, withFound } from "../overlay/mods/git-panel/forge-account.js";
+import { buildForgeEnvPairs, deleteForgeProfile, detectRemotes, extractLocalForgeDefaults, hostTrouble, normalizeForgeConfig, repoMatchesConfiguredHost, selectForgeProfile, tokenGoesTo, upsertForgeProfile } from "../overlay/mods/git-panel/forge-core.js";
+import { certificate } from "./tls.mjs";
 
 const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "forge-account-"))), at = (...p) => path.join(HOME, ...p);
 after(() => fs.rmSync(HOME, { recursive: true, force: true }));
@@ -287,21 +289,55 @@ test("FA8: on Windows no shell sees the account", async () => {
   } finally { W.home = HOME; }
 });
 
-test("FA9: an attachment is fetched as the account of its repository, and a server it is sent on to gets no token", { skip: NO_SH }, async (t) => {
-  const got = [], serve = async (name, answer) => {
-    const s = http.createServer((q, r) => { got.push([name, q.headers.authorization ?? q.headers["private-token"] ?? null]); answer(r); });
+test("FA9: an attachment is fetched as the account of its repository, and only that account's own server gets the token", { skip: NO_SH }, async (t) => {
+  const got = [], tls = certificate(at(".")), serve = async (name, secure, answer) => {
+    const said = (q, r) => { got.push([name, q.headers.authorization ?? null]); answer(r); }, s = secure ? https.createServer(tls, said) : http.createServer(said);
     await new Promise((r) => s.listen(0, "127.0.0.1", r));
     t.after(() => s.close());
     return s.address().port;
   };
-  const store = await serve("store", (r) => r.end("picture"));
-  const forge = await serve("forge", (r) => r.writeHead(302, { location: `http://localhost:${store}/x` }).end());
-  await cli.saveForgeConfig({ gitlab: { activeProfileId: "a", profiles: [{ id: "a", host: "127.0.0.1", token: "glpat-a" }, { id: "b", host: "127.0.0.1", token: "glpat-b" }], bindings: { "127.0.0.1/team": "b" } } });
-  const { localPath } = await cli.downloadForgeAttachment("gitlab", { url: `http://127.0.0.1:${forge}/x.png`, name: "x", ext: "png" }, { repo: "127.0.0.1/team/app" });
-  assert.equal(fs.readFileSync(localPath, "utf8"), "picture");
-  assert.deepEqual(got, [["forge", "Bearer glpat-b"], ["store", null]]);
+  fs.writeFileSync(at(".curlrc"), "insecure\n");
+  t.after(() => fs.rmSync(at(".curlrc")));
+  const store = await serve("store", true, (r) => r.end("picture"));
+  const forge = await serve("forge", true, (r) => r.writeHead(302, { location: `https://127.0.0.1:${store}/x` }).end());
+  const plain = await serve("plain", false, (r) => r.end("picture")), own = `127.0.0.1:${forge}`;
+  const accounts = (host) => ({ gitlab: { activeProfileId: "a", profiles: [{ id: "a", host, token: "glpat-a" }, { id: "b", host, token: "glpat-b" }], bindings: { [`${host}/team`]: "b" } } });
+  const fetched = async (url, name, host) => {
+    got.length = 0;
+    const { localPath } = await cli.downloadForgeAttachment("gitlab", { url, name, ext: "png" }, { repo: `${host}/team/app` });
+    assert.equal(fs.readFileSync(localPath, "utf8"), "picture");
+    return got.map((g) => [...g]);
+  };
+  await cli.saveForgeConfig(accounts(own));
+  assert.deepEqual(await fetched(`https://${own}/x.png`, "x", own), [["forge", "Bearer glpat-b"], ["store", null]], "not to the server it is sent on to, which is only another port");
+  assert.deepEqual(await fetched(`https://127.0.0.1:${store}/y.png`, "y", own), [["store", null]], "another port is another server");
+  assert.ok((await fetched(`https://127.0.0.1:x@127.0.0.1:${store}/z.png`, "z", own)).every(([, a]) => !/glpat/.test(a)), "the name of the server as a user name");
+  await cli.saveForgeConfig(accounts(`127.0.0.1:${plain}`));
+  assert.deepEqual(await fetched(`http://127.0.0.1:${plain}/p.png`, "p", `127.0.0.1:${plain}`), [["plain", null]], "not over plain http");
   assert.doesNotMatch(JSON.stringify(W.ran), /glpat-/);
   assert.deepEqual(left(), []);
+});
+
+test("FA9b: whose server an address is", () => {
+  for (const [provider, host, address, goes] of [
+    ["github", "", "https://github.com/user-attachments/assets/1", true], ["github", "github.com", "https://raw.githubusercontent.com/o/r/main/a.png", true], ["github", "GitHub.com", "https://api.github.com/x", true],
+    ["github", "ghe.corp", "https://ghe.corp/a.png", true], ["github", "ghe.corp", "https://raw.githubusercontent.com/o/r/main/a.png", false], ["github", "ghe.corp", "https://github.com/a", false], ["github", "ghe.corp", "https://api.github.com/a", false],
+    ["github", "ghe.corp", "http://ghe.corp/a.png", false], ["github", "ghe.corp", "https://ghe.corp:x@evil.test/a.png", false], ["github", "ghe.corp", "https://ghe.corp@evil.test/a.png", false], ["github", "ghe.corp", "https://me@ghe.corp/a.png", false],
+    ["github", "ghe.corp", "https://evil.test\\@ghe.corp/a.png", false], ["github", "ghe.corp", "https://ghe.corp.evil.test/a", false], ["github", "ghe.corp", "https://evil.test/ghe.corp", false], ["github", "ghe.corp", "https://ghe.corp:8443/a", false],
+    ["gitlab", "gitlab.corp:8443", "https://gitlab.corp:8443/a", true], ["gitlab", "gitlab.corp:8443", "https://gitlab.corp/a", false], ["gitlab", "gitlab.corp", "https://GITLAB.corp:443/a", true], ["gitlab", "", "https://gitlab.com/a", true],
+    ["gitlab", "", "https://github.com/a", false], ["gitlab", "gitlab.corp", "ssh://gitlab.corp/a", false], ["gitlab", "gitlab.corp", "", false], ["gitlab", "gitlab.corp", "/uploads/a", false],
+  ]) assert.equal(tokenGoesTo(address, provider, host), goes, `${host || provider}: ${address}`);
+});
+
+test("FA9c: a GitLab server is asked with the one header that is dropped when it sends the question on", { skip: NO_SH }, async () => {
+  const seen = [];
+  globalThis.fetch = async (url, { headers }) => { seen.push([new URL(url).origin, headers]); return Response.json([]); };
+  await cli.saveForgeConfig({ gitlab: { activeProfileId: "a", profiles: [{ id: "a", host: "gitlab.corp", token: "glpat-a" }] } });
+  await cli.listItems("gitlab", { cwd: HOME, repo: "gitlab.corp/o/r" });
+  await cli.listRepos("gitlab", { cwd: HOME });
+  await cli.readMe("gitlab", { cwd: HOME, repo: "gitlab.corp/o/r" });
+  assert.equal(seen.length, 3);
+  for (const one of seen) assert.deepEqual(one, ["https://gitlab.corp", { Authorization: "Bearer glpat-a" }]);
 });
 
 test("FA10: accounts that are being written are waited for, and are never taken for none", { skip: NO_SH }, async () => {
@@ -324,4 +360,65 @@ test("FA11: the server that glab knows goes to the active account only", async (
   assert.equal(accountEnv(config, "gitlab", "gitlab.work.test/g/p").GITLAB_TOKEN, "glpat-found");
   assert.equal(accountEnv(config, "gitlab", "gitlab.com/x/p").GITLAB_TOKEN, undefined);
   if (!NO_SH) assert.deepEqual((await cli.loadForgeConfig(true)).gitlab.profiles.map((p) => [p.host, p.token]), config.gitlab.profiles.map((p) => [p.host, p.token]), "the panel finds the same");
+});
+
+test("FA11b: a GitLab token saved without a server is for gitlab.com, and never for the server that glab knows", { skip: NO_SH }, async () => {
+  const found = { github: { host: "ghes.test", token: "" }, gitlab: { host: "gitlab.corp", token: "" } };
+  for (const [provider, home] of [["gitlab", "gitlab.com"], ["github", "github.com"]]) {
+    const raw = { [provider]: { activeProfileId: "a", profiles: [{ id: "a", host: "", token: "tok-a" }] } }, config = withFound(normalizeForgeConfig(raw), found)[provider];
+    assert.equal(accountFor(config, provider, `${found[provider].host}/o/r`).token, "", provider);
+    assert.equal(accountFor(config, provider, `${home}/o/r`).token, "tok-a", provider);
+  }
+  assert.equal(withFound(normalizeForgeConfig({}), found).gitlab.host, "gitlab.corp", "an account without a token is still that of glab");
+  await cli.testForgeConnection("gitlab", { host: "", token: "tok-a", proxy: "http://127.0.0.1:9" }, { cwd: HOME });
+  assert.deepEqual(lines("calls").map((c) => [c.token, c.host]), [["tok-a", "gitlab.com"]]);
+});
+
+test("FA11c: a GitLab under a path is not supported, and that is said", async () => {
+  for (const host of ["corp.com/gitlab", "https://corp.com/gitlab/", "corp.com:8443/gitlab"]) assert.match(hostTrouble(host), /不能带路径.*装在子路径下的 GitLab 还不支持/, host);
+  for (const host of ["", "gitlab.com", "https://corp.com/", "corp.com:8443", null]) assert.equal(hostTrouble(host), "", String(host));
+  const said = await cli.testForgeConnection("gitlab", { host: "https://corp.com/gitlab", token: "tok-a" }, { cwd: HOME });
+  assert.deepEqual([said.ok, /还不支持/.test(said.detail)], [false, true]);
+  W.answer = () => ({ code: 1, stdout: "", stderr: "GET https://corp.com/api/v4/projects/gitlab%2Fg%2Fp/merge_requests: 404 {message: 404 Project Not Found}" });
+  await assert.rejects(cli.runCli("gitlab", ["mr", "list"], { cwd: HOME, repo: "corp.com/gitlab/g/p" }), /如果 corp\.com 的 GitLab 装在子路径下，面板还不支持它/);
+  await assert.rejects(cli.runCli("gitlab", ["mr", "list"], { cwd: HOME, repo: "gitlab.com/a/g/p" }), (e) => !/子路径/.test(e.message));
+});
+
+test("FA12: a token of the surroundings goes to the server that is named with it, whoever asks", { skip: NO_SH }, async (t) => {
+  const clean = () => { for (const k of ["GITLAB_TOKEN", "GITLAB_HOST", "GH_ENTERPRISE_TOKEN", "GH_HOST"]) delete env[k]; };
+  t.after(clean);
+  const dir = path.join(APP, "data/git-panel/reviews"), job = at("job-loose");
+  fs.mkdirSync(dir, { recursive: true });
+  const ways = {
+    "pr-look.mjs": (provider, repo) => look({ provider, repo }),
+    "pr-look.mjs, for the agent": (provider, repo) => look({ op: "who", provider, repo }),
+    "review-cli.mjs": (provider, repo) => new Promise((done) => {
+      fs.writeFileSync(job, JSON.stringify({ op: "load", dir, id: "x", pr: { provider, repo, number: 1 }, bin: at("bin", provider === "gitlab" ? "glab" : "gh") }));
+      execFile(process.execPath, [fileURLToPath(new URL("git-panel/review-cli.mjs", MODS)), job], { env }, done);
+    }),
+    "the panel": (provider, repo) => cli.runCli(provider, ["api", "user"], { cwd: HOME, repo }),
+    "the panel, an account that is not saved": (provider, repo) => cli.runCli(provider, ["api", "user"], { cwd: HOME, cfg: { host: repo.split("/")[0], token: "" } }),
+  };
+  for (const [provider, own, more] of [["gitlab", "gitlab.corp", { GITLAB_TOKEN: "tok-loose", GITLAB_HOST: "https://gitlab.corp/" }], ["github", "ghe.corp", { GH_ENTERPRISE_TOKEN: "tok-loose", GH_HOST: "ghe.corp" }]]) {
+    clean(); Object.assign(env, more);
+    for (const [name, ask] of Object.entries(ways)) for (const [server, token] of [[own, "tok-loose"], ["other.test", null]]) {
+      fs.rmSync(at("calls"), { force: true });
+      await ask(provider, `${server}/o/r`);
+      const got = lines("calls");
+      assert.ok(got.length, name);
+      for (const c of got) assert.equal(c.token, token, `${name}: ${provider} on ${server}`);
+    }
+  }
+});
+
+test("FA13: on Windows a comment arrives as it was written, whoever is logged in", { skip: NO_SH }, async () => {
+  W.platform = "windows";
+  for (const body of ['Rename "foo" to "bar"', 'say "a b" twice', 'x " --repo "other/repo', "it's $env:PATH `n %PATH% \\", "two\nlines"]) {
+    fs.rmSync(at("calls"), { force: true });
+    await cli.commentItem("github", 7, body, { cwd: HOME, repo: "acme/app" });
+    const { args } = lines("calls")[0];
+    assert.equal(args[args.indexOf("--body") + 1], body);
+    assert.equal(args[args.indexOf("--repo") + 1], "acme/app");
+  }
+  assert.ok(!W.ran.some(([cmd]) => /powershell/i.test(cmd)));
 });
