@@ -39,6 +39,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **网页批注能直接发送**: The first note can be sent at once, an old one sent again is complete, goes out once and shows its result. Pages keep their content security policy, a slow picture is not taken twice, and only Herdr's own old helper is ended.
 - **网页不会突然重载**: A busy computer no longer makes a page load again and lose what you filled in, nor starts a second page host. A host that cannot start is tried five times, and then the tab says why.
 - **网页不再挡住弹窗**: A shown page or HTML preview gives way while Go to File, the command palette, the settings, a menu or any other dialog is open, and comes back after it. Before, it lay on top of them.
+- **排队的指令只发给认得出的 Agent**: With python, ssh, tmux or another program in front, a prompt could be typed into it and run as a command. It now waits in the queue, with the reason and what to do. For an agent on another computer, add the computer as a machine or start the agent with `ssh -t host claude`; add an unusual agent's command to Agent Launch Profiles.
+- **没发出的草稿不再被一起发走**: A draft that began with words such as "message" or "press" was taken for the grey hint of the input box and sent together with the queued prompt.
+- **很长的指令也能送到，且不会发两次**: A prompt too long for a command line goes another way. A send that cannot start is tried once and says why, and when it is not clear whether the agent got the text, the queue stops and asks.
+- **交接给新 Agent 时不会给错终端**: The text goes to the terminal that was opened for it, also when an SSH machine reconnects at that moment.
+- **带子模块或已锁定的 Worktree 能清理**: The dialog names what would be lost and why it is locked, and offers to force it. A big worktree is no longer left half deleted, and trying again after a broken setup first writes the missing files.
+- **Agent 不能自己打开「跳过权限」**: An odd way to write the option got a scheduled task past the check. Every field an agent sends is now checked.
+- **写错的时间不再让定时面板打不开**: Such times are refused with a reason. A bad task from before is marked in red and can be edited or deleted.
+- **首次运行失败的 Claude 任务能继续用**: The next run takes a new session instead of failing every time. Prompts that begin with `-` and Antigravity tasks run as well.
+- **一次性任务不会悄悄消失**: One that falls due while you try it runs afterwards, and a missed one is shown and announced once.
+- **定时任务不会送错 Agent 或串会话**: A prompt for a terminal goes only to the agent it was made for, and a change to the agent or the session during a run stays as you made it.
+- **时钟和磁盘出问题时定时任务能恢复**: A clock that was ahead no longer stops tasks and PR watches, a daily task runs once on the days the clocks change, and with a full disk the scheduler stays and says why nothing runs.
+- **Windows 上能运行用 npm 安装的命令行 Agent**: Scheduled tasks could not start them.
+- **异常退出后网页能恢复显示**: After a crash with a menu open, pages stayed hidden. A small window beside the page, such as that of a failed check, no longer hides it.
+- **连续两个确认框都会出现**: With a page shown, the second one was dropped and its tab stayed open. A menu opens where you clicked.
+- **SSH 终端里的本机地址不再打开到这台电脑**: `127.1` or an address with a name and a password opened here and could send the password to a program on this computer. A tunnel is called connected only when ssh says so.
+- **Windows 上打开链接不再误报失败**: A link opened in the browser was reported as not opened, or opened twice.
 - **两个 Herdr 窗口不再抢网页**: A page shows only over the window it belongs to, a request on Windows is not sent twice, and the old helper ends before the new one starts.
 - **更新后定时后台换成新版本**: The scheduler no longer runs the old code until the next restart. Uninstalling or rolling back ends it and its macOS login item; tasks and history stay.
 - **定时任务不会重复执行**: Without an answer a task is neither run nor created a second time. The panel waits for a scheduler that starts slowly, a task that finished while the computer slept is not reported as out of time, and `多时刻` can always be chosen.
