@@ -294,6 +294,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
   const coreMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
   const routerMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/link-router.js")}`);
   const overlayMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/overlay-guard.js")}`);
+  const panelMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/web-panel-guard.js")}`);
   const backdropMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/backdrop-core.js")}`);
   const transformed = mainSrc
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']gpui-kit["'];\s*$/m, "")
@@ -302,7 +303,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']fs\/promises["'];\s*$/m, "")
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']\.\/core\.js["'];\s*$/m, "")
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/link-router\.js["'];\s*$/m, "")
-    .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/overlay-guard\.js["'];\s*$/m, "")
+    .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/(?:overlay-guard|web-panel-guard)\.js["'];\s*$/gm, "")
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']\.\/backdrop-core\.js["'];\s*$/m, "")
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/port-tunnel\.js["'];\s*$/m, "") // tests/dev-servers has the tunnel
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/host-files\.js["'];\s*$/m, "const askHost = async () => null;") // tests/webview-asks has the files
@@ -351,8 +352,8 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane,
     coreMod.shouldCaptureOverlayBackdrop, coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.webTabLabel,
     routerMod.HOST_GAVE_UP, routerMod.WIDTH_NAMES, routerMod.countHostStart, routerMod.resolveExternalOpenCommand, routerMod.resolveRevealInFinderCommand, routerMod.revealInFinderLabel,
-    overlayMod.OPEN_OVERLAYS_KEY, overlayMod.OVERLAY_PREP_ACK_KEY, overlayMod.OVERLAY_PREP_KEY, overlayMod.WEB_PANEL_LIVE_KEY,
-    overlayMod.ackOverlayPrep, overlayMod.clearWebPanelLive, overlayMod.hasActiveOverlay, overlayMod.isOverlayPrepPending, overlayMod.modsBeside, overlayMod.prepAckIdForHost, overlayMod.setWebPanelLive,
+    overlayMod.OPEN_OVERLAYS_KEY, panelMod.OVERLAY_PREP_ACK_KEY, panelMod.OVERLAY_PREP_KEY, panelMod.WEB_PANEL_LIVE_KEY,
+    panelMod.ackOverlayPrep, panelMod.clearWebPanelLive, panelMod.hasActiveOverlay, panelMod.isOverlayPrepPending, panelMod.modsBeside, panelMod.prepAckIdForHost, panelMod.setWebPanelLive,
     backdropMod.BACKDROP_MODES, backdropMod.computeAlignedBackdropBox, backdropMod.resolveBackdropFormat, backdropMod.resolveBackdropMode, backdropMod.snapRectToBackingPixels,
   );
   const prevWin = globalThis.window;

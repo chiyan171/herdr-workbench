@@ -17,11 +17,19 @@ import {
 import { askHost } from "./host-files.js";
 import { openTunnel, tunnelTo } from "./port-tunnel.js";
 import { HOST_GAVE_UP, WIDTH_NAMES, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { OPEN_OVERLAYS_KEY } from "./overlay-guard.js";
 import {
-  OPEN_OVERLAYS_KEY, OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, WEB_PANEL_LIVE_KEY,
-  ackOverlayPrep, clearWebPanelLive, hasActiveOverlay, isOverlayPrepPending,
-  modsBeside, prepAckIdForHost, setWebPanelLive,
-} from "./overlay-guard.js";
+  OVERLAY_PREP_ACK_KEY,
+  OVERLAY_PREP_KEY,
+  WEB_PANEL_LIVE_KEY,
+  ackOverlayPrep,
+  clearWebPanelLive,
+  hasActiveOverlay,
+  isOverlayPrepPending,
+  modsBeside,
+  prepAckIdForHost,
+  setWebPanelLive,
+} from "./web-panel-guard.js";
 import {
   BACKDROP_MODES, computeAlignedBackdropBox, resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
 } from "./backdrop-core.js";

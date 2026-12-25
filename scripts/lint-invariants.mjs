@@ -1366,7 +1366,7 @@ export function checkPreHideOverlayGateInvariants(repoRoot) {
         file: rel,
         line: lineAt(src, rawMatches[0].index),
         rule: "LINT-OV-2",
-        msg: `Found ${rawMatches.length} raw openOverlay() call(s); route through openOverlayAfterWebViewHide(spec, { cx, shared, setShared, openOverlay }) from ./overlay-guard.js so NSPanel hides BEFORE the popup opens`,
+        msg: `Found ${rawMatches.length} raw openOverlay() call(s); route through openOverlayAfterWebViewHide(spec, { cx, shared, setShared, openOverlay }) from ./overlay-gate.js so NSPanel hides BEFORE the popup opens`,
       });
     }
     if (!src.includes("openOverlayAfterWebViewHide")) {
@@ -1374,7 +1374,7 @@ export function checkPreHideOverlayGateInvariants(repoRoot) {
         file: rel,
         line: 1,
         rule: "LINT-OV-2",
-        msg: "Must import and call openOverlayAfterWebViewHide() from ./overlay-guard.js (synced via scripts/sync-shared.mjs)",
+        msg: "Must import and call openOverlayAfterWebViewHide() from ./overlay-gate.js",
       });
     }
   }

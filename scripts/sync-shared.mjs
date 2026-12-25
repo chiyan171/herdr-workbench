@@ -245,6 +245,14 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "web-panel-guard.js",
+    source: "overlay/mods/web-viewer/web-panel-guard.js",
+    mirrors: [
+      "overlay/mods/file-editor/web-panel-guard.js",
+      "overlay/mods/tabs-names/web-panel-guard.js",
+    ],
+  },
+  {
     name: "backdrop-core.js",
     source: "overlay/mods/web-viewer/backdrop-core.js",
     mirrors: [

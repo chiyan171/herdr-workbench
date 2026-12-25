@@ -80,11 +80,19 @@ import { wvAction, wvAnnotate, wvBackdrop, wvClose, wvOpen, wvState, wvSync } fr
 import { autolinkMarkdown } from "./link-router.js";
 import { fileExists, isWinPlatform, openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
+import { OPEN_OVERLAYS_KEY, enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import {
-  OPEN_OVERLAYS_KEY, OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, WEB_PANEL_LIVE_KEY,
-  ackOverlayPrep, clearWebPanelLive, enterOverlay, hasActiveOverlay, isOverlayPrepPending,
-  leaveOverlay, modsBeside, prepAckIdForHost, setWebPanelLive,
-} from "./overlay-guard.js";
+  OVERLAY_PREP_ACK_KEY,
+  OVERLAY_PREP_KEY,
+  WEB_PANEL_LIVE_KEY,
+  ackOverlayPrep,
+  clearWebPanelLive,
+  hasActiveOverlay,
+  isOverlayPrepPending,
+  modsBeside,
+  prepAckIdForHost,
+  setWebPanelLive,
+} from "./web-panel-guard.js";
 import {
   BACKDROP_MODES, computeAlignedBackdropBox, resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
 } from "./backdrop-core.js";

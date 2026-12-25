@@ -436,7 +436,8 @@ test("the page gives way to whatever Herdr has open over it, and comes back", { 
 
 // The whole way, as it runs in Herdr: the click in the tab bar, the tab of the page, the host. There a fetch costs a mod 0.4 s.
 test("a menu opens within 60 ms over a page that has left, and the picture of the page follows", { skip, timeout: 60000 }, async (t) => {
-  const gate = await import("../overlay/mods/tabs-names/overlay-guard.js");
+  const gate = await import("../overlay/mods/tabs-names/overlay-gate.js");
+  const guard = await import("../overlay/mods/tabs-names/overlay-guard.js");
   const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js?menu");
   let over = [];
   const herdr = net.createServer((c) => { c.on("error", () => {}); c.on("data", () => c.write(`${JSON.stringify({ overlays: over })}\n`)); });
@@ -463,13 +464,13 @@ test("a menu opens within 60 ms over a page that has left, and the picture of th
   for (let i = 0; i < 5; i++) {
     const from = Date.now();
     let after, there;
-    gate.openOverlayAfterWebViewHide({ mod: "menu", kind: "popup" }, { cx, shared, setShared, openOverlay: () => { after = Date.now() - from; there = visible(); over = ["menu"]; gate.enterOverlay("o1", shared, setShared); } });
+    gate.openOverlayAfterWebViewHide({ mod: "menu", kind: "popup" }, { cx, shared, setShared, openOverlay: () => { after = Date.now() - from; there = visible(); over = ["menu"]; guard.enterOverlay("o1", shared, setShared); } });
     await until("the menu", () => after);
     assert.equal(await there, false, "not over the page");
     assert.ok(after < 60, `${after} ms`);
     await until("the picture", () => v.backdropRel, 2000);
     assert.equal(fs.readFileSync(path.join(tmp, v.backdropRel)).subarray(0, 2).toString("latin1"), "MM", "a picture that is not packed");
-    over = []; gate.leaveOverlay("o1", shared, setShared);
+    over = []; guard.leaveOverlay("o1", shared, setShared);
     await until("the picture to go", () => !v.backdropRel);
     assert.equal(await visible(), true, "only once the page is back");
     await sleep(50);

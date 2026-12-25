@@ -12,7 +12,7 @@ import { isConfirmedShell } from "./agent-state.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 import { scrollLane } from "./scroll-lane.js";
-import { openOverlayAfterWebViewHide } from "./overlay-guard.js";
+import { openOverlayAfterWebViewHide } from "./overlay-gate.js";
 import * as dock from "./dock-core.js";
 
 
