@@ -497,7 +497,7 @@ export function classifyForgeError(stderr, code, provider) {
 
 // Text that others wrote, as data: nothing in it can close the fence.
 function quoted(lines) {
-  const text = lines.join("\n");
+  const text = typeable(lines); // first: what it takes out can stand between two runs of backticks
   const fence = "`".repeat(Math.max(3, ...(text.match(/`+/g) ?? []).map((run) => run.length + 1)));
   return [`${fence}text`, text, fence];
 }

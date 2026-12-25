@@ -1,7 +1,11 @@
 // The end of a pull request: merged now, or by the server when it may, and taken back. See forge-harness.mjs for what is real here.
 import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
-import { posix, settle, W, world } from "./forge-harness.mjs";
+import { mulberry32 } from "./fuzz-rng.mjs";
+import { gitEnv, posix, ROOT, settle, W, world } from "./forge-harness.mjs";
 
 const { saveForgeConfig } = await import("../overlay/mods/git-panel/forge-cli.js");
 const both = (name, fn) => { for (const provider of ["github", "gitlab"]) test(`${provider}: ${name}`, posix, () => fn(provider)); };
@@ -316,4 +320,85 @@ both("all of it is done as the account fixed to the repository", async (provider
     assert.equal(w.read().pulls.length, 2);
     assert.deepEqual(w.read().log.filter((l) => l.token !== "tok-work").map((l) => l.name), []);
   } finally { await saveForgeConfig({}); }
+});
+
+// ---- pr-cli.mjs by itself, many at once: each case has a server of its own
+
+// The pull request 7 of `world`, copied. `set(state, git)`: what is there. run(op, more): what the program says.
+let made = 0;
+function alone(w, set) {
+  const dir = path.join(w.dir, `x${++made}`), bare = path.join(dir, "r.git"), file = path.join(dir, "state.json");
+  fs.mkdirSync(path.join(dir, "data/pr-review"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "data/forge-config.json"), "{}");
+  fs.cpSync(w.state.repos["o/r"].bare, bare, { recursive: true });
+  const git = (...args) => execFileSync("git", ["--git-dir", bare, ...args], { env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  // A commit on top of a branch, without a working tree.
+  const commit = (on, name, text, message) => {
+    const blob = execFileSync("git", ["--git-dir", bare, "hash-object", "-w", "--stdin"], { input: text, encoding: "utf8" }).trim(), index = { ...gitEnv, GIT_INDEX_FILE: path.join(dir, "index") }, run = (...args) => execFileSync("git", ["--git-dir", bare, ...args], { env: index, encoding: "utf8" }).trim();
+    run("read-tree", on); run("update-index", "--add", "--cacheinfo", `100644,${blob},${name}`);
+    return git("commit-tree", run("write-tree"), "-p", on, "-m", message);
+  };
+  const state = structuredClone(w.read());
+  Object.assign(state.repos["o/r"], { bare });
+  set(state, { git, commit });
+  fs.writeFileSync(file, JSON.stringify(state));
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  return { git, commit, read, change: (more) => fs.writeFileSync(file, JSON.stringify({ ...read(), ...more })), run: (op, more = {}) => new Promise((done) => {
+    const job = path.join(dir, `job-${op}.json`), provider = w.provider;
+    fs.writeFileSync(job, JSON.stringify({ op, dir: path.join(dir, "data/pr-review"), bin: path.join(W.home, "bin", provider === "gitlab" ? "glab" : "gh"), pr: { provider, repo: provider === "gitlab" ? "gitlab.com/o/r" : "o/r", number: 7 }, ...more }));
+    execFile(process.execPath, [path.join(ROOT, "overlay/mods/git-panel/pr-cli.mjs"), job], { env: { ...gitEnv, FORGE_STATE: file }, encoding: "utf8" }, (_e, stdout) => done(JSON.parse(stdout)));
+  }) };
+}
+const base = async (provider) => {
+  const w = await world(provider);
+  w.git("push", "-q", "origin", "feat");
+  w.change({ pulls: [{ repo: "o/r", number: 7, from: "o/r", branch: "feat", base: "main", title: "Two", body: "", draft: false, state: "open", author: "me", reviewers: [], checks: [] }] });
+  return w;
+};
+
+both("whatever the server does and whoever pushes, only the commit that was seen is merged, and merged is said only of what is merged", async (provider) => {
+  const w = await base(provider), gitlab = provider === "gitlab";
+  await Promise.all([...Array(16)].map(async (_, i) => {
+    const rand = mulberry32((i + 1) * 9973), of = (list) => list[Math.floor(rand() * list.length)], checks = of([[], [], RUNNING, FAILED]), rules = { needs: rand() < 0.7, queue: !gitlab && rand() < 0.2 }, later = checks.length > 0 && (rules.needs || rand() < 0.5) || rules.queue, how = of(["merge", "squash"]);
+    const push = of([null, null, "before", "between"]), fault = of(later && !gitlab ? [null, "timeout", "lost", "timeout"] : [null, null, "lost", "lost"]), merge = later && !gitlab ? "graphql Enable$" : "^PUT ";
+    let sha;
+    const x = alone(w, (S, { git, commit }) => {
+      sha = git("rev-parse", "feat");
+      Object.assign(S.repos["o/r"], rules); Object.assign(S.pulls[0], { checks });
+      const extra = commit(sha, "late.txt", "x\n", "late");
+      if (push === "before") git("update-ref", "refs/heads/feat", extra);
+      if (push === "between") S.then = { match: gitlab ? "^GET projects/o%2Fr$" : "graphql Queue$", bare: S.repos["o/r"].bare, branch: "feat", sha: extra };
+      if (fault) S.faults = [{ match: merge, times: 1, how: fault }];
+    });
+    const said = await x.run("merge", { sha, later, method: how, deleteBranch: rand() < 0.3 }), now = x.read(), p = now.pulls[0];
+    const about = `seed ${i + 1}: ${JSON.stringify({ checks: checks[0]?.state, ...rules, later, how, push, fault })}: ${JSON.stringify(said)}`;
+    assert.equal(p.state === "merged" || Boolean(p.auto) || Boolean(p.queued), said.ok && said.outcome !== "open", about);
+    if (said.ok) assert.equal(said.outcome === "merged", p.state === "merged", about);
+    if (push) assert.deepEqual([p.state, p.auto ?? null, said.error?.kind], ["open", null, "moved"], `${about}: a commit that nobody looked at`);
+    // An answer that got lost is looked for: the server is there, so nobody is left in doubt.
+    else if (p.state === "merged" || p.auto || p.queued) assert.equal(said.ok, true, about);
+    else assert.ok(!fault || !["lost", "timeout"].includes(fault) || said.error?.kind === "refused" || said.outcome === "open", about);
+    assert.equal(now.log.filter((l) => new RegExp(merge).test(typeof l.body === "string" ? `${l.name} ${l.body}` : l.name)).length <= 1, true, `${about}: asked once`);
+  }));
+});
+
+both("what takes a merged one back takes back all of it and nothing else, whatever is on the target and wherever the first try broke off", async (provider) => {
+  const w = await base(provider), gitlab = provider === "gitlab";
+  await Promise.all([...Array(8)].map(async (_, i) => {
+    const rand = mulberry32((i + 1) * 65537), of = (list) => list[Math.floor(rand() * list.length)], after = [...Array.from({ length: Math.floor(rand() * 3) }, () => "Another one"), ...(rand() < 0.7 ? [of(['Revert "something else"', "Revert it"])] : [])], how = of(["merge", "squash"]);
+    const x = alone(w, () => {}), sha = x.git("rev-parse", "feat");
+    assert.equal((await x.run("merge", { sha, later: false, method: how })).outcome, "merged");
+    after.forEach((message, k) => x.git("update-ref", "refs/heads/main", x.commit(x.git("rev-parse", "main"), `after${k}.txt`, `${k}\n`, message)));
+    const fault = of([null, { how: "down", blind: true }, { how: "down", blind: true }, { how: "lost" }, ...(gitlab ? [{ how: "lost", blind: true }] : [{ how: "timeout" }])]), match = gitlab ? of(["/revert$", "^POST .*/repository/branches", "/revert$"]) : "graphql Revert$";
+    if (fault) x.change({ faults: [{ match, times: 1, ...fault }] });
+    const main = x.git("rev-parse", "main"), about = `seed ${i + 1}: ${how}, then ${JSON.stringify(after)}, ${fault ? `${match} ${JSON.stringify(fault)}` : "no fault"}`;
+    let said = await x.run("revert");
+    // Nobody answered any more: the person asks again later.
+    if (fault?.blind) { assert.equal(said.ok, false, about); x.change({ faults: [], blind: false }); said = await x.run("revert"); }
+    const { pulls } = x.read(), p = pulls.at(-1);
+    assert.equal(said.ok, true, `${about}: ${said.error?.message}`);
+    assert.deepEqual([pulls.length, p.state, p.base, x.git("rev-parse", "main")], [2, "open", "main", main], about);
+    // What main has more than before the merge, once this is in too, is what came after it.
+    assert.deepEqual(x.git("diff", "--name-only", `${x.git("rev-parse", `${pulls[0].merged}^1`)}`, p.branch).split("\n").filter(Boolean), after.map((_, k) => `after${k}.txt`), about);
+  }));
 });

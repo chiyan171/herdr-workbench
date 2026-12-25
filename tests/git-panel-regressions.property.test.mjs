@@ -10,6 +10,7 @@ import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__gitPanel = { spaces: [], panes: [], shared: {}, props: {}, layout: {}, overlays: [], runs: [], notes: [], forge: null };
 const tmp = W.home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-git-panel-")));
@@ -795,7 +796,8 @@ test("GIT-5: files are listed by name whatever their case, folders first", () =>
   assert.deepEqual(flattenChangeTree(buildChangeTree([{ path: "in/sub/", mark: "U" }])).map((x) => [x.type, x.name, x.depth]), [["dir", "in", 0], ["file", "sub", 1]]);
 });
 
-test("GIT-8: every item of the Git menus does something, and a new worktree space opens its dialog", async () => {
+test("GIT-8: every item of the Git menus does something, and a new worktree space opens its dialog", async (t) => {
+  t.after(() => { W.props = {}; }); // or the panel of every later test is a menu
   const { default: Menu } = await import("../overlay/mods/git-panel/menu.js");
   const sha = "a".repeat(40), at = { root: "/r", on: "box", branch: "main", head: sha, remotes: ["origin", "up"], hub: "https://github.com/o/r" };
   const run = { url: "https://github.com/o/r/actions/runs/1", state: "fail", name: "ci", id: 1 };
@@ -832,4 +834,348 @@ test("GIT-8: every item of the Git menus does something, and a new worktree spac
   const { at: when, ...asked } = seen["新建 Worktree Space (+ Agent)…"]["agent-orchestrator.open"];
   assert.deepEqual(asked, { mode: "worktree-create", folder: "/r", on: "box" });
   assert.ok(Date.now() - when < 5000);
+});
+
+// ---- what the faults of the past had in common, as rules over made-up use
+
+const dice = (seed) => { const r = mulberry32(seed), n = (k) => Math.floor(r() * k); return { r, n, of: (list) => list[n(list.length)], yes: (p = 0.5) => r() < p }; };
+const SITES = { "github:o/r": "github.com/o/r", "github:o/x": "github.com/o/x", "gitlab:gitlab.com/o/r": "gitlab.com/o/r" };
+// GitHub and GitLab with some pull requests in each repository, behind gh and glab. `hold(what)` may keep an answer back,
+// `refuse(what)` turns one down. `sent`: what arrived.
+function server(d, { hold = async () => {}, refuse = () => false } = {}) {
+  const heads = {}, sent = [], numbers = [3, 4, 5], states = { 3: "open", 4: "open", 5: "open", 6: "merged", 7: "closed" };
+  const head = (repo, n) => (heads[`${repo} ${n}`] ??= Array.from({ length: 40 }, () => d.of([..."0123456789abcdef"])).join(""));
+  const item = (kind, repo, n) => (kind === "github"
+    ? { number: n, headRefOid: head(repo, n), title: `${repo} ${n}`, state: states[n].toUpperCase(), headRefName: "f", baseRefName: "main", author: { login: n % 2 ? "me" : "eve" }, updatedAt: "2026-01-01T00:00:00Z", url: `https://github.com/${repo}/pull/${n}`, comments: [], reviews: [], files: [], commits: [], statusCheckRollup: [{ name: "c", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: `https://ci.test/${repo}/${n}` }] }
+    : { iid: n, sha: head(repo, n), diff_refs: { head_sha: head(repo, n) }, title: `${repo} ${n}`, state: { open: "opened" }[states[n]] ?? states[n], source_branch: "f", target_branch: "main", author: { username: "eve" }, updated_at: "2026-01-01T00:00:00Z", web_url: `https://${repo}/-/merge_requests/${n}` });
+  const all = (kind) => Object.keys(SITES).filter((k) => k.startsWith(kind)).map((k) => k.slice(7));
+  W.forge = async (args, { cwd } = {}) => {
+    const said = args.join(" "), kind = /^(mr|api merge_requests|api projects)/.test(said) ? "gitlab" : "github", named = args[args.findIndex((a) => a === "--repo" || a === "-R") + 1 || args.length];
+    const at = /^api --hostname (\S+) (?:--method POST )?repos\/(\S+)\/pulls\/(\d+)/.exec(said), repo = at ? at[2] : named?.replace(/^github\.com\//, "") ?? W.folders?.[cwd]?.[kind], n = Number(at?.[3] ?? args[2]);
+    const state = args.includes("--merged") ? "merged" : args.includes("--state") ? args[args.indexOf("--state") + 1] : kind === "github" ? "all" : args.includes("--closed") ? "closed" : args.includes("--all") ? "all" : { merged: "merged", closed: "closed", all: "all" }[/[?&]state=(\w+)/.exec(said)?.[1]] ?? "open";
+    const list = (repo) => [...numbers, 6, 7].filter((n) => state === "all" || states[n] === state).map((n) => item(kind, repo, n));
+    const what = /^(pr|mr) list|^search|^api merge_requests/.test(said) ? "list" : /^(pr|mr) view/.test(said) ? "view" : /^(pr|mr) diff/.test(said) ? "diff" : /^api user/.test(said) ? "me" : /^(pr comment|mr note)/.test(said) ? "comment" : /--method POST|^mr approve/.test(said) ? "review" : at ? "head" : "";
+    const answer = () => {
+      if (refuse(what)) throw new Error("503 from the server");
+      if (what === "list") return JSON.stringify(named ? list(repo) : all(kind).flatMap(list));
+      if (what === "view") return JSON.stringify(item(kind, repo, n));
+      if (what === "diff") return `diff of ${repo} ${n}`;
+      if (what === "head") return head(repo, n);
+      if (what === "comment") { sent.push({ repo, n, how: "comment", text: args[args.findIndex((a) => a === "--body" || a === "-m") + 1] }); return ""; }
+      if (what === "review") {
+        const sha = kind === "gitlab" ? args[args.indexOf("--sha") + 1] : /commit_id=(\S+)/.exec(said)[1];
+        if (kind === "gitlab" && sha !== head(repo, n)) throw new Error("409 {message: SHA does not match HEAD of source branch}");
+        sent.push({ repo, n, how: "review", sha, now: head(repo, n), text: kind === "gitlab" ? "" : args.at(-1).slice(5) });
+        return "";
+      }
+      return "[]";
+    };
+    await hold(what, { repo, n, state });
+    return answer();
+  };
+  return { sent, numbers, head, push: (repo, n) => { delete heads[`${repo} ${n}`]; } };
+}
+// The folders of the repositories, made once.
+let folders;
+const places = async () => (folders ??= await Promise.all(["https://github.com/o/r.git", "https://github.com/o/x.git", "https://gitlab.com/o/r.git"].map(async (origin) => {
+  const { root } = repo(origin), remotes = await forgeCli.readRemotes(root, null);
+  (W.folders ??= {})[root] = { github: remotes.github?.spec, gitlab: remotes.gitlab?.spec };
+  return { root, on: null, branch: "main", remotes, onGitChanged() {} };
+})));
+// A view with a cx as Herdr's: the one of a draw is dead after it, and a draw may not ask for another draw. Timers wait for ring().
+async function using(kind) {
+  W.spaces = []; W.panes = []; W.notes = [];
+  const p = new GitPanel(), timers = new Set(), opened = [], faults = [];
+  p.init({}, cx);
+  const f = kind === "github" ? p.ghForge : p.glForge;
+  let drawing = false;
+  const live = { ...cx, notify() { if (drawing) faults.push("a draw that asks for a draw"); }, open_url: (u) => { opened.push(u); }, sleep: () => new Promise((r) => setTimeout(r, 0)),
+    timer: { every: cx.timer.every, after: (_ms, fn) => { timers.add(fn); return { cancel: () => timers.delete(fn) }; } }, spawn: (fn) => { Promise.resolve().then(() => fn(live)); } };
+  const draw = (ctx) => {
+    const { proxy, revoke } = Proxy.revocable(live, {});
+    drawing = true;
+    try { return f.render(theme, ctx, true, proxy); } finally { drawing = false; revoke(); }
+  };
+  // Until nothing goes on. What is held back is not waited for.
+  const calm = async (held = () => 0) => { for (let quiet = 0, end = Date.now() + 20000; quiet < 4 && Date.now() < end;) { await new Promise((r) => setTimeout(r, 0)); quiet = busy || (!held() && (f.busy || f.loading || f.detailLoading)) ? 0 : quiet + 1; } };
+  const press = (ctx, id) => { const n = find(draw(ctx), id); assert.ok(n?.click, `no button ${id}`); n.click({}, live); };
+  return { p, f, live, draw, calm, press, opened, faults, ring: () => { for (const fn of [...timers]) { timers.delete(fn); fn(live); } } };
+}
+
+test("GIT-6c: a text goes with the pull request it was written for and the commit that shows, and is there until it is sent", async () => {
+  for (let seed = 1; seed <= 15; seed++) {
+    const d = dice(seed), kind = seed > 9 ? "gitlab" : d.of(["github", "github", "gitlab"]), at = (await places()).filter((c) => (kind === "github" ? c.remotes.github : c.remotes.gitlab)), wrote = new Map();
+    let during = async () => {}, down = "", n = 0;
+    const hub = server(d, { hold: async (what) => { if (what === "comment" || what === "review") { const go = during; during = async () => {}; await go(); } }, refuse: (what) => what === down }), w = await using(kind), f = w.f;
+    let ctx = d.of(at);
+    const id = () => { const it = f.items.find((x) => x.key === f.selectedKey); return `${it.repo} ${it.number}`; };
+    const right = (said) => { w.draw(ctx); if (f.selectedKey) assert.equal(f.commentInput.value(), wrote.get(id()) ?? "", `seed ${seed}, ${said}: ${id()}`); };
+    // Also while something is sent, which is not waited for.
+    const read = async () => { for (const end = Date.now() + 20000; (f.loading || f.detailLoading || !f.items.length) && Date.now() < end;) await new Promise((r) => setTimeout(r, 0)); };
+    const choose = async () => { ctx = d.of(at); w.draw(ctx); await read(); if (d.yes(0.3)) { f.selectRepoScope(ctx, d.of(["all", "current"]), "", w.live); await read(); } f.loadDetail(ctx, d.of(f.items).key, w.live); await read(); w.draw(ctx); };
+    const write = () => { const text = d.yes(0.15) ? "" : `text ${++n}`; wrote.set(id(), text); f.commentInput.type(text); };
+    await choose();
+    let last = "";
+    for (let step = 1; step <= 9; step++) {
+      const said = `step ${step}`;
+      right(said);
+      // A push matters to who looks at the old commit, so an approval often comes next.
+      const what = last === "push" && d.yes(0.7) ? "rev-ap" : d.of(["choose", "write", "send-cm", "rev-ap", "rev-rc", "rev-ap", "push", "list"]);
+      last = what;
+      if (what === "choose") await choose();
+      else if (what === "write") write();
+      else if (what === "push") hub.push(...id().split(" "));
+      else if (what === "list") { if (hub.numbers.length > 2 || d.yes()) hub.numbers.splice(0, 3, ...[3, 4, 5].filter(() => d.yes(0.7))); if (!hub.numbers.length) hub.numbers.push(4); f.load(ctx, w.live, { force: true }); await w.calm(); w.draw(ctx); }
+      else if (what !== "rev-rc" || kind === "github") {
+        if (d.yes(0.5)) write();
+        const [repo, number] = id().split(" "), whose = id(), text = wrote.get(whose) ?? "", seen = f.detail?.headSha, moved = seen !== hub.head(repo, number);
+        if (what !== "send-cm") assert.ok(text === f.commentInput.value() && find(w.draw(ctx), `fg-${what}-${f.selectedKey}`).kids.map(String).join("").includes(what === "rev-ap" ? seen.slice(0, 7) : ""), `seed ${seed}, ${said}: the button names the commit`);
+        down = d.yes(0.4) ? d.of(["comment", "comment", "review"]) : "";
+        during = d.yes() ? async () => { await choose(); if (d.yes()) write(); } : async () => {};
+        hub.sent.length = 0; W.notes = [];
+        const later = () => wrote.get(whose) ?? "";
+        w.press(ctx, `fg-${what}-${f.selectedKey}`);
+        await w.calm();
+        const about = `seed ${seed}, ${said}, ${what} on ${whose}${moved ? ", which has a new commit" : ""}${down ? `, no ${down}` : ""}`, spec = (r) => r.replace(/^github\.com\//, "");
+        for (const s of hub.sent) assert.deepEqual([spec(s.repo), s.n], [spec(repo), Number(number)], about);
+        const wanted = what === "send-cm" ? (text && down !== "comment" ? ["comment"] : []) : moved || down === "review" ? [] : kind === "github" ? ["review"] : text && down !== "comment" ? ["review", "comment"] : ["review"];
+        assert.deepEqual(hub.sent.map((s) => s.how), wanted, about);
+        for (const s of hub.sent) if (s.how === "review") assert.equal(s.sha, seen, `${about}: the commit that was on screen`);
+        const words = hub.sent.map((s) => s.text).find(Boolean) ?? "", whole = !wanted.length ? false : words === text || (what === "rev-rc" && !text);
+        if (wanted.length && whole) { if (later() === text) wrote.set(whose, ""); } else assert.ok(!words, about);
+        if (!wanted.length && (what !== "send-cm" || text)) assert.equal(W.notes.at(-1).level, "error", about);
+        if (wanted.length && !whole) assert.match(W.notes.at(-1).title, /已批准.*评论没有发出/, about);
+      }
+    }
+    right("the end");
+  }
+});
+
+test("GIT-20: whatever the order of the answers, only what belongs to the shown repository and state is shown, and the reading ends", async () => {
+  for (let seed = 1; seed <= 30; seed++) {
+    const d = dice(seed), kind = d.of(["github", "github", "gitlab"]), at = await places(), held = [];
+    let free = false, down = false;
+    server(d, { hold: (what) => (free ? null : new Promise((go) => { held.push({ go, what }); })), refuse: () => down });
+    const w = await using(kind), f = w.f;
+    let ctx = d.of(at), diffOf = "";
+    // The marks of what is shown. (A title is "<repository> <number>", 6 is merged and 7 closed.)
+    const right = (said) => {
+      const tree = w.draw(ctx), shown = f.items.map((x) => x.title), mine = ctx.remotes[kind]?.spec, none = !mine && f.explicitCurrent; // the folder has no repository on this server, and it was asked for
+      const where = `seed ${seed}, ${said}: ${f.state} of ${f.repoMode === "all" ? "all" : mine ?? (none ? "nothing" : "all")}`;
+      if (none) assert.deepEqual([shown, f.loading, f.detailLoading], [[], false, false], where);
+      for (const it of f.items) {
+        if (f.repoMode === "current" && mine) assert.equal(it.title, `${mine} ${it.number}`, `${where} shows ${shown}`);
+        assert.ok(f.state === "all" || it.state === f.state, `${where} shows ${shown}`);
+      }
+      const of = f.items.find((x) => x.key === f.selectedKey);
+      if (f.diffPreview) assert.equal(f.diffPreview, `diff of ${of?.title}`, where);
+      if (of && !f.busy) {
+        assert.equal(Boolean(find(tree, `fg-web-${of.key}`)), true, where);
+        w.opened.length = 0;
+        assert.doesNotThrow(() => find(tree, `fg-web-${of.key}`).click({}, w.live), where);
+        assert.deepEqual(w.opened, [of.url], where);
+      }
+      if (none) return tree;
+      const all = text({ node: find(tree, `fg-${kind}-rl-all`) }).split("\n").filter(Boolean);
+      assert.deepEqual(all, ["全部", String(f.items.length)], where);
+      assert.deepEqual(w.faults, [], where);
+      return tree;
+    };
+    w.draw(ctx); await w.calm(() => held.length);
+    for (let step = 1; step <= 14; step++) {
+      const what = d.of(["answer", "answer", "answer", "answer", "state", "place", "all", "choose", "diff", "again", "role", "merge", "account"]), key = f.selectedKey;
+      const card = f.landing.step;
+      let scope = false;
+      if (what === "answer") { down = d.yes(0.15); held.splice(d.n(held.length), 1)[0]?.go(); }
+      else if (what === "state") { const s = d.of(["open", "merged", "closed", "all"]); scope = s !== f.state; w.press(ctx, `fg-${kind}-st-${s}`); }
+      else if (what === "place") { const was = ctx; ctx = d.of(at); scope = was !== ctx; }
+      else if (what === "all") { f.selectRepoScope(ctx, d.of(["all", "current"]), "", w.live, { explicit: d.yes() }); scope = true; }
+      else if (what === "choose" && f.items.length) f.loadDetail(ctx, d.of(f.items).key, w.live);
+      else if (what === "diff" && key && !f.busy) { f.subTab = "files"; w.press(ctx, `fg-load-diff-${key}`); f.subTab = "overview"; }
+      else if (what === "account" && f.cfg) f.showAs(ctx, w.live, { [kind]: f.cfg });
+      else if (what === "again") w.press(ctx, `fg-${kind}-ref`);
+      else if (what === "role") { f.role = d.of(["all", "authored", "draft"]); f.query = d.of(["", "3", "zz"]); }
+      else if (what === "merge" && key && find(w.draw(ctx), `fg-mg-${key}`)) w.press(ctx, `fg-mg-${key}`);
+      await w.calm(() => held.length);
+      down = false;
+      right(`step ${step}, ${what}`);
+      if (scope && card) assert.notEqual(f.landing.step, card, `seed ${seed}, step ${step}: the card of the last scope is still open`);
+    }
+    // Nobody answers what is still asked: it says so and can be asked again.
+    await w.calm(() => held.length); // the last draw may have asked too
+    if (d.yes() && held.some((h) => h.what === "list") && f.loading) {
+      w.ring();
+      assert.deepEqual([f.loading, f.error?.kind], [false, "timeout"], `seed ${seed}`);
+      assert.ok(find(w.draw(ctx), `fg-${kind}-retry`), `seed ${seed}: it can be asked again`);
+    }
+    free = true;
+    for (const h of held.splice(0)) h.go();
+    await w.calm();
+    assert.deepEqual([f.loading, f.detailLoading], [false, false], `seed ${seed}: all is answered`);
+    f.role = "all"; f.query = "";
+    f.load(ctx, w.live, { force: true }); await w.calm();
+    right("the end");
+    const want = !ctx.remotes[kind] && f.explicitCurrent ? [] : [3, 4, 5, 6, 7].filter((n) => f.state === "all" || { 6: "merged", 7: "closed" }[n] === f.state || (n < 6 && f.state === "open"));
+    assert.deepEqual([f.loading, [...new Set(f.items.map((x) => x.number))].sort()], [false, want], `seed ${seed}: the end`);
+  }
+});
+
+test("GIT-26: what was begun for one pull request ends with it: after a click on anything else no page is still being read, and no diff of another one is shown", async (t) => {
+  t.after(() => forgeCli.saveForgeConfig({}));
+  for (let seed = 1; seed <= 12; seed++) {
+    const d = dice(seed * 9973), kind = d.of(["github", "gitlab"]), at = (await places()).filter((c) => c.remotes[kind]), held = [];
+    let slow = false;
+    server(d, { hold: (what) => (slow && what === "view" ? new Promise((go) => { held.push(go); }) : null) });
+    // Only what an account with a token has seen is kept, and shows at once. The proxy: asked by the program, not by fetch.
+    const own = (host) => ({ activeProfileId: "a", profiles: [{ id: "a", host, token: `tok-${seed}`, proxy: "http://127.0.0.1:9" }] });
+    await forgeCli.saveForgeConfig({ github: own("github.com"), gitlab: own("gitlab.com") });
+    const w = await using(kind), f = w.f, tab = (s) => w.press(ctx, `fg-${kind}-st-${s}`), all = ["open", "merged", "closed", "all"];
+    let ctx = d.of(at);
+    // Every list was seen before, so each shows at once.
+    w.draw(ctx); await w.calm();
+    for (const s of all) { tab(s); await w.calm(); w.draw(ctx); await w.calm(); }
+    for (let step = 1; step <= 6; step++) {
+      const key = d.of(f.items)?.key, begun = d.of(["page", "diff"]), then = d.of(["tab", "tab", "account", "scope", "place"]), said = `seed ${seed}, step ${step}: ${begun}, then ${then}`;
+      f.loadDetail(ctx, key, w.live); await w.calm();
+      if (begun === "diff") { f.subTab = "files"; w.press(ctx, `fg-load-diff-${key}`); await w.calm(); assert.ok(f.diffPreview, said); f.subTab = "overview"; }
+      else { slow = true; w.press(ctx, `fg-${kind}-ref`); await w.calm(() => held.length); assert.equal(held.length, 1, said); }
+      if (then === "tab") tab(d.of(all.filter((s) => s !== f.state)));
+      else if (then === "account") f.showAs(ctx, w.live, { [kind]: f.cfg });
+      else if (then === "scope") f.selectRepoScope(ctx, d.of(["all", "current"]), "", w.live);
+      else ctx = d.of(at);
+      slow = false; w.draw(ctx);
+      for (const go of held.splice(0)) go();
+      await w.calm(); w.draw(ctx);
+      assert.equal(f.detailLoading, false, `${said}: a page is still being read`);
+      if (f.diffPreview) assert.equal(f.diffPreview, `diff of ${f.items.find((x) => x.key === f.selectedKey)?.title}`, said);
+    }
+  }
+});
+
+test("GIT-21: with a token the list does not wait for the name of the account, and what was seen is there at once on the next visit", async (t) => {
+  const real = globalThis.fetch;
+  t.after(async () => { globalThis.fetch = real; await forgeCli.saveForgeConfig({}); });
+  for (let seed = 1; seed <= 8; seed++) {
+    const d = dice(seed), at = (await places()).filter((c) => c.remotes.github), seen = new Map();
+    let answers = true;
+    // Who the account is, nobody ever says.
+    globalThis.fetch = (address) => (/\/user$/.test(address) || !answers ? new Promise(() => {}) : Promise.resolve(Response.json(/\/pulls\?/.test(address) ? [{ number: seed, title: address.split("/repos/")[1].split("/pulls")[0], state: "open", updated_at: "2026-01-01T00:00:00Z", html_url: `https://github.com/${address.split("/repos/")[1].split("/pulls")[0]}/pull/${seed}` }] : { number: seed, state: "open" })));
+    W.forge = () => new Promise(() => {});
+    await forgeCli.saveForgeConfig({ github: { activeProfileId: "a", profiles: [{ id: "a", host: "github.com", token: `tok-${seed}` }] } });
+    let w = await using("github");
+    for (let step = 0; step < 6; step++) {
+      const ctx = d.of(at), spec = ctx.remotes.github.spec, said = `seed ${seed}, step ${step}: ${spec}`;
+      if (d.yes(0.3)) w = await using("github"); // the panel was closed and opened
+      answers = !seen.has(ctx) || d.yes();
+      w.draw(ctx);
+      if (seen.has(ctx)) assert.deepEqual(w.f.items.map((x) => x.title), [spec], `${said}, in the first draw`);
+      for (let i = 0; i < 60 && !w.f.items.length; i++) await new Promise((r) => setTimeout(r, 1));
+      assert.deepEqual(w.f.items.map((x) => x.title), [spec], said);
+      seen.set(ctx, true);
+    }
+  }
+});
+
+test("GIT-22: Checkout is only for a pull request of a repository that this folder has as a remote", async () => {
+  const at = await places(), real = W.exec, ran = [];
+  try {
+    W.exec = async (cmd, args, opts) => { const line = [cmd, ...args].join(" "); if (/ checkout \d/.test(line)) { ran.push(line); return { code: 0, stdout: "", stderr: "" }; } return real(cmd, args, opts); };
+    for (let seed = 1; seed <= 20; seed++) {
+      const d = dice(seed), kind = d.of(["github", "gitlab"]), w = await using(kind), ctx = d.of(at), site = d.of(Object.keys(SITES).filter((k) => k.startsWith(kind))).slice(7), n = 3 + d.n(3);
+      server(d);
+      w.draw(ctx); await w.calm();
+      w.f.items = [{ provider: kind, key: "k", refLabel: "#1", number: n, repo: site, title: "T", state: "open", author: "a", sourceBranch: "s", targetBranch: "m", updatedAt: "2026-01-01T00:00:00Z", files: [], discussions: [] }];
+      w.f.selectedKey = "k"; W.notes = []; ran.length = 0;
+      w.press(ctx, "fg-co-k"); await w.calm();
+      const spec = ctx.remotes[kind]?.spec, mine = spec === site || `${kind}.com/${spec}` === site;
+      assert.deepEqual([ran.length, W.notes.length], mine ? [1, 1] : [0, 0], `seed ${seed}: ${kind} ${site} in ${ctx.remotes.github?.spec ?? ctx.remotes.gitlab?.spec}: ${JSON.stringify(W.notes)}`);
+    }
+  } finally { W.exec = real; }
+});
+
+test("GIT-23: a token is shown only while the person looks at it, and only that one", async () => {
+  await forgeCli.saveForgeConfig({});
+  for (let seed = 1; seed <= 10; seed++) {
+    const d = dice(seed), kind = d.of(["github", "gitlab"]), profiles = Array.from({ length: 2 + d.n(3) }, (_, i) => ({ id: `p${i}`, name: `N${i}`, host: `${kind}.com`, token: `ghp_secret${seed}x${i}abcdefgh` })), [ctx] = await places();
+    server(d);
+    await forgeCli.saveForgeConfig({ [kind]: { activeProfileId: "p0", profiles } });
+    globalThis.fetch = async () => { throw new Error("offline"); };
+    const w = await using(kind), f = w.f;
+    let masked = null, looks = false;
+    f.cfgToken.set_masked = (on) => { masked = on; };
+    w.draw(ctx); await w.calm();
+    w.press(ctx, `fg-${kind}-cfg`); await w.calm();
+    for (let step = 0; step < 8; step++) {
+      const said = `seed ${seed}, step ${step}`, tree = text(w.draw(ctx));
+      assert.equal(masked, !looks, said);
+      for (const p of profiles) assert.ok(!tree.includes(p.token.slice(0, 14)), `${said}: ${p.id}`);
+      if (d.yes()) { w.press(ctx, `fg-cfg-tok-vis-${kind}`); looks = !looks; }
+      else { w.press(ctx, `fg-cfg-tab-${d.of(profiles).id}`); looks = false; }
+    }
+  }
+  await forgeCli.saveForgeConfig({});
+});
+
+test("GIT-24: what is cut from a diff or a list of files is said, and nothing is said of a whole one", async () => {
+  const [ctx] = await places();
+  for (let seed = 1; seed <= 40; seed++) {
+    const d = dice(seed), w = await using("github"), length = 1 + d.n(d.of([20, 16010, 40000])), got = d.n(101), all = got + d.of([0, 0, d.n(400)]), said = `seed ${seed}: ${length} characters, ${got} of ${all} files`;
+    server(d);
+    w.f.items = [{ ...pull, refLabel: "#7", title: "T", state: "open", author: "a", sourceBranch: "x", targetBranch: "main", updatedAt: "2026-01-01T00:00:00Z", discussions: [], files: Array.from({ length: got }, (_, i) => ({ path: `f${i}`, add: 1, del: 0, mark: "M" })), changedFiles: all }];
+    w.f.loadedKey = `${ctx.root}\0\0current\x000\0${ctx.remotes.github.spec}\0open\0${forgeCli.getConfigEpoch()}`; w.f.lastWorkspaceRoot = ctx.root;
+    w.f.selectedKey = pull.key; w.f.subTab = "files"; w.f.diffPreview = "x".repeat(length);
+    const shown = text(w.draw(ctx)), part = shown.match(/x+$|x{2,}/m)?.[0].length ?? 1;
+    assert.equal(/字符/.test(shown), part < length, said);
+    if (part < length) assert.ok(shown.includes(`已显示 ${part} / 共 ${length} 字符`), said);
+    const rows = shown.match(/^f\d+$/gm)?.length ?? 0;
+    assert.equal(rows, got, said);
+    assert.equal(shown.includes(`已显示 ${got} / 共 ${all}`), got > 0 && got < all, said);
+  }
+});
+
+test("GIT-25: a picture that a text names without its server is on the server of the repository's account, whichever account is active", async () => {
+  const [ctx] = await places();
+  server(dice(1));
+  const w = await using("github"), f = w.f;
+  w.draw(ctx); await w.calm();
+  for (let seed = 1; seed <= 60; seed++) {
+    const d = dice(seed), hosts = ["github.com", "ghe.corp", "ghe.test:8443"], profiles = Array.from({ length: 1 + d.n(3) }, (_, i) => ({ id: `p${i}`, host: d.of(hosts), token: "", username: `u${i}` }));
+    // The repository has an account of its own, or uses the active one, which is then on its server.
+    const active = d.of(profiles), own = d.yes(0.7) ? d.of(profiles) : null, at = (own ?? active).host, place = d.of(["acme/app", "me/x"]), said = `seed ${seed}: ${place} on ${at}, active ${active.host}`;
+    f.cfg = { ...f.cfg, ...active, activeProfileId: active.id, profiles, bindings: own ? { [`${at}/${d.of([place, place.split("/")[0]])}`]: own.id } : {} };
+    // The same text in every one: what was made of it for another server is not reused.
+    f.items = [{ ...pull, key: `k${seed}`, refLabel: "#7", title: "T", state: "open", author: "a", sourceBranch: "x", targetBranch: "main", updatedAt: "2026-01-01T00:00:00Z", discussions: [], files: [], url: "", repo: at === "github.com" ? place : `${at}/${place}`, body: "![shot](/uploads/1/shot.png)" }];
+    f.detail = null; f.selectedKey = f.items[0].key; f.subTab = "overview"; f.attachState.clear();
+    w.draw(ctx); await w.calm();
+    assert.deepEqual([...f.attachState.keys()], [`https://${at}/${place}/uploads/1/shot.png`], said);
+  }
+});
+
+test("PRA6: a pull request goes to an agent of its repository or to nobody, the person picks among several, and hears what became of it", async () => {
+  const app = repo("https://github.com/o/app.git"), other = repo("https://github.com/o/other.git"), fork = repo("https://github.com/me/app.git"), dirs = [app.root, `${app.root}-tree`, fork.root, other.root, tmp];
+  fork.git("remote", "add", "upstream", "https://github.com/o/app.git");
+  app.git("worktree", "add", "-q", "--detach", dirs[1]);
+  for (let seed = 1; seed <= 14; seed++) {
+    const d = dice(seed * 9973), at = Array.from({ length: d.n(5) }, () => ({ root: d.of(dirs), on: d.yes(0.2) ? "box" : null, shell: d.yes(0.25) }));
+    const w = await withAgents(app, pull, at), inner = W.exec, gone = new Set(at.map((_, i) => `x${i}`).filter(() => d.yes(0.25)));
+    // As agent-send.mjs: the list of panes can be old, and a pane whose agent has quit is a shell by now.
+    W.exec = async (cmd, args, opts) => (args[0]?.endsWith("agent-send.mjs") && gone.has(args[4]) && args[3] ? { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "no_agent", said: "Agent 已退出" } }) } : inner(cmd, args, opts));
+    const fits = at.flatMap(({ root, on, shell }, i) => (!shell && !on && dirs.indexOf(root) < 3 ? [i] : [])), said = `seed ${seed}: ${JSON.stringify(at.map((a) => [dirs.indexOf(a.root), a.on, a.shell]))}, gone ${[...gone]}`;
+    try {
+      await w.press(d.of(["fg-ag-rev-gh-o/app-7", "fg-ag-ci-gh-o/app-7"]));
+      let to = fits.length === 1 ? fits[0] : null;
+      if (fits.length > 1) {
+        assert.deepEqual([w.sent.length, W.notes.length], [0, 0], `${said}: nothing before one is picked`);
+        const names = text({ node: find(w.draw(), "fg-ap-card-github") }).match(/Agent \d/g).map((n) => Number(n.slice(6)));
+        assert.deepEqual([...names].sort(), fits, said);
+        const pick = d.n(names.length);
+        to = names[pick];
+        await w.press(`fg-ap-${pick}`);
+      }
+      assert.deepEqual(w.sent.map((s) => s.to), to === null || gone.has(`x${to}`) ? [] : [`x${to}`], said);
+      assert.equal(W.notes.length, 1, `${said}: one word about it`);
+      assert.equal(W.notes[0].level === "error", !w.sent.length, `${said}: ${JSON.stringify(W.notes)}`);
+      if (w.sent.length) assert.match(W.notes[0].body, new RegExp(`Agent ${to} · Space ${to}`), said);
+    } finally { W.exec = inner; w.done(); }
+  }
 });
