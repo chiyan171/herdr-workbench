@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "crypto"; import { execFile, execFileSyn
 const shaOf = (buf) => createHash("sha256").update(buf || Buffer.alloc(0)).digest("hex").slice(0, 16);
 import { HTML_WIDTH, MAX_BYTES, buildHtmlCsp, clampHtmlHeight, pngSizeFromBytes, resolveProjectPath } from "./preview-core.js";
 const MERMAID_VENDOR_GZ = path.join(path.dirname(fileURLToPath(import.meta.url)), "vendor", "mermaid.min.js.gz");
-const MERMAID_RENDER_VERSION = "v3";
+const MERMAID_RENDER_VERSION = "v4";
 const MERMAID_MAX_CODE_BYTES = 200_000;
 const MERMAID_MAX_DIM = 4096;
 let mermaidVendorBuf = null;
@@ -64,9 +64,9 @@ function buildMermaidHostHtml(mmdTok) {
       secondaryColor: "#1f2937",
       secondaryTextColor: "#e4e4e7",
       secondaryBorderColor: "#4b5563",
-      tertiaryColor: "#1e1b4b",
+      tertiaryColor: "#134e4a",
       tertiaryTextColor: "#e4e4e7",
-      tertiaryBorderColor: "#4338ca",
+      tertiaryBorderColor: "#0f766e",
       lineColor: "#a1a1aa",
       textColor: "#f4f4f5",
       mainBkg: "#27272a",
@@ -78,24 +78,24 @@ function buildMermaidHostHtml(mmdTok) {
       fontFamily: FONT,
       fontSize: "14px",
     } : {
-      background: "#ffffff",
-      primaryColor: "#f8fafc",
+      background: "#f7f8fa",
+      primaryColor: "#ffffff",
       primaryTextColor: "#0f172a",
-      primaryBorderColor: "#94a3b8",
-      secondaryColor: "#f1f5f9",
+      primaryBorderColor: "#0f766e",
+      secondaryColor: "#f7f8fa",
       secondaryTextColor: "#0f172a",
-      secondaryBorderColor: "#cbd5e1",
-      tertiaryColor: "#eef2ff",
-      tertiaryTextColor: "#1e293b",
-      tertiaryBorderColor: "#a5b4fc",
+      secondaryBorderColor: "#e6e9ef",
+      tertiaryColor: "#f0fdfa",
+      tertiaryTextColor: "#0f172a",
+      tertiaryBorderColor: "#0f766e",
       lineColor: "#475569",
       textColor: "#0f172a",
-      mainBkg: "#f8fafc",
-      nodeBorder: "#94a3b8",
-      clusterBkg: "#f8fafc",
-      clusterBorder: "#cbd5e1",
+      mainBkg: "#ffffff",
+      nodeBorder: "#0f766e",
+      clusterBkg: "#f7f8fa",
+      clusterBorder: "#e6e9ef",
       titleColor: "#0f172a",
-      edgeLabelBackground: "#ffffff",
+      edgeLabelBackground: "#f7f8fa",
       fontFamily: FONT,
       fontSize: "14px",
     };
