@@ -555,16 +555,16 @@ test("GI16: resolveWorkspaceLocation falls back to sibling project cwd when acti
   });
   assert.equal(customLoc.cwd, "/srv/dev/app");
 
-  // Remote SSH space in /Users/<remote> also falls back to same-space sibling repo without using local homeDir.
+  // Remote SSH space in /Users/<user> also falls back to same-space sibling repo without using local homeDir.
   const remoteLoc = resolveWorkspaceLocation({
-    space: { id: "box/sp1", folder: "/Users/remote", machine: "box", tabs: [{ id: "box/t1" }, { id: "box/t2" }] },
+    space: { id: "box/sp1", folder: "/Users/me", machine: "box", tabs: [{ id: "box/t1" }, { id: "box/t2" }] },
     allPanes: [
-      { pane: "box/p1", tab: "box/t1", terminal: "box/t1", cwd: "/Users/remote/work/repo", mod: null },
-      { pane: "box/p2", tab: "box/t2", terminal: "box/t2", cwd: "/Users/remote", mod: null },
+      { pane: "box/p1", tab: "box/t1", terminal: "box/t1", cwd: "/Users/me/work/repo", mod: null },
+      { pane: "box/p2", tab: "box/t2", terminal: "box/t2", cwd: "/Users/me", mod: null },
     ],
-    focused: { pane: "box/p2", tab: "box/t2", cwd: "/Users/remote" },
+    focused: { pane: "box/p2", tab: "box/t2", cwd: "/Users/me" },
     homeDir: "",
   });
   assert.equal(remoteLoc.on, "box");
-  assert.equal(remoteLoc.cwd, "/Users/remote/work/repo");
+  assert.equal(remoteLoc.cwd, "/Users/me/work/repo");
 });

@@ -3,7 +3,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared, checking } from "herdr";
 import {
-  ROW_HEIGHT, computeNewMenuHeight, readCachedAgents, resolveShortcutAgent,
+  ROW_HEIGHT, computeNewMenuHeight, readCachedAgents, resolveNewTabFolder, resolveShortcutAgent,
   selectAgentChoices, writeCachedAgents,
 } from "./menu-core.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -97,7 +97,9 @@ export default class NewMenu extends View {
   render() {
     const t = theme();
     const space = spaces().find(s => s.id === props()?.space) ?? spaces().find(s => s.active);
-    const startAgent = agent => run("tab.new", { space: space?.id, argv: agent.run });
+    const folder = resolveNewTabFolder(space, panes());
+    const tabTarget = folder ? { space: space?.id, folder } : { space: space?.id };
+    const startAgent = agent => run("tab.new", { ...tabTarget, argv: agent.run });
     const { installed, choices, statusText } = selectAgentChoices(this.agents, this.failed);
     const { menuHeight } = computeNewMenuHeight(choices.length, Boolean(statusText));
     return v_flex().min_h(0).w_full().h(menuHeight).rounded(10).bg(t.popover).p(5).text_size(12.8)
@@ -108,7 +110,7 @@ export default class NewMenu extends View {
         closeOverlay(this.overlay ?? props()?.overlay);
         startAgent(agent);
       })
-      .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => run("tab.new", { space: space?.id }), shortcut("tab.new")))
+      .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => run("tab.new", tabTarget), shortcut("tab.new")))
       .child(this.row("open-url", svg("mods/browser-annotator/browser.svg").size(14), "打开网页 / URL…", () => openOverlay({ mod: "browser-annotator", kind: "dialog", width: 460, height: 152, props: { openUrlDialog: true, space: space?.id } })))
       .child(div().px(9).pt(8).pb(4).text_size(11).text_color(t.dim).child("Start an agent"))
       .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("nm-agents").flex_1().min_h(0).overflow_y_scroll()
@@ -118,8 +120,8 @@ export default class NewMenu extends View {
       .child(div().h(1).mx(4).my(5).bg(t.border))
       .child(this.row("space", div().w(14).child("+"), "New space", () => run("space.new"), shortcut("space.new")))
       .child(this.row("worktree", svg("mods/workspace-chrome/branch.svg").size(14), "New worktree (+ Agent)…", () => setShared("agent-orchestrator.open", {
-        mode: "worktree-create", space: space?.id, folder: panes().find(p => p.focused)?.cwd || space?.folder, on: space?.machine ?? null, at: Date.now(),
+        mode: "worktree-create", space: space?.id, folder: folder ?? undefined, on: space?.machine ?? null, at: Date.now(),
       }), "", Boolean(space)))
-      .child(this.row("worktree-open", svg("mods/workspace-chrome/branch.svg").size(14), "Open worktree\u2026", () => openOverlay({ mod: "worktree", kind: "dialog", width: 560, height: 480, props: { space: space?.id, folder: panes().find(p => p.focused)?.cwd, action: "open" } }), "", Boolean(space)));
+      .child(this.row("worktree-open", svg("mods/workspace-chrome/branch.svg").size(14), "Open worktree\u2026", () => openOverlay({ mod: "worktree", kind: "dialog", width: 560, height: 480, props: { space: space?.id, folder: folder ?? undefined, action: "open" } }), "", Boolean(space)));
   }
 }

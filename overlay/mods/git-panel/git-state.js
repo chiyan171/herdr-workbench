@@ -1,5 +1,13 @@
 // Pure, zero-I/O state-machine helpers for git-panel (shared by main.js and Node property tests).
 
+export function isBroadDir(dir, homeDir = "") {
+  if (typeof dir !== "string" || !dir.trim()) return false;
+  const s = dir.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const h = String(homeDir ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  return s === "/" || /^[a-zA-Z]:\/?$/.test(s) || Boolean(h && s.toLowerCase() === h.toLowerCase())
+    || /^\/(Users|home)\/[^/]+$/.test(s) || /^[a-zA-Z]:\/Users\/[^/]+$/i.test(s) || s === "/root";
+}
+
 function terminalFolder(space, tab, allPanes) {
   const panesArr = Array.isArray(allPanes) ? allPanes : [];
   const tabs = new Set((space?.tabs ?? []).map((t) => t.id));
@@ -13,16 +21,29 @@ function terminalFolder(space, tab, allPanes) {
   return fallback;
 }
 
+function nonBroadTerminalFolder(space, allPanes, homeDir = "") {
+  const panesArr = Array.isArray(allPanes) ? allPanes : [];
+  const tabs = new Set((space?.tabs ?? []).map((t) => t.id));
+  for (let i = 0; i < panesArr.length; i++) {
+    const p = panesArr[i];
+    if (!p?.terminal || !p.cwd || !tabs.has(p.tab)) continue;
+    if (!isBroadDir(p.cwd, homeDir)) return p.cwd;
+  }
+  return null;
+}
+
 // Resolve workspace cwd & machine for Git Panel with strict Space isolation.
 // - Local Space -> on = null, local cwd (never leaks stale SSH focused() or held state)
 // - SSH Space   -> on = space.machine, SSH cwd (never leaks stale local Mac focused().cwd)
 // - Remembers per-tab and per-space last-focused terminal (scoped to same machine) for standalone Git tabs.
+// - If the active pane sits in bare $HOME / root, falls back to a sibling terminal's project folder in the same Space.
 export function resolveWorkspaceLocation({
   space = null,
   allPanes = [],
   focused = null,
   heldByTab = null,
   heldBySpace = null,
+  homeDir = "",
 } = {}) {
   const spaceMachine = space?.machine ?? null;
   const panesArr = Array.isArray(allPanes) ? allPanes : [];
@@ -39,9 +60,12 @@ export function resolveWorkspaceLocation({
     ? (focused.terminal.includes("/") ? focused.terminal.split("/")[0] : null)
     : spaceMachine;
   const sameMachine = on === spaceMachine;
-  const cwd = isLayoutTerminal
+  const rawCwd = isLayoutTerminal
     ? (focused?.cwd || (sameMachine ? terminalFolder(space, null, panesArr) || space?.folder : null) || null)
     : (pane?.cwd || (!pane?.mod && focusInSpace ? focused?.cwd : null) || terminalFolder(space, pane?.tab ?? (focusInSpace ? focused?.tab : null), panesArr) || space?.folder || null);
+  const cwd = (sameMachine && rawCwd && isBroadDir(rawCwd, homeDir))
+    ? (nonBroadTerminalFolder(space, panesArr, homeDir) || rawCwd)
+    : rawCwd;
   const at = { cwd, on };
   if (pane && !pane.mod && cwd && sameMachine) {
     heldByTab?.set?.(pane.tab, at);

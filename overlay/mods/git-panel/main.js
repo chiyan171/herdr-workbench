@@ -18,7 +18,7 @@ import { createHash } from "crypto";
 import { mkdir, readdir, readFile, writeFile } from "fs/promises";
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, TextareaState, Textarea, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { appHome, spaces, panes, focused, exec, machines, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, window as app } from "herdr";
+import { appHome, spaces, panes, focused, exec, home, machines, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, window as app } from "herdr";
 import Menu, { any, height } from "./menu.js";
 import Naming from "./naming.js";
 import BranchPicker, { missingUpstreamBadge } from "./review-base.js";
@@ -154,12 +154,14 @@ const branchPill = (p) => p.kind === "head" || p.kind === "remote";
 const heldByTab = new Map();
 const heldBySpace = new Map();
 function location() {
+  const space = spaces().find((s) => s.active);
   return resolveWorkspaceLocation({
-    space: spaces().find((s) => s.active),
+    space,
     allPanes: panes(),
     focused: focused(),
     heldByTab,
     heldBySpace,
+    homeDir: space?.machine ? "" : home(),
   });
 }
 

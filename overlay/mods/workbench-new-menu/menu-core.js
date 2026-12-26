@@ -61,3 +61,23 @@ export function computeNewMenuHeight(choicesCount, hasStatusRow = false) {
     scrolls: rows > MAX_VISIBLE_AGENT_ROWS,
   };
 }
+
+function isBroadDir(dir) {
+  if (typeof dir !== "string" || !dir.trim()) return false;
+  const s = dir.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  return s === "/" || /^[a-zA-Z]:\/?$/.test(s)
+    || /^\/(Users|home)\/[^/]+$/.test(s) || /^[a-zA-Z]:\/Users\/[^/]+$/i.test(s) || s === "/root";
+}
+
+// Pick the target folder for a new tab/agent/worktree in `space` without falling back to bare $HOME
+// when another terminal in the same space already holds the project folder.
+export function resolveNewTabFolder(space, allPanes) {
+  const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
+  const spaceTerms = (Array.isArray(allPanes) ? allPanes : [])
+    .filter((p) => p?.terminal && p.cwd && tabIds.has(p.tab));
+  const focusedPane = spaceTerms.find((p) => p.focused) ?? null;
+  if (focusedPane && !isBroadDir(focusedPane.cwd)) return focusedPane.cwd;
+  const projectPane = spaceTerms.find((p) => !isBroadDir(p.cwd)) ?? null;
+  if (projectPane) return projectPane.cwd;
+  return focusedPane?.cwd || spaceTerms[0]?.cwd || space?.folder || null;
+}

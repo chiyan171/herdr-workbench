@@ -40,6 +40,7 @@ import { exec, shared, setShared, home, window as app } from "herdr";
 import { readdir } from "fs/promises";
 import { isOwnPlace, READ, parseStatus, parseWorktrees } from "./git.js";
 import { guard, probe } from "./git-guard.js";
+import { isBroadDir } from "./git-state.js";
 import { fileExists, isWinPlatform } from "./platform-runtime.js";
 import { normSlash, pathParent } from "./paths.js";
 import { goneLoss, losesMore, lossCount, worktreeLoss } from "./worktree-loss.js";
@@ -76,12 +77,7 @@ export function take(mine) {
 const BELOW = 'find "$1" -maxdepth "$2" \\( -name node_modules -o -name .venv -o -name venv -o -name target -o -name vendor -o -name uploads -o -name Library -o -name .cache -o -name .Trash \\) -prune -o -name .git -print -prune 2>/dev/null | head -n 80';
 const SKIP_BELOW = new Set(["node_modules", ".venv", "venv", "target", "vendor", "uploads", "Library", ".cache", ".Trash", ".git"]);
 // A folder that is not searched: a home folder, or the top of the disk, is too much to read.
-const tooWide = (dir) => {
-  const s = normSlash(dir).replace(/\/+$/, "") || "/";
-  const h = normSlash(home()).replace(/\/+$/, "");
-  return s === "/" || /^[a-zA-Z]:\/?$/.test(s) || (h && s.toLowerCase() === h.toLowerCase())
-    || /^\/(Users|home)\/[^/]+$/.test(s) || /^[a-zA-Z]:\/Users\/[^/]+$/i.test(s) || s === "/root";
-};
+const tooWide = (dir) => isBroadDir(dir, home());
 
 // The repositories inside `dir` (not `dir` itself), as their top folders, sorted.
 export async function below(dir, on, depth) {
