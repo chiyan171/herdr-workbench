@@ -76,7 +76,7 @@ const GREEN = "#3fae6a";
 
 // Type, px at zoom 1: words in the app's UI font, every figure in MONO.
 const MONO = "Geist Mono";
-const LABEL = 11.5, BODY = 13, SECTION = 15, FIGURE = 20, HEADLINE = 28;
+const LABEL = 11, BODY = 13, SECTION = 15, FIGURE = 20, HEADLINE = 28;
 const ROW_H_ = 20;
 const PAD = 24;
 const HEAD_H = 44;
@@ -692,22 +692,22 @@ export default class Usage extends View {
     const now = Date.now();
     const s = this.snap;
     const working = agents().filter((a) => a.status === "working").length;
-    const el = h_flex().flex_none().h(HEAD_H).px(PAD).gap(14).items_center()
+    const el = h_flex().flex_none().h(HEAD_H).px(PAD).gap(12).items_center()
       .child(div().text_size(SECTION).font_semibold().child("Agent Usage"));
     if (working > 0) {
-      el.child(h_flex().gap(7).items_center().text_size(BODY).text_color(t.muted)
-        .child(div().size(6).rounded(3).flex_none().bg(t.working).loop("opacity", { from: 0.25, to: 1, period: 1600 }))
+      el.child(h_flex().gap(8).items_center().text_size(BODY).text_color(t.muted)
+        .child(div().size(6).rounded(4).flex_none().bg(t.working).loop("opacity", { from: 0.25, to: 1, period: 1600 }))
         .child(div().child(`${working} ${working === 1 ? "agent" : "agents"} working`)));
     }
     el.child(div().flex_1());
     const hidden = this.hidden();
-    el.child(div().id("usage-names").px(7).py(3).rounded(4).cursor_pointer().text_size(LABEL).text_color(hidden ? t.foreground : t.muted)
+    el.child(div().id("usage-names").px(8).py(2).rounded(4).cursor_pointer().text_size(LABEL).text_color(hidden ? t.foreground : t.muted)
       .when(hidden, (d) => d.bg(t.selected))
       .hover((st) => st.bg(t.hover).text_color(t.foreground))
       .on_click(() => this.flipNames())
       .child(hidden ? "Show names" : "Hide names"));
     el.child(div().text_size(LABEL).text_color(t.muted).child(s ? `updated ${ago(s.at, now)}` : this.busy ? "reading…" : ""))
-      .child(h_flex().id("usage-refresh").gap(5).items_center().px(5).py(3).ml(-8).rounded(4).cursor_pointer().text_color(t.muted)
+      .child(h_flex().id("usage-refresh").gap(6).items_center().px(6).py(2).ml(-8).rounded(4).cursor_pointer().text_color(t.muted)
         .hover((st) => st.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => cx.spawn(async (cx) => this.collect(cx)))
         .child(this.busy ? svg(SPINNER).size(13).spin(900) : svg("mods/agent-usage/refresh.svg").size(13))
@@ -727,13 +727,13 @@ export default class Usage extends View {
   headline(t, lay) {
     const notes = this.reading().verdicts;
     const row = (lay.stackNotes ? v_flex() : h_flex()).flex_none().min_h(lay.headlineH)
-      .px(PAD).pt(6).pb(10).gap(lay.stackNotes ? 8 : CHART_GAP);
+      .px(PAD).pt(6).pb(8).gap(lay.stackNotes ? 8 : CHART_GAP);
     const size = lay.stackNotes ? 19 : lay.W >= 1100 ? HEADLINE : 22;
     const draw = (v) => {
       const stale = v.agent === "claude" && (this.age() ?? 0) > STALE_DIM;
-      const note = h_flex().min_w(0).gap(10)
-        .child(div().w(3).flex_none().self_stretch().rounded(1.5).bg(stale ? t.dim : levelColor(v.level, t)))
-        .child(v_flex().flex_1().min_w(0).gap(3)
+      const note = h_flex().min_w(0).gap(8)
+        .child(div().w(3).flex_none().self_stretch().rounded(4).bg(stale ? t.dim : levelColor(v.level, t)))
+        .child(v_flex().flex_1().min_w(0).gap(4)
           .child(div().text_size(size).line_height(1.15).font_semibold().text_color(stale ? t.dim : t.foreground).child(v.one))
           .when(Boolean(v.two), (d) => d.child(div().text_size(BODY).text_color(stale ? t.dim : t.muted).child(v.two))));
       return lay.stackNotes ? note : note.flex_1();
@@ -777,8 +777,8 @@ export default class Usage extends View {
     const dryTime = p?.runsOutAt ? dryAt(p.runsOutAt) : null;
     const end = out ? 100 : Math.min(100, p?.projected ?? b.pct);
     // Row 1: the name, the plan; where it stands.
-    const row1 = h_flex().h(NAME_H).flex_none().gap(10).items_center().text_color(dim ? t.dim : t.foreground)
-      .child(h_flex().gap(7).items_center().child(agentIcon(r.agent, 15)).child(div().text_size(SECTION).font_semibold().child(r.name)))
+    const row1 = h_flex().h(NAME_H).flex_none().gap(8).items_center().text_color(dim ? t.dim : t.foreground)
+      .child(h_flex().gap(8).items_center().child(agentIcon(r.agent, 15)).child(div().text_size(SECTION).font_semibold().child(r.name)))
       .when(Boolean(r.plan), (d) => d.child(div().text_size(BODY).text_color(t.dim).child(r.plan)))
       .child(div().flex_1());
     if (stale) {
@@ -802,7 +802,7 @@ export default class Usage extends View {
       .child(row1);
     if (!W) return el.child(div().h(BAR_H + TICKS_H));
     // Row 2: the bar.
-    const bar = div().relative().mt(4).w(W).h(BAR_H).flex_none().rounded(5).bg(t.hover);
+    const bar = div().relative().mt(4).w(W).h(BAR_H).flex_none().rounded(6).bg(t.hover);
     let at = 0;
     const segs = [];
     if (r.week && r.view?.pts) {
@@ -823,14 +823,14 @@ export default class Usage extends View {
       const c = k === undefined ? t.muted : k === null ? t.dim : this.color(k, t);
       const seg = div().id(`usage-rs-${r.id}-${i}`).absolute().left(w0).top(0).w(w1 - w0).h(BAR_H)
         .bg(dim ? t.dim : fade(c, lit ? 1 : 0.3)).border_r(2).border_color(t.popover)
-        .when(i === 0, (d) => d.rounded_l(5));
+        .when(i === 0, (d) => d.rounded_l(6));
       if (k !== undefined) seg.on_hover((on, cx) => (on ? this.hoverOn(k, cx, r.id) : this.hoverOff(k, cx)));
       // A segment wide enough carries its name and points.
       if (k !== undefined) {
         const nm = k === null ? "other" : this.name(k);
         const pts = String(Math.round(v));
         if (w1 - w0 - 2 >= textW(nm, LABEL) + pts.length * 7.5 + 16) {
-          seg.child(h_flex().size_full().px(7).gap(5).items_center().text_size(LABEL).text_color(t.popover)
+          seg.child(h_flex().size_full().px(8).gap(6).items_center().text_size(LABEL).text_color(t.popover)
             .child(div().min_w(0).truncate().font_semibold().child(nm))
             .child(div().font_family(MONO).child(pts)));
         }
@@ -847,7 +847,7 @@ export default class Usage extends View {
       if (hp) hatch.child(window.paint_path(hp, Background.pattern_slash(fade(hc, 0.75), 1.5, 6)).absolute().top(0).left(0).size_full());
       bar.child(hatch);
       if (dryInside) {
-        bar.child(div().absolute().right(8).top(5).px(5).h(16).rounded(3).bg(t.popover).flex().items_center()
+        bar.child(div().absolute().right(8).top(5).px(6).h(16).rounded(4).bg(t.popover).flex().items_center()
           .text_size(LABEL).text_color(dim ? t.dim : tone).whitespace_nowrap().child(dryWords));
       }
     }
@@ -866,7 +866,7 @@ export default class Usage extends View {
         const words = `${this.name(k)}  ${Math.round(v0)} ${Math.round(v0) === 1 ? "point" : "points"}`;
         const cw = textW(words, LABEL) + 16;
         const cxp = Math.max(0, Math.min(W - cw, x(a0 + v0 / 2) - cw / 2));
-        bar.child(div().absolute().left(cxp).top(-24).h(20).px(7).rounded(4).bg(t.popover).border(1).border_color(t.border)
+        bar.child(div().absolute().left(cxp).top(-24).h(20).px(8).rounded(4).bg(t.popover).border(1).border_color(t.border)
           .flex().items_center().text_size(LABEL).whitespace_nowrap().child(words));
       }
     }
@@ -996,7 +996,7 @@ export default class Usage extends View {
     const f = this.focused();
     for (const agent of this.weekly()) {
       const on = agent === f;
-      el.child(h_flex().id(`usage-focus-${agent}`).gap(7).items_center().cursor_pointer().text_color(on ? t.foreground : t.muted)
+      el.child(h_flex().id(`usage-focus-${agent}`).gap(8).items_center().cursor_pointer().text_color(on ? t.foreground : t.muted)
         .when(on, (d) => d.font_semibold())
         .when(!on, (d) => d.hover((st) => st.text_color(t.foreground)))
         .on_click((_e, cx) => { this.focus = agent; cx.notify(); })
@@ -1033,7 +1033,7 @@ export default class Usage extends View {
   // at the right, which carries the note on the nights.
   column(t, agent, lay, tabs, last) {
     const title = h_flex().flex_none().h(CHART_TITLE).mb(6).gap(8).items_center()
-      .child(tabs ? this.switcher(t) : h_flex().gap(7).items_center().text_size(BODY).font_semibold()
+      .child(tabs ? this.switcher(t) : h_flex().gap(8).items_center().text_size(BODY).font_semibold()
         .child(agentIcon(agent, 14)).child(div().child(`${AGENTS[agent]} week`)))
       .child(div().flex_1());
     if (last) title.child(div().text_size(LABEL).text_color(t.dim).whitespace_nowrap().child("shaded: 00–08, not counted"));
@@ -1117,7 +1117,7 @@ export default class Usage extends View {
         rects.push([ex - 5, ey - 5, ex + 5, ey + 5]);
         // How long it stays dry, on a chip at the foot of the stretch, clear of the lines.
         const words = `dry for ${dur(w.end - dryTime)}`;
-        box.child(div().absolute().left(ex + 6).top(y1 - 22).px(4).py(1).rounded(2).bg(t.popover).text_size(LABEL).text_color(tone).whitespace_nowrap().child(words));
+        box.child(div().absolute().left(ex + 6).top(y1 - 22).px(4).py(2).rounded(4).bg(t.popover).text_size(LABEL).text_color(tone).whitespace_nowrap().child(words));
         rects.push([ex + 6, y1 - 22, ex + 6 + textW(words, LABEL) + 8, y1 - 4]);
       } else {
         const words = `heading for ${Math.round(w.pace.projected)}%`;
@@ -1137,14 +1137,14 @@ export default class Usage extends View {
     let ly = Math.max(y0 + 2, yl + 4);
     if (ly + evenH > y1 || hits([lx, ly, x1, ly + evenH])) ly = Math.max(0, yl - evenH - 4);
     const onHatch = dryTime !== null && lx >= x(dryTime) - 2;
-    box.child(div().absolute().right(size.width - x1).top(ly).px(4).h(evenH).flex().items_center().rounded(2).when(onHatch, (d) => d.bg(t.popover))
+    box.child(div().absolute().right(size.width - x1).top(ly).px(4).h(evenH).flex().items_center().rounded(4).when(onHatch, (d) => d.bg(t.popover))
       .text_size(LABEL).text_color(t.muted).whitespace_nowrap().child("even pace"));
     rects.push([lx, ly, x1, ly + evenH]);
     // Now: a hairline, and the dot at the reading, which pulses while a Herdr agent of this
     // chart's kind works (a Codex agent on Codex's chart only). Who works where is Burning now's.
     box.child(div().absolute().left(x(now)).top(y0).w(1).h(y1 - y0).bg(fade(t.foreground, 0.22)));
     const busy = agents().some((a) => a.status === "working" && (w.agent === "codex") === isCodex(a));
-    box.child(div().absolute().left(x(now) - 3.5).top(y(usedNow) - 3.5).size(7).rounded(3.5).bg(t.foreground)
+    box.child(div().absolute().left(x(now) - 3.5).top(y(usedNow) - 3.5).size(7).rounded(4).bg(t.foreground)
       .when(busy, (d) => d.loop("opacity", pulse)));
     // The pointer's hour: a hairline, and the reading at the top of the chart.
     if (this.hoverAgent === agent && this.hoverAt !== null && this.hoverAt >= w.start && this.hoverAt <= w.end) {
@@ -1193,7 +1193,7 @@ export default class Usage extends View {
   // An agent's Burning now, under its chart: the heading, with what 1% of its week costs at the
   // right, then its projects of the last hour. Every agent's takes the same height.
   side(t, agent, lines) {
-    const el = v_flex().flex_none().h(burnH(lines)).pt(10);
+    const el = v_flex().flex_none().h(burnH(lines)).pt(8);
     const head = h_flex().flex_none().h(20).gap(8).items_center()
       .child(div().text_size(BODY).font_semibold().child("Burning now"))
       .child(div().text_size(LABEL).text_color(t.dim).child("last hour"))
@@ -1201,7 +1201,7 @@ export default class Usage extends View {
     // What one percent of the limit costs at API prices, once there is enough to say.
     const w = this.snap.weeks?.[agent];
     if (w && !w.none && w.pct >= 5 && w.cost > 0) {
-      head.child(h_flex().gap(5).items_center().text_size(LABEL).text_color(t.muted)
+      head.child(h_flex().gap(6).items_center().text_size(LABEL).text_color(t.muted)
         .child(div().child("1% ≈"))
         .child(div().font_family(MONO).text_size(BODY).text_color(t.foreground).child(cents(w.cost / w.pct))));
     }
@@ -1235,7 +1235,7 @@ export default class Usage extends View {
         .child(div().min_w(0).truncate().child(this.name(x.p)))
         // Herdr's agents at work there: a pulsing dot in the working color and their number.
         .when(list.length > 0, (d) => d.child(h_flex().flex_none().gap(4).items_center().text_size(LABEL).text_color(t.dim)
-          .child(div().size(5).rounded(2.5).flex_none().bg(t.working).loop("opacity", pulse))
+          .child(div().size(5).rounded(4).flex_none().bg(t.working).loop("opacity", pulse))
           .child(div().child(`${list.length} ${list.length === 1 ? "agent" : "agents"}`))))
         .child(div().flex_1())
         .child(div().flex_none().font_family(MONO).child(tokens(x.tok60 ?? 0)))
@@ -1260,7 +1260,7 @@ export default class Usage extends View {
   toolbar(t, rv, range, lay) {
     const hb = this.hoverBar !== null && rv?.bars?.[this.hoverBar] ? rv.bars[this.hoverBar] : null;
     const hp = !hb && this.hoverProject && rv ? rv.projects.find((p) => p.key === this.hoverProject) : null;
-    const line = h_flex().flex_none().h(34).px(PAD).gap(16).items_center().text_size(BODY).child(this.tabs(t));
+    const line = h_flex().flex_none().h(36).px(PAD).gap(16).items_center().text_size(BODY).child(this.tabs(t));
     let fig = null;
     if (hb) {
       line.child(div().text_size(SECTION).font_semibold().whitespace_nowrap().child(this.barTitle(rv, hb)));
@@ -1270,7 +1270,7 @@ export default class Usage extends View {
       fig = { T: hp.T, tok: hp.tok, cost: hp.cost, est: hp.est };
     } else {
       if (this.filter && (this.snap?.projects?.[this.filter] || this.filter === SCRATCH_KEY)) {
-        line.child(h_flex().gap(4).items_center().px(8).h(24).rounded(5).bg(t.selected)
+        line.child(h_flex().gap(4).items_center().px(8).h(24).rounded(6).bg(t.selected)
           .child(div().size(8).rounded(4).flex_none().bg(this.color(this.filter, t)))
           .child(div().ml(2).max_w(200).truncate().font_semibold().child(this.name(this.filter)))
           .child(div().id("usage-unfilter").px(4).rounded(4).cursor_pointer().text_color(t.muted)
@@ -1296,7 +1296,7 @@ export default class Usage extends View {
     } else if (rv?.empty) line.child(div().text_color(t.muted).child(range.empty));
     line.child(div().flex_1());
     if (fig && fig.cost > 0) {
-      line.child(h_flex().gap(5).items_baseline().text_color(t.muted)
+      line.child(h_flex().gap(6).items_baseline().text_color(t.muted)
         .child(div().font_family(MONO).text_size(BODY).text_color(t.foreground).child(money(fig.cost, fig.est)))
         .child(div().child("at API prices")));
     }
@@ -1311,7 +1311,7 @@ export default class Usage extends View {
   tabs(t) {
     return h_flex().gap(2).items_center().children(RANGES.map((r, i) => {
       const on = r.id === this.range;
-      return h_flex().id(`usage-range-${r.id}`).gap(5).px(9).py(3).rounded(5).text_size(BODY).cursor_pointer()
+      return h_flex().id(`usage-range-${r.id}`).gap(6).px(8).py(2).rounded(6).text_size(BODY).cursor_pointer()
         .text_color(on ? t.foreground : t.muted)
         .when(on, (d) => d.bg(t.selected))
         .when(!on, (d) => d.hover((st) => st.bg(t.hover).text_color(t.foreground)))
@@ -1339,7 +1339,7 @@ export default class Usage extends View {
   // ---------------------------------------------------------------- the columns
 
   title(text, right, t) {
-    const el = h_flex().flex_none().h(22).mb(6).items_center().child(div().flex_1().text_size(SECTION).font_semibold().child(text));
+    const el = h_flex().flex_none().h(24).mb(6).items_center().child(div().flex_1().text_size(SECTION).font_semibold().child(text));
     if (right) el.child(div().text_size(LABEL).text_color(t.dim).child(right));
     return el;
   }
@@ -1364,7 +1364,7 @@ export default class Usage extends View {
   }
 
   projects(t, rv, lay) {
-    const el = v_flex().w(lay.three ? "36%" : "50%").min_w(0).h_full().pl(PAD).pr(16).pt(14).child(this.title("Projects", null, t));
+    const el = v_flex().w(lay.three ? "36%" : "50%").min_w(0).h_full().pl(PAD).pr(16).pt(12).child(this.title("Projects", null, t));
     const list = v_flex().id("usage-projects").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.projectsScroll)
       .on_hover((on, cx) => { if (!on && this.hoverProject && !this.hoverRuler) { this.hoverProject = null; cx.notify(); } });
     if (!rv || !rv.projects.length) return el.child(this.contain("usage-projects-wheel", list, this.projectsScroll));
@@ -1422,11 +1422,11 @@ export default class Usage extends View {
 
   // The range's bars, then its biggest sessions.
   middle(t, rv, lay) {
-    const el = v_flex().id("usage-middle").w(lay.three ? "36%" : "50%").min_w(0).h_full().pl(16).pr(lay.three ? 16 : PAD).pt(14).overflow_hidden();
+    const el = v_flex().id("usage-middle").w(lay.three ? "36%" : "50%").min_w(0).h_full().pl(16).pr(lay.three ? 16 : PAD).pt(12).overflow_hidden();
     if (!rv) return el;
     el.child(this.bars(t, rv));
     if (this.snap?.hasTop) {
-      el.child(div().h(12).flex_none());
+      el.child(div().h(16).flex_none());
       // "All" has no sessions older than the collector's 31 days.
       el.child(this.title(rv.id === "all" ? "Biggest sessions, last 31 days" : "Biggest sessions", null, t));
       if (!rv.biggest?.length) el.child(div().h(ROW_H).text_size(BODY).text_color(t.dim).child("None in this range"));
@@ -1446,7 +1446,7 @@ export default class Usage extends View {
             .child(div().flex_1().min_w(0).truncate().child(title))
             .child(div().flex_none().font_family(MONO).child(tokens(s.tok)))
             .child(div().w(USD_W).flex_none().text_right().font_family(MONO).text_color(t.dim).child(s.cost > 0 ? money(s.cost, s.est) : "")))
-          .child(h_flex().gap(5).items_center().text_size(LABEL).line_height(1.3).text_color(t.muted)
+          .child(h_flex().gap(6).items_center().text_size(LABEL).line_height(1.3).text_color(t.muted)
             .child(agentIcon(s.agent ?? "claude", 11))
             .child(div().min_w(0).truncate().child(bits.filter(Boolean).join(", ")))));
       });
@@ -1479,7 +1479,7 @@ export default class Usage extends View {
     rv.bars.forEach((b, i) => {
       // The last bar (today, this hour, this week) is not over yet: drawn lighter.
       const open = i === n - 1;
-      const stack = v_flex().w_full().justify_end().rounded_t(3).overflow_hidden();
+      const stack = v_flex().w_full().justify_end().rounded_t(4).overflow_hidden();
       let top = true;
       for (let s = b.segs.length - 1; s >= 0; s--) {
         const v = b.segs[s];
@@ -1503,7 +1503,7 @@ export default class Usage extends View {
         .child(stack));
       const tick = this.barTick(rv, b, i, n);
       // Centered under its own bar; the last one's ends with it, so it is never cut.
-      labels.child(div().flex_1().min_w(0).pt(3).flex().when(i === n - 1 && n > 10, (d) => d.justify_end()).when(i < n - 1 || n <= 10, (d) => d.justify_center())
+      labels.child(div().flex_1().min_w(0).pt(2).flex().when(i === n - 1 && n > 10, (d) => d.justify_end()).when(i < n - 1 || n <= 10, (d) => d.justify_center())
         .text_size(LABEL).text_color(t.dim).whitespace_nowrap().child(tick ?? ""));
     });
     area.child(bars);
@@ -1520,7 +1520,7 @@ export default class Usage extends View {
   barRow(t, { id, name, indent, bar, color, T, part }) {
     const r = (id ? h_flex().id(id) : h_flex()).flex_none().h(ROW_H).gap(8).items_center().text_size(BODY)
       .child(h_flex().flex_1().min_w(0).gap(6).items_center().pl(indent ?? 0).children(name))
-      .child(div().w(TRACK_W).h(3).flex_none().child(div().h_full().rounded(1.5).w(Math.max(bar > 0 ? 1 : 0, Math.min(1, bar) * TRACK_W)).bg(color ?? t.muted)));
+      .child(div().w(TRACK_W).h(3).flex_none().child(div().h_full().rounded(4).w(Math.max(bar > 0 ? 1 : 0, Math.min(1, bar) * TRACK_W)).bg(color ?? t.muted)));
     if (T !== undefined) r.child(div().w(TOK_W).flex_none().text_right().whitespace_nowrap().font_family(MONO).child(tokens(T)));
     r.child(div().w(SHARE_W).flex_none().text_right().font_family(MONO).text_color(t.muted).child(share(part)));
     return r;
@@ -1530,7 +1530,7 @@ export default class Usage extends View {
   // folded); a click folds or unfolds it. `big`: drawn as a column's title.
   groupHead(t, id, name, agent, figures, big = false) {
     const shut = Boolean(this.folds[id]);
-    const el = h_flex().id(`usage-fold-${id}`).flex_none().h(big ? 22 : ROW_H).when(big, (d) => d.mb(6)).gap(6).px(4).mx(-4).rounded(4)
+    const el = h_flex().id(`usage-fold-${id}`).flex_none().h(big ? 24 : ROW_H).when(big, (d) => d.mb(6)).gap(6).px(4).mx(-4).rounded(4)
       .items_center().text_size(big ? SECTION : BODY).cursor_pointer()
       .hover((st) => st.bg(t.hover))
       .on_click((_e, cx) => this.fold(id, cx))
@@ -1545,7 +1545,7 @@ export default class Usage extends View {
   // pinned under them; with two, the left half of the row under them.
   models(t, rv, lay) {
     const three = lay.three;
-    const el = v_flex().id("usage-models-col").min_w(0).pt(14)
+    const el = v_flex().id("usage-models-col").min_w(0).pt(12)
       .when(three, (d) => d.w("28%").h_full().pl(16).pr(PAD))
       .when(!three, (d) => d.w("50%").pl(PAD).pr(16));
     el.child(this.title("Models", null, t));
@@ -1592,8 +1592,8 @@ export default class Usage extends View {
     // chevron where there are containers to fold, the name in semibold, at the model rows'
     // indent), their containers one indent further.
     const el = v_flex().flex_none()
-      .when(pinned, (d) => d.pt(10).pb(10).border_t(1).border_color(t.border))
-      .when(!pinned, (d) => d.w("50%").min_w(0).pl(16).pr(PAD).pt(14));
+      .when(pinned, (d) => d.pt(8).pb(8).border_t(1).border_color(t.border))
+      .when(!pinned, (d) => d.w("50%").min_w(0).pl(16).pr(PAD).pt(12));
     const ms = rv?.machines ?? [];
     el.child(this.title("Machines", null, t));
     if (!rv) return el;
@@ -1623,7 +1623,7 @@ export default class Usage extends View {
     });
     for (const st of this.snap.machines ?? []) {
       if (seen.has(st.name)) continue;
-      el.child(h_flex().flex_none().h(ROW_H).gap(10).pl(CHILD).items_center().text_size(BODY)
+      el.child(h_flex().flex_none().h(ROW_H).gap(8).pl(CHILD).items_center().text_size(BODY)
         .child(div().flex_1().truncate().font_semibold().child(this.machineName(st.name)))
         .child(div().text_color(t.dim).child(st.ok ? "idle" : "unreachable")));
     }
@@ -1634,7 +1634,7 @@ export default class Usage extends View {
     }
     if (!docker.length && this.snap.blocked) el.child(div().text_size(LABEL).text_color(t.dim).mt(2).child("OrbStack did not answer"));
     if (this.hasSettings && (docker.length || this.snap.blocked)) {
-      el.child(v_flex().mt(6).gap(3).text_size(LABEL)
+      el.child(v_flex().mt(6).gap(4).text_size(LABEL)
         .child(div().text_color(t.muted).child("Don’t use devcontainers for Claude Code or Codex? Turn off Collect devcontainer usage in Power Tools Settings → Agent Usage."))
         .child(div().id("usage-open-settings").self_start().text_color(t.accent).cursor_pointer()
           .hover(s => s.text_color(t.foreground))
@@ -1689,7 +1689,7 @@ export default class Usage extends View {
   // right edge. Narrow: the calendar, then the records and the earlier weeks under it.
   year(t, lay) {
     const y = this.snap?.year;
-    const el = v_flex().flex_none().px(PAD).pt(10).pb(10).border_t(1).border_color(t.border).id("usage-year");
+    const el = v_flex().flex_none().px(PAD).pt(8).pb(8).border_t(1).border_color(t.border).id("usage-year");
     if (!y) return el;
     const pitch = lay.pitch, cell = pitch - CELL_GAP;
     const split = y.split ?? null;
@@ -1697,7 +1697,7 @@ export default class Usage extends View {
     const g = this.gridPaths("year", y.steps, YEAR_WEEKS, 7, pitch, pitch, CELL_GAP, split);
     const gridW = colX(YEAR_WEEKS - 1) + pitch;
     const cal = v_flex().flex_none();
-    const months = div().relative().h(15).ml(YEAR_LABELS).w(gridW);
+    const months = div().relative().h(16).ml(YEAR_LABELS).w(gridW);
     for (const [c, name] of y.months) months.child(div().absolute().left(colX(c)).top(0).text_size(LABEL - 1).text_color(t.dim).child(name));
     const days = div().relative().w(YEAR_LABELS).h(pitch * 7).flex_none();
     for (const [r, d] of [[0, "Mon"], [2, "Wed"], [4, "Fri"]]) days.child(div().absolute().left(0).top(r * pitch + cell / 2 - 7).text_size(LABEL - 1).text_color(t.dim).child(d));
@@ -1716,7 +1716,7 @@ export default class Usage extends View {
       cells.child(div().absolute().left(colX(c) - 1).top(r * pitch - 1).size(cell + 2).border(1).border_color(t.foreground));
     }
     cal.child(months).child(h_flex().items_start().child(days).child(cells));
-    cal.child(h_flex().mt(5).ml(YEAR_LABELS).w(gridW).h(14).gap(12).items_center()
+    cal.child(h_flex().mt(5).ml(YEAR_LABELS).w(gridW).h(16).gap(12).items_center()
       .child(div().flex_1().min_w(0).truncate().text_size(LABEL).text_color(t.dim).child(this.hoverDay !== null ? this.dayWords(y, this.hoverDay) : y.caption))
       .child(this.heatKey(t, cell)));
     // The title and the records.
@@ -1774,9 +1774,9 @@ export default class Usage extends View {
           if (hov) { if (!on) { this.hoverWeek = { agent, resets: wk.resets, peak: wk.peak }; cx.notify(); } }
           else if (this.hoverWeek?.agent === agent && this.hoverWeek?.resets === wk.resets) { this.hoverWeek = null; cx.notify(); }
         })
-        .child(div().absolute().left(0).top(0).w(bw).h(h).rounded(1.5).bg(on ? t.selected : t.hover))
-        .child(div().absolute().left(0).top(h - v).w(bw).h(v).rounded(1.5).bg(levelColor(endLevel(wk.peak), t)));
-      if (wk.peak >= 100) bar.child(div().absolute().left(0).top(0).w(bw).h(2).rounded_t(1.5).bg(t.foreground));
+        .child(div().absolute().left(0).top(0).w(bw).h(h).rounded(4).bg(on ? t.selected : t.hover))
+        .child(div().absolute().left(0).top(h - v).w(bw).h(v).rounded(4).bg(levelColor(endLevel(wk.peak), t)));
+      if (wk.peak >= 100) bar.child(div().absolute().left(0).top(0).w(bw).h(2).rounded_t(4).bg(t.foreground));
       area.child(bar);
     });
     const last = shown[shown.length - 1];
@@ -1877,7 +1877,7 @@ export default class Usage extends View {
     body.child(this.rulers(t));
     body.child(this.charts(t, lay));
     // Zone two: where it went. Three columns, or two with Models and Machines under them.
-    const two = v_flex().flex_none().pt(10).border_t(1).border_color(t.border).child(this.toolbar(t, rv, range, lay));
+    const two = v_flex().flex_none().pt(8).border_t(1).border_color(t.border).child(this.toolbar(t, rv, range, lay));
     const top = h_flex().flex_none().h(lay.lower).child(this.projects(t, rv, lay)).child(this.middle(t, rv, lay));
     if (lay.three) two.child(top.child(this.models(t, rv, lay)));
     else two.child(top).child(h_flex().flex_none().items_start().pb(12).child(this.models(t, rv, lay)).child(this.machines(t, rv, false)));
@@ -1887,12 +1887,12 @@ export default class Usage extends View {
     this.build(cx);
     root.child(body);
     if (this.failed) {
-      root.child(h_flex().id("usage-failed-toast").absolute().bottom(14).left(0).right(0).justify_center().px(14)
-        .child(h_flex().max_w(520).px(12).h(34).gap(10).items_center().rounded(9).bg(t.popover).border_1().border_color(t.ansi1).shadow_md().text_size(BODY)
+      root.child(h_flex().id("usage-failed-toast").absolute().bottom(14).left(0).right(0).justify_center().px(12)
+        .child(h_flex().max_w(520).px(12).h(36).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(t.ansi1).shadow_md().text_size(BODY)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
           .child(div().flex_1().min_w(0).truncate().text_color(t.ansi1).child(this.failed))
-          .child(div().id("usage-retry").px(8).py(3).rounded(5).cursor_pointer().text_color(t.muted)
+          .child(div().id("usage-retry").px(8).py(2).rounded(6).cursor_pointer().text_color(t.muted)
             .hover((st) => st.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.spawn(async (cx) => this.collect(cx)); })
             .child("Try again"))));

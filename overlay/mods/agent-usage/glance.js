@@ -220,30 +220,30 @@ export default class Glance {
     const el = v_flex().id("usage-side").size_full().px(16).justify_center().gap(4).cursor_pointer()
       .hover((st) => st.bg(t.hover)).on_click(() => this.open());
     if (!rows.length) return el.child(h_flex().items_center()
-      .child(div().flex_1().text_size(11.5).text_color(t.dim).child("No reading yet"))
+      .child(div().flex_1().text_size(12).text_color(t.dim).child("No reading yet"))
       .child(this.refreshButton(t)));
 
     const mono = MONO();
     if (rows.length === 1) {
       const x = rows[0];
-      el.child(h_flex().gap(5).items_center()
+      el.child(h_flex().gap(6).items_center()
         .child(agentIcon(x.agent, 12))
-        .child(div().flex_1().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.weekly ? `${x.label} week` : x.label))
+        .child(div().flex_1().text_size(12).text_color(x.old ? t.dim : t.muted).child(x.weekly ? `${x.label} week` : x.label))
         .child(div().font_family(mono).text_size(13).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`)));
       el.child(this.track(t, x, 4, 8));
     } else {
-      el.gap(5);
+      el.gap(6);
       for (const x of rows) {
-        const row = h_flex().id(`usage-row-${x.agent}`).h(13).gap(width < 210 ? 4 : 8).items_center()
+        const row = h_flex().id(`usage-row-${x.agent}`).h(16).gap(width < 210 ? 4 : 8).items_center()
           .when(width < 250, (d) => d.tooltip(this.tip(x)))
           .on_hover((over, cx) => {
             if (!over && this.hoverAgent !== x.agent) return;
             this.hoverAgent = over ? x.agent : null;
             cx.notify();
           });
-        row.child(h_flex().w(width < 210 ? 62 : 74).flex_none().gap(5).items_center()
+        row.child(h_flex().w(width < 210 ? 62 : 74).flex_none().gap(6).items_center()
           .child(agentIcon(x.agent, 12))
-          .child(div().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.label)))
+          .child(div().text_size(12).text_color(x.old ? t.dim : t.muted).child(x.label)))
           .child(div().flex_1().min_w(0).child(this.track(t, x, 4, 8)))
           .child(div().w(32).flex_none().text_right().font_family(mono).text_size(12).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`));
         el.child(row);
@@ -252,13 +252,13 @@ export default class Glance {
 
     const x = widgetForecast(rows, this.hoverAgent);
     const color = x.old ? t.dim : x.level === "ok" ? t.muted : levelColor(x.level, t);
-    const footer = h_flex().id("usage-forecast").gap(6).items_center().text_size(11.5)
+    const footer = h_flex().id("usage-forecast").gap(6).items_center().text_size(12)
       .tooltip(x.agent ? this.tip(x) : rows.map((r) => this.tip(r)).join("\n"))
       .when(Boolean(x.agent), (d) => d.child(agentIcon(x.agent, 12)))
       .child(div().flex_1().min_w(0).truncate().text_color(color).child(x.words));
     if (x.rate && width >= 250) footer.child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(x.rate));
     const working = agents().filter((a) => a.status === "working").length;
-    if (working) footer.child(div().size(5).rounded(2.5).flex_none().bg(t.working).loop("opacity", { from: 0.25, to: 1, period: 1600 }))
+    if (working) footer.child(div().size(5).rounded(4).flex_none().bg(t.working).loop("opacity", { from: 0.25, to: 1, period: 1600 }))
       .child(div().flex_none().text_color(t.muted).child(String(working)));
     return el.child(footer.child(this.refreshButton(t)));
   }
@@ -266,12 +266,12 @@ export default class Glance {
   rail(t, rows) {
     const el = v_flex().id("usage-rail").flex_1().w_full().items_center().justify_center().gap(2).cursor_pointer()
       .hover((st) => st.bg(t.hover)).on_click(() => this.open());
-    if (!rows.length) return el.child(div().text_size(11.5).text_color(t.dim).child("—"));
+    if (!rows.length) return el.child(div().text_size(12).text_color(t.dim).child("—"));
     for (const x of rows) {
       el.child(v_flex().id(`usage-rail-${x.agent}`).items_center().tooltip(this.tip(x))
-        .child(h_flex().gap(2).items_center().h(14)
+        .child(h_flex().gap(2).items_center().h(16)
           .child(agentIcon(x.agent, 10))
-          .child(div().font_family(MONO()).text_size(10.5).font_semibold().text_color(x.old ? t.dim : levelColor(x.level, t)).child(`${x.pct}%`)))
+          .child(div().font_family(MONO()).text_size(11).font_semibold().text_color(x.old ? t.dim : levelColor(x.level, t)).child(`${x.pct}%`)))
         .child(div().w(28).child(this.track(t, x, 2, 0))));
     }
     return el;

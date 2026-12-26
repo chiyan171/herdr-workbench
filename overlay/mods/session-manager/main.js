@@ -35,7 +35,7 @@ const DETAIL_CACHE_MAX = 256;
 const SUSPEND_DEADLINE_MS = 90000;
 const SWR_COOLDOWN_MS = 15000;
 const ROW_H = 52;
-const PROJ_ROW_H = 30;
+const PROJ_ROW_H = 28;
 const TRASH_BTN_W = 44;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
@@ -2338,9 +2338,9 @@ export default class SessionManager extends View {
 
   sessionRow(t, row) {
     if (row.type === "section") {
-      return h_flex().w_full().min_w(0).h(ROW_H).flex_none().px(10).pt(12).items_center().gap(6)
+      return h_flex().w_full().min_w(0).h(ROW_H).flex_none().px(12).pt(12).items_center().gap(6)
         .child(div().text_size(11).font_semibold().text_color(row.id === "live" ? t.ansi2 : t.dim).child(row.label.toUpperCase()))
-        .child(div().px(5).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10).text_color(t.muted).child(String(row.count)))
+        .child(div().px(6).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10).text_color(t.muted).child(String(row.count)))
         .child(div().flex_1().h(1).bg(t.border));
     }
 
@@ -2349,13 +2349,13 @@ export default class SessionManager extends View {
         .hover((s) => s.bg(t.hover))
         .child(svg(CHROME(row.collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim))
         .child(svg(CHROME("folder")).size(14).flex_none().text_color(row.isCurrent ? t.accent : t.muted))
-        .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(h_flex().gap(5).items_center()
-            .child(div().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground).child(row.name))
-            .when(row.isCurrent, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child("当前")))
-            .when(row.liveCount > 0, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.ansi2))))
-          .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(row.tidy)))
-        .child(div().flex_none().px(6).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(String(row.count)));
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(h_flex().gap(6).items_center()
+            .child(div().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground).child(row.name))
+            .when(row.isCurrent, (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "22")).text_size(10).text_color(t.accent).child("当前")))
+            .when(row.liveCount > 0, (e) => e.child(div().flex_none().w(6).h(6).rounded(4).bg(t.ansi2))))
+          .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(row.tidy)))
+        .child(div().flex_none().px(6).h(20).flex().items_center().rounded(9999).bg(t.raised).text_size(11).text_color(t.muted).child(String(row.count)));
     }
 
     const s = row.session, meta = agentMeta(s.agent);
@@ -2373,33 +2373,33 @@ export default class SessionManager extends View {
     const isCurrentTab = Boolean(this._activeTabId && (rowTabs.includes(this._activeTabId) || s._tabId === this._activeTabId));
 
     return h_flex().w_full().min_w(0).overflow_hidden().h(ROW_H).flex_none()
-      .pl(row.indent ? 20 : 8).pr(8).gap(8).items_center().rounded(7)
+      .pl(row.indent ? 20 : 8).pr(8).gap(8).items_center().rounded(8)
       .when(!inTrash, (e) => e.cursor_pointer().hover((x) => x.bg(t.hover)))
       .when(isChecked || isDetailSelected || isActionTarget, (e) => e.bg(tint(t.accent, "18")))
       .when(!isChecked && !isDetailSelected && !isActionTarget && row.live, (e) => e.bg(tint(t.ansi2, "10")))
       .when(this.batchMode, (e) => e.child(div().flex_none().w(16).h(16).flex().items_center().justify_center().rounded(4)
         .border_1().border_color(isChecked ? t.accent : t.border).bg(isChecked ? t.accent : t.background)
         .text_size(10).font_semibold().text_color(isChecked ? t.background : t.dim).child(isChecked ? "✓" : "")))
-      .child(v_flex().flex_1().min_w(0).gap(3)
+      .child(v_flex().flex_1().min_w(0).gap(4)
         // Line 1: status dot + agent badge + title + time
-        .child(h_flex().w_full().min_w(0).gap(5).items_center()
+        .child(h_flex().w_full().min_w(0).gap(6).items_center()
           .when(row.live, (e) => e.child(div().flex_none().w(7).h(7).rounded(4).bg(t.ansi2)))
-          .when(isRowSuspended, (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.blocked, "22")).text_size(9).font_medium().text_color(t.blocked).child("已挂起")))
-          .when(isCurrentTab, (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.accent, "24")).text_size(9).font_semibold().text_color(t.accent).child("当前")))
-          .when(Boolean(s.pinned), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
-          .when(Boolean(s.archived || s.hidden), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
-          .when(Boolean(s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.blocked, "1e")).text_size(9).text_color(t.blocked).child("定时")))
-          .when(Boolean(s.is_subagent && !s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("子代理")))
-          .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
+          .when(isRowSuspended, (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "22")).text_size(10).font_medium().text_color(t.blocked).child("已挂起")))
+          .when(isCurrentTab, (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "24")).text_size(10).font_semibold().text_color(t.accent).child("当前")))
+          .when(Boolean(s.pinned), (e) => e.child(div().flex_none().text_size(11).text_color(t.accent).child("★")))
+          .when(Boolean(s.archived || s.hidden), (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("归档")))
+          .when(Boolean(s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "1e")).text_size(10).text_color(t.blocked).child("定时")))
+          .when(Boolean(s.is_subagent && !s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("子代理")))
+          .child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(s.title || s.id))
-          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(inTrash ? `${formatRelativeTime(s.deleted_at)}删除` : formatRelativeTime(s.timestamp))))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(inTrash ? `${formatRelativeTime(s.deleted_at)}删除` : formatRelativeTime(s.timestamp))))
         // Line 2: project + msg count
         .child(h_flex().w_full().min_w(0).gap(6).items_center()
-          .child(div().flex_shrink(1).min_w(0).truncate().text_size(10.5).text_color(t.muted).child(projName))
+          .child(div().flex_shrink(1).min_w(0).truncate().text_size(11).text_color(t.muted).child(projName))
           .when(Boolean(tidy && tidy !== projName), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(tidy)))
           .when(!tidy || tidy === projName, (e) => e.child(div().flex_1()))
           .when(s.message_count > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`${s.message_count} 条`)))))
-      .when(inTrash, (e) => e.child(h_flex().flex_none().w(TRASH_BTN_W).h(23).items_center().justify_center().rounded(6).cursor_pointer()
+      .when(inTrash, (e) => e.child(h_flex().flex_none().w(TRASH_BTN_W).h(24).items_center().justify_center().rounded(6).cursor_pointer()
         .bg(t.raised).border_1().border_color(t.border).text_size(11).font_medium().text_color(t.foreground).hover((h) => h.bg(t.selected)).child("恢复")))
       .when(!inTrash && !this.batchMode, (e) => e.child(div().flex_none().w(20).h(20).flex().items_center().justify_center().rounded(4)
         .text_size(13).text_color(isActionTarget ? t.accent : t.dim).hover((s) => s.bg(t.selected).text_color(t.foreground)).child("⋯")));
@@ -2457,13 +2457,13 @@ export default class SessionManager extends View {
     return h_flex().w_full().min_w(0).h(PROJ_ROW_H).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
       .when(on || isChecked, (e) => e.bg(isChecked ? tint(t.accent, "18") : t.selected).text_color(t.foreground).font_medium())
       .when(!on && !isChecked, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .when(this.projBatchMode, (e) => e.child(div().flex_none().w(14).h(14).flex().items_center().justify_center().rounded(3)
+      .when(this.projBatchMode, (e) => e.child(div().flex_none().w(14).h(16).flex().items_center().justify_center().rounded(4)
         .border_1().border_color(isChecked ? t.accent : t.border).bg(isChecked ? t.accent : t.background)
-        .text_size(9).font_semibold().text_color(isChecked ? t.background : t.dim).child(isChecked ? "✓" : "")))
+        .text_size(10).font_semibold().text_color(isChecked ? t.background : t.dim).child(isChecked ? "✓" : "")))
       .when(!this.projBatchMode, (e) => e.child(svg(CHROME("folder")).size(12).flex_none().text_color(p.isCurrent ? t.accent : t.dim)))
       .child(div().flex_1().min_w(0).truncate().text_size(12).child(p.name))
-      .when(p.liveCount > 0, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.ansi2)))
-      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(p.count)))
+      .when(p.liveCount > 0, (e) => e.child(div().flex_none().w(6).h(6).rounded(4).bg(t.ansi2)))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child(String(p.count)))
       .when(!this.projBatchMode, (e) => e.child(div().flex_none().w(16).h(16).flex().items_center().justify_center().rounded(4)
         .text_size(10).text_color(t.dim).hover((s) => s.bg(tint(t.ansi1, "20")).text_color(t.ansi1)).child("✕")));
   }
@@ -2487,9 +2487,9 @@ export default class SessionManager extends View {
           this.scroll.scroll_to_item(0);
           cx.notify();
         })
-        .when(Boolean(accentColor), (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(accentColor)))
+        .when(Boolean(accentColor), (e) => e.child(div().flex_none().w(6).h(6).rounded(4).bg(accentColor)))
         .child(div().flex_1().min_w(0).truncate().text_size(12).child(label))
-        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10).text_color(t.dim).child(String(count)));
+        .child(div().flex_none().px(6).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10).text_color(t.dim).child(String(count)));
     };
 
     return v_flex().relative().flex_none().w(lay.leftWidth).h_full().min_h(0).border_r(1).border_color(this.colDragging?.side === "left" ? t.accent : t.border)
@@ -2500,13 +2500,13 @@ export default class SessionManager extends View {
         .child(bucketRow("__PINNED__", "已置顶", stats.pinnedTotal, t.blocked))
         .child(bucketRow("__ARCHIVED__", "已归档", stats.archivedTotal ?? 0, t.dim))
         .when(stats.trashTotal > 0, (e) => e.child(bucketRow("__TRASH__", "回收站", stats.trashTotal, t.dim))))
-      .child(h_flex().flex_none().h(32).px(8).gap(5).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_none().h(32).px(8).gap(6).items_center().border_b(1).border_color(t.border)
         .child(div().flex_none().text_size(11).font_semibold().text_color(t.dim).child(`项目 (${plan.projectFacets.length})`))
-        .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(24).pl(6).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.projInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-          .when(Boolean(this.projQuery || this.projInput.value()), (x) => x.child(div().id("sm-pq-clear").flex_none().px(3).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空项目筛选")
+          .when(Boolean(this.projQuery || this.projInput.value()), (x) => x.child(div().id("sm-pq-clear").flex_none().px(4).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空项目筛选")
             .on_click((_e, cx) => { cx.stop_propagation(); this.projQuery = ""; this.projInput.set_value(""); this.projInput.focus(); cx.notify(); }).child("✕"))))
-        .child(h_flex().id("sm-proj-batch-toggle").h(22).px(6).flex_none().items_center().rounded(5).cursor_pointer().text_size(10.5)
+        .child(h_flex().id("sm-proj-batch-toggle").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
           .when(this.projBatchMode, (e) => e.bg(tint(t.ansi1, "20")).text_color(t.ansi1).font_medium())
           .when(!this.projBatchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
           .tooltip("批量删除左侧项目及其全部对话")
@@ -2528,12 +2528,12 @@ export default class SessionManager extends View {
         const isProjArmed = this.armedDelete?.scope === "batch-projects";
         return e.child(h_flex().flex_none().h(32).px(8).gap(4).items_center().overflow_hidden().bg(tint(t.ansi1, "10")).border_b(1).border_color(tint(t.ansi1, "35"))
           .when(!isProjArmed, (row) => row
-            .child(h_flex().id("sm-pb-all").h(20).px(6).flex_none().items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.foreground)
+            .child(h_flex().id("sm-pb-all").h(20).px(6).flex_none().items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.foreground)
               .on_click((_e, cx) => { for (const p of projects) this.selectedProjects.add(p.dir); this.armedDelete = null; cx.notify(); }).child("全选"))
             .when(selProjCount > 0, (x) => x
-              .child(h_flex().id("sm-pb-clear").h(20).px(6).flex_none().items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted)
+              .child(h_flex().id("sm-pb-clear").h(20).px(6).flex_none().items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
                 .on_click((_e, cx) => { this.selectedProjects.clear(); this.armedDelete = null; cx.notify(); }).child("清空"))
-              .child(h_flex().id("sm-pb-del").h(20).px(7).flex_none().items_center().rounded(5).cursor_pointer().text_size(10.5).font_semibold()
+              .child(h_flex().id("sm-pb-del").h(20).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
                 .bg(tint(t.ansi1, "20")).text_color(t.ansi1).hover((h) => h.bg(tint(t.ansi1, "32")))
                 .tooltip("删除所选项目下的全部非运行中会话")
                 .on_click((_e, cx) => {
@@ -2543,10 +2543,10 @@ export default class SessionManager extends View {
                 })
                 .child(`删除 (${selProjCount})`)))
             .child(div().flex_1())
-            .child(h_flex().id("sm-pb-done").h(20).px(6).flex_none().items_center().rounded(5).cursor_pointer().text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover))
+            .child(h_flex().id("sm-pb-done").h(20).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => { this.projBatchMode = false; this.selectedProjects.clear(); this.armedDelete = null; cx.notify(); }).child("完成")))
           .when(isProjArmed, (row) => row
-            .child(h_flex().id("sm-pb-del").h(20).px(8).flex_none().items_center().rounded(5).cursor_pointer().text_size(10.5).font_semibold()
+            .child(h_flex().id("sm-pb-del").h(20).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
               .bg(t.ansi1).text_color(t.background).hover((h) => h.bg(tint(t.ansi1, "dd")))
               .tooltip("再次点击立即移入本地回收站（可一键撤销）")
               .on_click((_e, cx) => {
@@ -2555,11 +2555,11 @@ export default class SessionManager extends View {
               })
               .child(`确认删 ${this.armedDelete.projectCount} 项目？`))
             .child(div().flex_1())
-            .child(h_flex().id("sm-pb-arm-no").h(20).px(6).flex_none().items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((h) => h.bg(t.hover))
+            .child(h_flex().id("sm-pb-arm-no").h(20).px(6).flex_none().items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((h) => h.bg(t.hover))
               .on_click((_e, cx) => { this.armedDelete = null; cx.notify(); }).child("取消"))));
       })
       .child(projects.length === 0
-        ? div().flex_1().p(12).text_size(11.5).text_color(t.dim).child(q ? "未找到匹配项目" : "暂无项目")
+        ? div().flex_1().p(12).text_size(12).text_color(t.dim).child(q ? "未找到匹配项目" : "暂无项目")
         : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
         .on_mouse_down("left", (e) => {
           this.hitProjDeleteBadge = !this.projBatchMode && isRowMenuBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom, 24);
@@ -2604,7 +2604,7 @@ export default class SessionManager extends View {
     if (!s) {
       return v_flex().relative().flex_none().w(lay.detailWidth).h_full().min_h(0).border_l(1).border_color(this.colDragging?.side === "right" ? t.accent : t.border).items_center().justify_center().p(20).gap(6)
         .child(svg("mods/session-manager/sessions.svg").size(22).text_color(t.dim))
-        .child(div().text_size(12.5).font_medium().text_color(t.muted).child("点击左侧任意会话查看详情"))
+        .child(div().text_size(13).font_medium().text_color(t.muted).child("点击左侧任意会话查看详情"))
         .child(div().text_size(11).text_color(t.dim).child("可在详情中预览对话，并手动选择恢复到左侧哪个 Space"))
         .child(this.colSplitter(t, "right", lay.detailWidth));
     }
@@ -2649,8 +2649,8 @@ export default class SessionManager extends View {
     const body = v_flex().relative().flex_1().w_full().min_w(0).min_h(0).child(v_flex().id("sm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(12).overflow_y_scroll().track_scroll(this.detailScroll)
       // Title & quick actions
       .child(v_flex().w_full().min_w(0).gap(6)
-        .child(div().w_full().min_w(0).text_size(14).font_semibold().text_color(t.foreground).child(s.title || s.id))
-        .child(h_flex().w_full().min_w(0).gap(5).flex_wrap()
+        .child(div().w_full().min_w(0).text_size(15).font_semibold().text_color(t.foreground).child(s.title || s.id))
+        .child(h_flex().w_full().min_w(0).gap(6).flex_wrap()
           .child(btn("sm-d-ren", "改标题", false, (cx) => this.startRename(s, cx)))
           .child(btn("sm-d-pin", s.pinned ? "取消置顶" : "置顶", Boolean(s.pinned), (cx) => this.togglePin(s, cx), false, Boolean(s._liveOnly), s._liveOnly ? "新会话尚未写入磁盘历史" : null))
           .child(btn("sm-d-arch", isArch ? "取消归档" : "归档", isArch, (cx) => this.toggleArchive(s, cx), false, Boolean(s._liveOnly), s._liveOnly ? "新会话尚未写入磁盘历史" : null))
@@ -2671,17 +2671,17 @@ export default class SessionManager extends View {
             canDel && !s._liveOnly ? "移入回收站（无二次确认，之后可在「回收站」恢复）" : elsewhere ? RUNNING_ELSEWHERE : "会话正在运行中，请先关闭标签页后再删除",
           ))))
       // Restore to Target Space Bento Card (ALL Spaces listed unclipped, grouped by sidebar folder!)
-      .child(v_flex().w_full().min_w(0).p(11).gap(8).rounded(9).bg(t.raised).border_1().border_color(t.border).shadow_xs()
+      .child(v_flex().w_full().min_w(0).p(12).gap(8).rounded(8).bg(t.raised).border_1().border_color(t.border).shadow_xs()
         .child(h_flex().w_full().items_center().gap(6)
           .child(div().text_size(12).font_semibold().text_color(t.foreground).child(elsewhere ? "会话正在别处运行" : isLive ? "会话正在运行" : "恢复对话到指定 Space"))
           .child(div().flex_1())
-          .when(!isLive, (e) => e.child(div().px(6).h(17).flex().items_center().rounded(8).bg(t.background).text_size(10).text_color(t.muted).child(`共 ${spaceItems.length} 个${sMachine ? ` ${sMachine}` : "本地"} Space`))))
+          .when(!isLive, (e) => e.child(div().px(6).h(16).flex().items_center().rounded(8).bg(t.background).text_size(10).text_color(t.muted).child(`共 ${spaceItems.length} 个${sMachine ? ` ${sMachine}` : "本地"} Space`))))
         // Remembered origin sidebar Folder + Space banner (origin-pinned: never overwritten by accidental restore)
-        .child(h_flex().id("sm-d-origin").w_full().min_w(0).px(8).py(5).gap(6).items_center().rounded(7).border_1()
+        .child(h_flex().id("sm-d-origin").w_full().min_w(0).px(8).py(4).gap(6).items_center().rounded(8).border_1()
           .when(originView.recorded && originView.exists, (e) => e.bg(tint(t.accent, "10")).border_color(tint(t.accent, "38")))
           .when(originView.recorded && !originView.exists, (e) => e.bg(tint(t.ansi3, "12")).border_color(tint(t.ansi3, "40")))
           .when(!originView.recorded, (e) => e.bg(t.background).border_color(t.border))
-          .child(div().flex_none().text_size(10.5).font_semibold()
+          .child(div().flex_none().text_size(11).font_semibold()
             .text_color(originView.recorded ? (originView.exists ? t.accent : t.ansi3) : t.dim)
             .child("原属位置"))
           .child(div().flex_1().min_w(0).truncate().text_size(11)
@@ -2690,20 +2690,20 @@ export default class SessionManager extends View {
             .child(originView.recorded
               ? (originView.exists ? originView.label : `${originView.label}（原 Space 已不存在）`)
               : "未记录（运行或恢复一次后自动记住）"))
-          .when(!isLive && originView.recorded && originView.exists && selectedSpaceId !== originView.spaceId, (e) => e.child(div().id("sm-d-origin-back").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
+          .when(!isLive && originView.recorded && originView.exists && selectedSpaceId !== originView.spaceId, (e) => e.child(div().id("sm-d-origin-back").flex_none().px(6).h(20).flex().items_center().rounded(6).cursor_pointer()
             .bg(tint(t.accent, "20")).text_size(10).font_medium().text_color(t.accent).hover((h) => h.bg(tint(t.accent, "32")))
             .tooltip(`切回原属 Space：${originView.label}`)
             .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = originView.spaceId; cx.notify(); })
             .child("回到原属")))
-          .when(!isLive && Boolean(selectedSpace) && (!originView.recorded || !originView.exists || selectedSpace.id !== originView.spaceId) && !s._liveOnly, (e) => e.child(div().id("sm-d-origin-set").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
+          .when(!isLive && Boolean(selectedSpace) && (!originView.recorded || !originView.exists || selectedSpace.id !== originView.spaceId) && !s._liveOnly, (e) => e.child(div().id("sm-d-origin-set").flex_none().px(6).h(20).flex().items_center().rounded(6).cursor_pointer()
             .bg(t.background).border_1().border_color(t.border).text_size(10).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
             .tooltip(`手动将原属位置设为「${selectedSpace.groupName ? `${selectedSpace.groupName} / ` : ""}${selectedSpace.name}」`)
             .on_click((_e, cx) => this.setOriginSpace(s, selectedSpace.id, cx, { force: true }))
             .child(originView.recorded ? "改归属" : "设为原属"))))
         .when(elsewhere, (e) => e
-          .child(div().w_full().min_w(0).text_size(11.5).text_color(t.muted)
+          .child(div().w_full().min_w(0).text_size(12).text_color(t.muted)
             .child(`它开在另一个窗口或终端里（进程 ${s.running_pid}），这里没有它的标签页。先在那边退出，再回来恢复：两边同时打开，会写进同一份对话记录。`))
-          .child(h_flex().id("sm-d-recheck").w_full().h(30).px(10).items_center().justify_center().rounded(7).cursor_pointer()
+          .child(h_flex().id("sm-d-recheck").w_full().h(32).px(12).items_center().justify_center().rounded(8).cursor_pointer()
             .bg(t.background).border_1().border_color(t.border).text_size(12).font_medium().text_color(t.foreground)
             .hover((h) => h.bg(t.hover).border_color(t.accent))
             .on_click((_e, cx) => this.recheckRunning(sMachine, cx, { notifyUser: true }))
@@ -2713,13 +2713,13 @@ export default class SessionManager extends View {
           const canOfferReconnect = Boolean(!s._liveOnly && Array.isArray(s.resume_command) && s.resume_command.length > 0);
           const isReconnecting = this.reconnectingKeys.has(sessionItemKey(s));
           return e.child(h_flex().w_full().gap(6).items_center()
-            .child(h_flex().id("sm-d-jump").flex_1().min_w(0).h(30).px(10).gap(6).items_center().justify_center().rounded(7).cursor_pointer()
+            .child(h_flex().id("sm-d-jump").flex_1().min_w(0).h(32).px(12).gap(6).items_center().justify_center().rounded(8).cursor_pointer()
               .bg(tint(t.ansi2, "20")).border_1().border_color(tint(t.ansi2, "55")).text_size(12).font_semibold().text_color(t.ansi2)
               .hover((h) => h.bg(tint(t.ansi2, "30")))
               .on_click((_e, cx) => this.openSession(s, cx))
               .child(canOfferReconnect ? "↗ 运行中 · 跳转标签页" : "↗ 该会话正在运行中 · 立即跳转到标签页"))
-            .when(canOfferReconnect, (r) => r.child(h_flex().id("sm-d-reconnect").flex_none().h(30).px(10).gap(4).items_center().justify_center().rounded(7)
-              .text_size(11.5).font_medium().border_1()
+            .when(canOfferReconnect, (r) => r.child(h_flex().id("sm-d-reconnect").flex_none().h(32).px(12).gap(4).items_center().justify_center().rounded(8)
+              .text_size(12).font_medium().border_1()
               .when(liveBusy || isReconnecting, (x) => x.opacity(0.45).bg(t.background).border_color(t.border).text_color(t.dim))
               .when(!liveBusy && !isReconnecting, (x) => x.cursor_pointer().bg(t.background).border_color(t.border).text_color(t.foreground).hover((h) => h.bg(t.hover).border_color(t.accent)))
               .tooltip(liveBusy
@@ -2730,51 +2730,51 @@ export default class SessionManager extends View {
         })
         // Primary CTA & launch summary pinned at top of Space card so user never has to scroll past 19 Spaces
         .when(!isLive, (card) => card
-          .child(h_flex().id("sm-d-restore").w_full().h(32).px(12).gap(6).items_center().justify_center().rounded(7).cursor_pointer()
+          .child(h_flex().id("sm-d-restore").w_full().h(32).px(12).gap(6).items_center().justify_center().rounded(8).cursor_pointer()
             .bg(t.accent).text_color(t.background).text_size(12).font_semibold().shadow_xs()
             .hover((h) => h.bg(tint(t.accent, "dd")))
             .on_click((_e, cx) => this.openSession(s, cx, { targetSpaceId: selectedSpaceId }))
             .child(selectedSpace ? `▶ 恢复对话到「${selectedSpace.name}」` : "▶ 在新 Space 恢复对话"))
-          .child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim)
+          .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.dim)
             .child(selectedSpace
               ? `将在「${selectedSpace.name}」新建标签页 · 终端目录 ${tidy || projName}`
               : `将在新 Space 启动 · 终端目录 ${tidy || projName}`))
-          .when(spaceItems.length > 6, (e) => e.child(h_flex().w_full().h(24).pl(7).pr(4).gap(4).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
+          .when(spaceItems.length > 6, (e) => e.child(h_flex().w_full().h(24).pl(8).pr(4).gap(4).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
             .child(svg(CHROME("search")).size(11).flex_none().text_color(t.dim))
             .child(Input.new(this.spaceSearchInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-            .when(Boolean(this.spaceQuery || this.spaceSearchInput.value()), (x) => x.child(div().id("sm-sp-q-clear").flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空 Space 筛选")
+            .when(Boolean(this.spaceQuery || this.spaceSearchInput.value()), (x) => x.child(div().id("sm-sp-q-clear").flex_none().px(4).rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空 Space 筛选")
               .on_click((_e, cx) => { cx.stop_propagation(); this.spaceQuery = ""; this.spaceSearchInput.set_value(""); this.spaceSearchInput.focus(); cx.notify(); }).child("✕")))))
           // Full unclipped grouped Space list (ZERO nested overflow_y_scrollbar!)
           .child(v_flex().id("sm-d-spaces").w_full().gap(6)
             .children(groupedSpaces.map((grp, gi) => v_flex().id(`sm-spg-${gi}`).w_full().gap(2)
-              .when(Boolean(grp.group), (e) => e.child(h_flex().w_full().px(4).pt(gi > 0 ? 4 : 0).gap(5).items_center()
+              .when(Boolean(grp.group), (e) => e.child(h_flex().w_full().px(4).pt(gi > 0 ? 4 : 0).gap(6).items_center()
                 .child(div().text_size(10).font_semibold().text_color(t.dim).child(grp.group))
-                .child(div().text_size(9.5).text_color(t.dim).child(`(${grp.items.length})`))
+                .child(div().text_size(10).text_color(t.dim).child(`(${grp.items.length})`))
                 .child(div().flex_1().h(1).bg(t.border))))
               .children(grp.items.map((sp) => {
                 const on = selectedSpaceId === sp.id;
-                return h_flex().id(`sm-sp-${sp.id}`).w_full().min_w(0).h(26).px(7).gap(6).items_center().rounded(6).cursor_pointer()
+                return h_flex().id(`sm-sp-${sp.id}`).w_full().min_w(0).h(28).px(8).gap(6).items_center().rounded(6).cursor_pointer()
                   .when(on, (e) => e.bg(tint(t.accent, "20")).border_1().border_color(tint(t.accent, "55")))
                   .when(!on, (e) => e.hover((h) => h.bg(t.hover)))
                   .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = sp.id; cx.notify(); })
-                  .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
+                  .child(div().flex_none().w(12).h(16).flex().items_center().justify_center().rounded(6).border_1()
                     .border_color(on ? t.accent : t.border).bg(on ? t.accent : t.background)
-                    .text_size(8).text_color(t.background).child(on ? "✓" : ""))
-                  .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(on ? t.foreground : t.muted).child(sp.name))
-                  .when(originView.recorded && originView.spaceId === sp.id, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "26")).border_1().border_color(tint(t.accent, "50")).text_size(9.5).font_semibold().text_color(t.accent).child("原属")))
-                  .when(sp.matchedDir, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(9.5).text_color(t.accent).child("同目录")))
-                  .when(sp.active, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.ansi2, "1c")).text_size(9.5).text_color(t.ansi2).child("当前")));
+                    .text_size(10).text_color(t.background).child(on ? "✓" : ""))
+                  .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(on ? t.foreground : t.muted).child(sp.name))
+                  .when(originView.recorded && originView.spaceId === sp.id, (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "26")).border_1().border_color(tint(t.accent, "50")).text_size(10).font_semibold().text_color(t.accent).child("原属")))
+                  .when(sp.matchedDir, (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(10).text_color(t.accent).child("同目录")))
+                  .when(sp.active, (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(tint(t.ansi2, "1c")).text_size(10).text_color(t.ansi2).child("当前")));
               }))))
-            .child(h_flex().id("sm-sp-new").w_full().min_w(0).h(26).px(7).mt(2).gap(6).items_center().rounded(6).cursor_pointer().border_1().border_color(t.border)
+            .child(h_flex().id("sm-sp-new").w_full().min_w(0).h(28).px(8).mt(2).gap(6).items_center().rounded(6).cursor_pointer().border_1().border_color(t.border)
               .when(selectedSpaceId === "__NEW__", (e) => e.bg(tint(t.accent, "20")).border_color(tint(t.accent, "55")))
               .when(selectedSpaceId !== "__NEW__", (e) => e.bg(t.background).hover((h) => h.bg(t.hover)))
               .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = "__NEW__"; cx.notify(); })
-              .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
+              .child(div().flex_none().w(12).h(16).flex().items_center().justify_center().rounded(6).border_1()
                 .border_color(selectedSpaceId === "__NEW__" ? t.accent : t.border).bg(selectedSpaceId === "__NEW__" ? t.accent : t.background)
-                .text_size(8).text_color(t.background).child(selectedSpaceId === "__NEW__" ? "✓" : ""))
-              .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child("+ 新建独立 Space"))))))
+                .text_size(10).text_color(t.background).child(selectedSpaceId === "__NEW__" ? "✓" : ""))
+              .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child("+ 新建独立 Space"))))))
       // Metadata Bento Card
-      .child(v_flex().w_full().min_w(0).p(10).gap(5).rounded(9).bg(t.raised).border_1().border_color(t.border).shadow_xs()
+      .child(v_flex().w_full().min_w(0).p(12).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border).shadow_xs()
         .child(div().text_size(11).font_semibold().text_color(t.dim).child("会话元数据"))
         .child(h_flex().w_full().min_w(0).gap(8).text_size(11)
           .child(div().flex_none().w(52).text_color(t.dim).child("原目录"))
@@ -2788,40 +2788,40 @@ export default class SessionManager extends View {
       // Conversation preview block
       .child(v_flex().w_full().min_w(0).gap(6)
         .child(h_flex().w_full().items_center().gap(6)
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("对话内容预览"))
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child("对话内容预览"))
           .when(isDetailLoading, (e) => e.child(div().text_size(10).text_color(t.dim).child("加载中…")))
           .when(!isDetailLoading && detail?.elapsedMs != null, (e) => e.child(div().text_size(10).text_color(t.dim).child(`${detail.elapsedMs}ms`))))
-        .when(Boolean(firstPrompt) && !previewTurns.some((x) => x.role === "user" && x.text === firstPrompt), (e) => e.child(v_flex().w_full().min_w(0).p(8).gap(3).rounded(8).bg(tint(t.accent, "0e")).border_1().border_color(tint(t.accent, "30"))
+        .when(Boolean(firstPrompt) && !previewTurns.some((x) => x.role === "user" && x.text === firstPrompt), (e) => e.child(v_flex().w_full().min_w(0).p(8).gap(4).rounded(8).bg(tint(t.accent, "0e")).border_1().border_color(tint(t.accent, "30"))
           .child(div().text_size(10).font_semibold().text_color(t.accent).child("首条提问"))
-          .child(div().w_full().min_w(0).text_size(11.5).text_color(t.foreground).child(firstPrompt))))
+          .child(div().w_full().min_w(0).text_size(12).text_color(t.foreground).child(firstPrompt))))
         .when(previewTurns.length > 0, (e) => e.child(v_flex().w_full().min_w(0).gap(6)
           .children(previewTurns.map((turn, idx) => {
             const isUser = turn.role === "user";
-            return v_flex().id(`sm-turn-${idx}`).w_full().min_w(0).p(8).gap(3).rounded(8)
+            return v_flex().id(`sm-turn-${idx}`).w_full().min_w(0).p(8).gap(4).rounded(8)
               .bg(isUser ? tint(t.accent, "0c") : t.raised)
               .border_1().border_color(isUser ? tint(t.accent, "2a") : t.border)
               .child(div().text_size(10).font_semibold().text_color(isUser ? t.accent : t.muted).child(isUser ? "你" : meta.label))
-              .child(div().w_full().min_w(0).text_size(11.5).text_color(t.foreground).child(turn.text));
+              .child(div().w_full().min_w(0).text_size(12).text_color(t.foreground).child(turn.text));
           }))))
-        .when(!previewTurns.length && !firstPrompt && !isDetailLoading, (e) => e.child(div().p(10).rounded(8).bg(t.raised).text_size(11).text_color(t.dim).child("暂无可预览的文本记录")))).child(scrollLane("sm-d-scroll")));
+        .when(!previewTurns.length && !firstPrompt && !isDetailLoading, (e) => e.child(div().p(12).rounded(8).bg(t.raised).text_size(11).text_color(t.dim).child("暂无可预览的文本记录")))).child(scrollLane("sm-d-scroll")));
 
     return v_flex().relative()
       .when(isThreePane, (e) => e.flex_none().w(lay.detailWidth).border_l(1).border_color(this.colDragging?.side === "right" ? t.accent : t.border))
       .when(!isThreePane, (e) => e.flex_1().min_w(0))
       .h_full().min_h(0).bg(t.background)
-      .child(h_flex().flex_none().h(34).px(10).gap(6).items_center().border_b(1).border_color(t.border)
-        .when(!isThreePane, (e) => e.child(h_flex().id("sm-d-back").h(22).px(7).gap(3).flex_none().items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).font_medium().text_color(t.foreground)
+      .child(h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
+        .when(!isThreePane, (e) => e.child(h_flex().id("sm-d-back").h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).font_medium().text_color(t.foreground)
           .hover((h) => h.bg(t.hover))
           .on_click((_e, cx) => { this.detailKey = null; this.armedDelete = null; this.projectDeleteModal = null; this.renaming = null; cx.notify(); })
           .child("← 返回列表")))
-        .when(Boolean(sMachine), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1c")).text_size(10).font_medium().text_color(t.accent).child(sMachine)))
-        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
-        .when(isLive, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.ansi2, "20")).text_size(10).text_color(t.ansi2).child("运行中")))
-        .when(Boolean(this._activeTabId && ((this.tabIdBySessionId.get(sLiveKey) || (!sMachine ? this.tabIdBySessionId.get(s.id) : null) || []).includes(this._activeTabId) || s._tabId === this._activeTabId)), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "24")).text_size(10).font_semibold().text_color(t.accent).child("当前标签页")))
-        .when(!isLive && Boolean(this._suspendedIdSet?.has(sLiveKey) || (!sMachine && this._suspendedIdSet?.has(s.id))), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "22")).text_size(10).font_medium().text_color(t.blocked).child("已挂起")))
-        .when(isArch, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
+        .when(Boolean(sMachine), (e) => e.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1c")).text_size(10).font_medium().text_color(t.accent).child(sMachine)))
+        .child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
+        .when(isLive, (e) => e.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(t.ansi2, "20")).text_size(10).text_color(t.ansi2).child("运行中")))
+        .when(Boolean(this._activeTabId && ((this.tabIdBySessionId.get(sLiveKey) || (!sMachine ? this.tabIdBySessionId.get(s.id) : null) || []).includes(this._activeTabId) || s._tabId === this._activeTabId)), (e) => e.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "24")).text_size(10).font_semibold().text_color(t.accent).child("当前标签页")))
+        .when(!isLive && Boolean(this._suspendedIdSet?.has(sLiveKey) || (!sMachine && this._suspendedIdSet?.has(s.id))), (e) => e.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "22")).text_size(10).font_medium().text_color(t.blocked).child("已挂起")))
+        .when(isArch, (e) => e.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
         .child(div().flex_1())
-        .when(isThreePane, (e) => e.child(div().id("sm-d-close").px(5).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((h) => h.bg(t.hover).text_color(t.foreground))
+        .when(isThreePane, (e) => e.child(div().id("sm-d-close").px(6).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((h) => h.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.detailKey = null; this.renaming = null; this.armedDelete = null; this.projectDeleteModal = null; cx.notify(); }).child("✕"))))
       .child(body)
       .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
@@ -2940,15 +2940,15 @@ export default class SessionManager extends View {
           ? `挂起当前设备全部 ${stats.openHereTotal} 个运行中 Agent（停止前会先确认；Space 和标签页保留，空白会话会关闭）`
           : "当前设备暂无运行中的 Agent 可挂起";
 
-    const pill = (id, label, active, fn, count = null, autoNotify = true) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+    const pill = (id, label, active, fn, count = null, autoNotify = true) => h_flex().id(id).h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { cx.stop_propagation(); if (fn(cx) !== false && autoNotify) cx.notify(); })
       .child(label)
-      .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
+      .when(count !== null, (e) => e.child(div().text_size(10).text_color(t.dim).child(String(count))));
 
     const remoteBadge = curHostMachine
-      ? h_flex().id("sm-remote-badge").h(18).px(6).gap(4).flex_none().items_center().rounded(5).bg(t.raised).cursor_pointer().text_size(10.5).text_color(t.muted)
+      ? h_flex().id("sm-remote-badge").h(20).px(6).gap(4).flex_none().items_center().rounded(6).bg(t.raised).cursor_pointer().text_size(11).text_color(t.muted)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip(curMachineSyncing
           ? `正在同步远程机 ${curHostMachine} 的会话…`
@@ -2963,21 +2963,21 @@ export default class SessionManager extends View {
         })
         .child(curMachineSyncing
           ? svg(CHROME("spinner")).size(10).flex_none().spin(900).text_color(t.accent)
-          : div().flex_none().w(6).h(6).rounded(3).bg(curMachineReady ? (curMachineStatus?.error ? t.blocked : t.ansi2) : t.dim))
+          : div().flex_none().w(6).h(6).rounded(4).bg(curMachineReady ? (curMachineStatus?.error ? t.blocked : t.ansi2) : t.dim))
         .child(curHostMachine)
       : null;
 
-    const header = h_flex().flex_none().min_w(0).overflow_hidden().h(36).px(10).gap(4).items_center().border_b(1).border_color(t.border)
+    const header = h_flex().flex_none().min_w(0).overflow_hidden().h(36).px(12).gap(4).items_center().border_b(1).border_color(t.border)
       .child(svg("mods/session-manager/sessions.svg").size(14).flex_none().text_color(t.accent))
       .child(div().flex_none().font_semibold().text_size(13).child("会话管理"))
       .when(Boolean(remoteBadge), (e) => e.child(remoteBadge))
-      .child(div().flex_none().px(5).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10).text_color(t.muted).child(`${stats.filteredTotal}/${stats.total}`))
-      .when(stats.liveTotal > 0 && !compactHeader, (e) => e.child(h_flex().flex_none().px(6).h(18).gap(4).items_center().rounded(9).bg(tint(t.ansi2, "1a")).text_size(10.5).text_color(t.ansi2)
-        .child(div().w(6).h(6).rounded(3).bg(t.ansi2)).child(`${stats.liveTotal} 运行中`)))
-      .when(stats.liveTotal === 0 && suspendBtn.mode === "resume" && !compactHeader, (e) => e.child(h_flex().flex_none().px(6).h(18).gap(4).items_center().rounded(9).bg(tint(t.blocked, "1c")).text_size(10.5).text_color(t.blocked)
-        .child(div().w(6).h(6).rounded(3).bg(t.blocked)).child(`${suspendBtn.count} 已挂起`)))
+      .child(div().flex_none().px(6).h(20).flex().items_center().rounded(9999).bg(t.raised).text_size(10).text_color(t.muted).child(`${stats.filteredTotal}/${stats.total}`))
+      .when(stats.liveTotal > 0 && !compactHeader, (e) => e.child(h_flex().flex_none().px(6).h(20).gap(4).items_center().rounded(9999).bg(tint(t.ansi2, "1a")).text_size(11).text_color(t.ansi2)
+        .child(div().w(6).h(6).rounded(4).bg(t.ansi2)).child(`${stats.liveTotal} 运行中`)))
+      .when(stats.liveTotal === 0 && suspendBtn.mode === "resume" && !compactHeader, (e) => e.child(h_flex().flex_none().px(6).h(20).gap(4).items_center().rounded(9999).bg(tint(t.blocked, "1c")).text_size(11).text_color(t.blocked)
+        .child(div().w(6).h(6).rounded(4).bg(t.blocked)).child(`${suspendBtn.count} 已挂起`)))
       .child(div().flex_1().min_w(0))
-      .child(h_flex().id("sm-suspend-toggle").h(24).px(6).gap(3).flex_none().items_center().rounded(6)
+      .child(h_flex().id("sm-suspend-toggle").h(24).px(6).gap(4).flex_none().items_center().rounded(6)
         .when(suspendBtn.mode !== "busy", (e) => e.cursor_pointer())
         .text_size(11)
         .when(suspendBtn.mode === "resume", (e) => e.bg(tint(t.ansi2, "1e")).text_color(t.ansi2).font_medium().hover((s) => s.bg(tint(t.ansi2, "30"))))
@@ -3001,7 +3001,7 @@ export default class SessionManager extends View {
           this.clearSuspendSnapshot(curHostMachine, cx);
         })
         .child("×")))
-      .when(!viewingTrash, (e) => e.child(h_flex().id("sm-batch-toggle").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(!viewingTrash, (e) => e.child(h_flex().id("sm-batch-toggle").h(24).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
         .when(this.batchMode, (e) => e.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
         .when(!this.batchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .tooltip("开启/关闭批量处理模式（批量归档 / 删除会话）")
@@ -3022,7 +3022,7 @@ export default class SessionManager extends View {
           cx.notify();
         })
         .child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量"))))
-      .child(h_flex().id("sm-refresh").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(curHostMachine ? `立即重新同步远程机 ${curHostMachine} 的全部 Agent CLI 会话` : "立即重新扫描当前设备全部 Agent CLI 会话")
+      .child(h_flex().id("sm-refresh").h(24).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(curHostMachine ? `立即重新同步远程机 ${curHostMachine} 的全部 Agent CLI 会话` : "立即重新扫描当前设备全部 Agent CLI 会话")
         .on_click((_e, cx) => {
           if (curHostMachine) {
             this.reconcileRemoteMachines(cx, { trigger: "manual", targetMachine: curHostMachine, notifyUser: true });
@@ -3033,22 +3033,22 @@ export default class SessionManager extends View {
         })
         .child(headerSyncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻"))
         .when(!compactHeader, (e) => e.child(headerSyncing ? "同步中" : "刷新")))
-      .when(!isStandaloneNow, (e) => e.child(h_flex().id("sm-open-tab").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("在宽屏独立标签页打开（Orca 三栏模式）")
+      .when(!isStandaloneNow, (e) => e.child(h_flex().id("sm-open-tab").h(24).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("在宽屏独立标签页打开（Orca 三栏模式）")
         .on_click(() => run("tabs-names.open-sessions-tab"))
         .child(compactHeader ? "↗" : "↗ 宽屏")))
-      .when(isStandaloneNow, (e) => e.child(h_flex().id("sm-dock-sidebar").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("关闭宽屏标签并回落到右侧边栏")
+      .when(isStandaloneNow, (e) => e.child(h_flex().id("sm-dock-sidebar").h(24).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("关闭宽屏标签并回落到右侧边栏")
         .on_click(() => run("tabs-names.dock-sessions"))
         .child(compactHeader ? "↙" : "↙ 侧边栏")));
 
     const mainCol = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
       // Narrow mode scope switcher (当前项目 = strictly current workspace; 全部项目 = all; 已归档 = archived)
-      .when(!isWide, (e) => e.child(h_flex().flex_none().px(8).py(5).gap(3).border_b(1).border_color(t.border)
+      .when(!isWide, (e) => e.child(h_flex().flex_none().px(8).py(4).gap(4).border_b(1).border_color(t.border)
         .when(Boolean(projectDir), (x) => x.child(pill("sm-sc-proj", "当前项目", this.scope === "project", () => this.setScope("project"), stats.projectTotal)))
         .child(pill("sm-sc-all", "全部项目", this.scope === "all" || (!projectDir && this.scope === "project"), () => this.setScope("all"), stats.total))
         .child(pill("sm-sc-arch", "已归档", this.scope === "archived", () => this.setScope("archived"), stats.archivedTotal ?? 0))
         .when(stats.trashTotal > 0, (x) => x.child(pill("sm-sc-trash", "回收站", this.scope === "trash", () => this.setScope("trash"), stats.trashTotal)))))
       // Search bar
-      .child(h_flex().flex_none().h(34).px(8).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_none().h(36).px(8).gap(6).items_center().border_b(1).border_color(t.border)
         .child(h_flex().flex_1().min_w(0).h(24).pl(8).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
           .child(svg(CHROME("search")).size(12).flex_none().text_color(t.dim))
           .child(Input.new(this.input).flex_1().min_w(0).text_size(12).text_color(t.foreground))
@@ -3058,7 +3058,7 @@ export default class SessionManager extends View {
         .child(pill("sm-f-sub", this.showSubagents ? "含子代理" : "子代理", this.showSubagents, () => { this.showSubagents = !this.showSubagents; this.planCache = null; this.scroll.scroll_to_item(0); }, stats.subagentTotal))
         .child(pill("sm-f-sched", this.showScheduled ? "含定时" : "定时任务", this.showScheduled, () => { this.showScheduled = !this.showScheduled; this.planCache = null; this.scroll.scroll_to_item(0); }, stats.scheduledTotal)))
       // Dynamic Agent CLI filter bar (flex_wrap so 5th/6th CLIs never silently clip on narrow widths)
-      .child(h_flex().flex_none().px(8).py(4).gap(3).items_center().flex_wrap().border_b(1).border_color(t.border)
+      .child(h_flex().flex_none().px(8).py(4).gap(4).items_center().flex_wrap().border_b(1).border_color(t.border)
         .child(pill("sm-ag-all", "全部 CLI", !this.agentFilter, () => { this.agentFilter = null; this.planCache = null; }))
         .children(agentFacets.map((a) => pill(`sm-ag-${a.id}`, a.badge, this.agentFilter === a.id, () => {
           this.agentFilter = this.agentFilter === a.id ? null : a.id;
@@ -3068,7 +3068,7 @@ export default class SessionManager extends View {
       // Batch operations toolbar (fixed 32px single-line height + inline two-step arming, ZERO layout shift!)
       .when(this.batchMode, (e) => {
         const isBatchArmed = this.armedDelete?.scope === "batch-sessions";
-        return e.child(h_flex().flex_none().h(32).px(10).gap(5).items_center().overflow_hidden().bg(tint(t.accent, "10")).border_b(1).border_color(tint(t.accent, "44"))
+        return e.child(h_flex().flex_none().h(32).px(12).gap(6).items_center().overflow_hidden().bg(tint(t.accent, "10")).border_b(1).border_color(tint(t.accent, "44"))
           .when(!isBatchArmed, (row) => row
             .child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(`已选 ${selectedCount} 条`))
             .child(pill("sm-b-all", "全选", false, () => {
@@ -3078,7 +3078,7 @@ export default class SessionManager extends View {
             .when(selectedCount > 0, (x) => x
               .child(pill("sm-b-clear", "清空", false, () => { this.selectedKeys.clear(); this.armedDelete = null; }))
               .child(pill("sm-b-arch", isViewingArchived ? `取消归档 (${selectedCount})` : `归档 (${selectedCount})`, false, (cx) => this.runBatchArchive(!isViewingArchived, cx), null, false))
-              .child(h_flex().id("sm-b-del").h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
+              .child(h_flex().id("sm-b-del").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
                 .bg(tint(t.ansi1, "20")).text_color(t.ansi1).hover((s) => s.bg(tint(t.ansi1, "32")))
                 .tooltip("批量删除选中会话（原地二次确认）")
                 .on_click((_e, cx) => {
@@ -3090,7 +3090,7 @@ export default class SessionManager extends View {
             .child(pill("sm-b-exit", "完成", false, () => { this.batchMode = false; this.selectedKeys.clear(); this.armedDelete = null; })))
           .when(isBatchArmed, (row) => row
             .child(div().flex_none().text_size(11).font_semibold().text_color(t.ansi1).child(`移入回收站（可撤销）`))
-            .child(h_flex().id("sm-b-del").h(22).px(9).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
+            .child(h_flex().id("sm-b-del").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
               .bg(t.ansi1).text_color(t.background).hover((s) => s.bg(tint(t.ansi1, "dd")))
               .tooltip(this.armedDelete.skippedLiveCount ? `自动跳过 ${this.armedDelete.skippedLiveCount} 条运行中` : "立即移入本地回收站")
               .on_click((_e, cx) => this.deleteSessionsImmediate(this.armedDelete.items, liveMap, cx, { visibleRows: rows, isThreePane }))
@@ -3098,15 +3098,15 @@ export default class SessionManager extends View {
             .child(div().flex_1())
             .child(pill("sm-b-arm-no", "取消", false, () => { this.armedDelete = null; }))));
       })
-      .when(viewingTrash, (e) => e.child(div().id("sm-trash-note").flex_none().px(10).py(6).border_b(1).border_color(t.border).text_size(11).text_color(t.dim)
+      .when(viewingTrash, (e) => e.child(div().id("sm-trash-note").flex_none().px(12).py(6).border_b(1).border_color(t.border).text_size(11).text_color(t.dim)
         .child(curHostMachine
           ? `${curHostMachine} 上的会话文件不会自动清理，随时可以恢复。`
           : "Claude 会话的文件最多保留 7 天，回收站超过 100 MB 时会提前清理。其他会话只是隐藏，随时可以恢复。")))
       // Session virtual list
       .child(this.error && !this.sessions.length && !curHostMachine
-        ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
+        ? div().flex_1().p(16).text_size(12).text_color(t.ansi1).child(this.error)
         : rows.length === 0
-          ? div().flex_1().p(14).text_size(12).text_color(curHostMachine && curMachineStatus?.error && !curMachineSyncing ? t.ansi1 : t.dim).child(
+          ? div().flex_1().p(16).text_size(12).text_color(curHostMachine && curMachineStatus?.error && !curMachineSyncing ? t.ansi1 : t.dim).child(
             curHostMachine
               ? (curMachineSyncing
                 ? `正在同步远程机 ${curHostMachine} 的会话…`
@@ -3162,7 +3162,7 @@ export default class SessionManager extends View {
             .child(scrollLane("sm-vlist")));
 
     const showRowDock = !this.batchMode && Boolean(activeMenuSession);
-    return v_flex().id("session-manager").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+    return v_flex().id("session-manager").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;
@@ -3205,7 +3205,7 @@ export default class SessionManager extends View {
         .on_window_mouse_move((m, cx) => this.dragCol(m, zoom, wide, cx))
         .on_window_mouse_up("left", (_m, cx) => this.dropCol(cx)))
       .child(header)
-      .children(damaged.map((text, i) => div().id(`sm-damaged-${i}`).flex_none().px(10).py(6).border_b(1).border_color(t.border).text_size(11).text_color(t.ansi1).child(text)))
+      .children(damaged.map((text, i) => div().id(`sm-damaged-${i}`).flex_none().px(12).py(6).border_b(1).border_color(t.border).text_size(11).text_color(t.ansi1).child(text)))
       .child(isThreePane
         ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch()
           .child(this.projectSidebar(t, plan, projectDir, liveMap, lay))
@@ -3223,17 +3223,17 @@ export default class SessionManager extends View {
         const canDel = canDeleteSession(s, liveMap);
         const guardOverlay = (cx) => { this.overlayClickGuardUntil = Date.now() + 240; cx.stop_propagation(); };
         return e.child(h_flex().id("sm-row-dock").absolute().bottom(14).left(0).right(0).justify_center().px(12)
-          .child(h_flex().max_w(640).px(10).h(36).gap(5).items_center().rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+          .child(h_flex().max_w(640).px(12).h(36).gap(6).items_center().rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().max_w(140).min_w(0).truncate().text_size(11).font_medium().text_color(t.foreground).child(s.title || s.id))
-            .child(div().w(1).h(14).bg(t.border))
+            .child(div().w(1).h(16).bg(t.border))
             .child(pill("sm-act-open", "打开", false, (cx) => { guardOverlay(cx); this.activeMenuKey = null; this.openSession(s, cx); cx.notify(); }, null, false))
             .child(pill("sm-act-ref", "复制引用", false, (cx) => { guardOverlay(cx); this.copySessionRef(s, liveMap, cx); this.activeMenuKey = null; cx.notify(); }, null, false))
             .child(pill("sm-act-ren", "改标题", false, (cx) => { guardOverlay(cx); this.startRename(s, cx); }, null, false))
             .child(pill("sm-act-pin", s.pinned ? "取消置顶" : "置顶", Boolean(s.pinned), (cx) => { guardOverlay(cx); this.togglePin(s, cx); }, null, false))
             .child(pill("sm-act-arch", isArch ? "取消归档" : "归档", isArch, (cx) => { guardOverlay(cx); this.toggleArchive(s, cx); }, null, false))
-            .child(h_flex().id("sm-act-del").h(22).px(7).flex_none().items_center().rounded(6).text_size(11)
+            .child(h_flex().id("sm-act-del").h(24).px(8).flex_none().items_center().rounded(6).text_size(11)
               .when(!canDel, (b) => b.opacity(0.4).bg(t.raised).text_color(t.dim))
               .when(canDel, (b) => b.cursor_pointer().bg(tint(t.ansi1, "1e")).text_color(t.ansi1).hover((s2) => s2.bg(tint(t.ansi1, "32")))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
@@ -3251,12 +3251,12 @@ export default class SessionManager extends View {
           ? "可在「已归档」找回"
           : (u.skippedLiveCount ? `已跳过 ${u.skippedLiveCount} 条运行中 · 已移入回收站` : "已安全移入回收站");
         return e.child(h_flex().id("sm-undo-toast").absolute().bottom(showRowDock ? 58 : 14).left(0).right(0).justify_center().px(12)
-          .child(h_flex().max_w(480).px(12).h(36).gap(10).items_center().rounded(10).bg(t.popover).border_1().border_color(tint(t.accent, "55")).shadow_md()
+          .child(h_flex().max_w(480).px(12).h(36).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(tint(t.accent, "55")).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().flex_none().w(7).h(7).rounded(4).bg(t.accent))
-            .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(`${u.label} · ${sub}`))
-            .child(h_flex().id("sm-undo-run").h(23).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+            .child(div().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(`${u.label} · ${sub}`))
+            .child(h_flex().id("sm-undo-run").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
               .hover((h) => h.bg(tint(t.accent, "dd")))
               .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
               .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
@@ -3280,12 +3280,12 @@ export default class SessionManager extends View {
         return e.child(div().id("sm-rename-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000028")
           .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.renaming = null; this.renameAutoReconnect = false; cx.notify(); })
           .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
-          .child(v_flex().id("sm-rename-card").w(360).p(14).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.accent).shadow_md()
+          .child(v_flex().id("sm-rename-card").w(360).p(16).gap(8).rounded(8).bg(t.popover).border_1().border_color(t.accent).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
-            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("修改会话标题"))
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child("修改会话标题"))
             .child(Input.new(this.renameInput).w_full().min_w(0).h(28).px(8).rounded(6).bg(t.background).border_1().border_color(t.accent).text_size(12).text_color(t.foreground))
-            .when(renCanOffer && renBusy, (x) => x.child(div().id("sm-ren-reconnect-busy").px(8).py(6).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.dim)
+            .when(renCanOffer && renBusy, (x) => x.child(div().id("sm-ren-reconnect-busy").px(8).py(6).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.dim)
               .child("当前 CLI 正在运行中 · 保存后仅更新标签与磁盘记录（不打断任务）")))
             .when(renCanOffer && !renBusy, (x) => x.child(h_flex().id("sm-ren-reconnect").w_full().px(8).py(6).gap(8).items_center().rounded(6).cursor_pointer()
               .bg(this.renameAutoReconnect ? tint(t.accent, "14") : t.raised)
@@ -3294,16 +3294,16 @@ export default class SessionManager extends View {
               .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
               .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
               .on_click((_e, cx) => { guardOverlay(cx); this.renameAutoReconnect = !this.renameAutoReconnect; cx.notify(); })
-              .child(div().flex_none().w(14).h(14).flex().items_center().justify_center().rounded(3).border_1()
+              .child(div().flex_none().w(14).h(16).flex().items_center().justify_center().rounded(4).border_1()
                 .border_color(this.renameAutoReconnect ? t.accent : t.border)
                 .bg(this.renameAutoReconnect ? t.accent : t.background)
-                .text_size(9).font_semibold().text_color(this.renameAutoReconnect ? t.background : t.dim)
+                .text_size(10).font_semibold().text_color(this.renameAutoReconnect ? t.background : t.dim)
                 .child(this.renameAutoReconnect ? "✓" : ""))
-              .child(v_flex().flex_1().min_w(0).gap(1)
+              .child(v_flex().flex_1().min_w(0).gap(2)
                 .child(div().text_size(11).font_medium().text_color(t.foreground).child("保存后原位重连空闲 CLI 刷新底部标题"))
                 .child(div().text_size(10).text_color(t.dim).child("安全退出并原位 --resume，完整保留上下文")))))
             .child(h_flex().gap(8).justify_end()
-              .child(h_flex().id("sm-ren-no").h(24).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
+              .child(h_flex().id("sm-ren-no").h(24).px(12).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => { guardOverlay(cx); this.renaming = null; this.renameAutoReconnect = false; cx.notify(); }).child("取消"))
               .child(h_flex().id("sm-ren-ok").h(24).px(12).items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.accent, "dd")))
@@ -3317,17 +3317,17 @@ export default class SessionManager extends View {
         return e.child(div().id("sm-proj-del-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
           .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.projectDeleteModal = null; cx.notify(); })
           .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
-          .child(v_flex().id("sm-proj-del-card").w(340).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+          .child(v_flex().id("sm-proj-del-card").w(340).p(16).gap(8).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().text_size(13).font_semibold().text_color(t.foreground).child(`删除项目「${m.projectName}」的全部会话？`))
-            .child(div().text_size(11.5).text_color(t.muted)
+            .child(div().text_size(12).text_color(t.muted)
               .child(`将移出 ${m.items.length} 条历史会话${m.skippedLiveCount ? `（自动跳过 ${m.skippedLiveCount} 条运行中会话）` : ""}。文件会安全移入本地回收站，删除后可一键撤销恢复。`))
             .child(h_flex().pt(4).gap(8).justify_end()
-              .child(h_flex().id("sm-pdm-no").h(26).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11.5).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
+              .child(h_flex().id("sm-pdm-no").h(28).px(12).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(12).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => { guardOverlay(cx); this.projectDeleteModal = null; cx.notify(); }).child("取消"))
-              .child(h_flex().id("sm-pdm-ok").h(26).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(11.5).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.ansi1, "dd")))
+              .child(h_flex().id("sm-pdm-ok").h(28).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(12).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.ansi1, "dd")))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => { guardOverlay(cx); this.deleteSessionsImmediate(m.items, liveMap, cx, { visibleRows: rows, isThreePane, projectCount: m.projectCount, projectDirs: m.projectDirs }); })
                 .child(`确认删除 (${m.items.length})`)))));
@@ -3349,17 +3349,17 @@ export default class SessionManager extends View {
         return e.child(div().id("sm-suspend-modal").absolute().inset_0().px(12).flex().items_center().justify_center().bg("#00000038")
           .on_mouse_down("left", (_e, cx) => cancel(cx))
           .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
-          .child(v_flex().id("sm-suspend-card").w_full().max_w(340).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+          .child(v_flex().id("sm-suspend-card").w_full().max_w(340).p(16).gap(8).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().text_size(13).font_semibold().text_color(t.foreground).child(`挂起${m.machine ? ` ${m.machine} 上` : "这台电脑上"}的 ${count} 个 Agent？`))
-            .child(div().text_size(11.5).text_color(t.muted).child(`${stops}。`))
-            .child(div().text_size(11.5).text_color(t.muted).child(`Space、标签页和分屏都会保留，之后可以一键恢复。${blank ? "没有对话记录的空白会话会直接关闭。" : ""}`))
+            .child(div().text_size(12).text_color(t.muted).child(`${stops}。`))
+            .child(div().text_size(12).text_color(t.muted).child(`Space、标签页和分屏都会保留，之后可以一键恢复。${blank ? "没有对话记录的空白会话会直接关闭。" : ""}`))
             .child(h_flex().pt(4).gap(8).justify_end()
-              .child(h_flex().id("sm-sus-no").h(26).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).border_1().border_color(t.accent).text_size(11.5).text_color(t.foreground).hover((h) => h.bg(t.hover))
+              .child(h_flex().id("sm-sus-no").h(28).px(12).items_center().rounded(6).cursor_pointer().bg(t.raised).border_1().border_color(t.accent).text_size(12).text_color(t.foreground).hover((h) => h.bg(t.hover))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => cancel(cx)).child("取消"))
-              .child(h_flex().id("sm-sus-ok").h(26).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(11.5).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.ansi1, "dd")))
+              .child(h_flex().id("sm-sus-ok").h(28).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(12).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.ansi1, "dd")))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => {
                   cancel(cx);

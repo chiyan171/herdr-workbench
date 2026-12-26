@@ -24,7 +24,7 @@ import { scrollLane } from "./scroll-lane.js";
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CACHE_KEY = "__herdrPromptManagerCache";
 const DRAFTS_KEY = "prompt-manager.drafts"; // texts of editors that were closed unsaved (leave-guard.js)
-const ROW_H = 62;
+const ROW_H = 64;
 const CAT_ROW_H = 28;
 const MAX_VAR_SLOTS = 12;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -1253,27 +1253,27 @@ export default class PromptManager extends View {
     const activeMenu = this.activeMenuId === p.id;
     const isPrinciple = p.kind === "principle";
     const matchHit = this.query ? findPromptMatchSnippet(p, this.query) : null;
-    return v_flex().w_full().min_w(0).h(ROW_H).flex_none().px(10).py(7).gap(4).when(!trash, (e) => e.cursor_pointer())
+    return v_flex().w_full().min_w(0).h(ROW_H).flex_none().px(12).py(8).gap(4).when(!trash, (e) => e.cursor_pointer())
       .border_b(1).border_color(t.border)
       .when(activeMenu, (e) => e.bg(tint(t.accent, "16")))
       .when(!activeMenu && sel, (e) => e.bg(t.selected))
       .when(!sel && !activeMenu, (e) => e.hover((s) => s.bg(t.hover)))
-      .child(h_flex().w_full().min_w(0).gap(5).items_center()
-        .when(this.batchMode, (e) => e.child(div().flex_none().w(14).h(14).flex().items_center().justify_center().rounded(3).border_1()
-          .border_color(checked ? t.accent : t.border).bg(checked ? t.accent : t.background).text_size(9).text_color(t.background).child(checked ? "✓" : "")))
-        .when(p.pinned, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
+      .child(h_flex().w_full().min_w(0).gap(6).items_center()
+        .when(this.batchMode, (e) => e.child(div().flex_none().w(14).h(16).flex().items_center().justify_center().rounded(4).border_1()
+          .border_color(checked ? t.accent : t.border).bg(checked ? t.accent : t.background).text_size(10).text_color(t.background).child(checked ? "✓" : "")))
+        .when(p.pinned, (e) => e.child(div().flex_none().text_size(11).text_color(t.accent).child("★")))
         .child(div().flex_none().px(4).h(16).flex().items_center().rounded(4)
           .bg(isPrinciple ? tint(t.blocked, "22") : tint(t.accent, "1c"))
-          .text_size(9.5).font_medium().text_color(isPrinciple ? t.blocked : t.accent).child(p.id))
+          .text_size(10).font_medium().text_color(isPrinciple ? t.blocked : t.accent).child(p.id))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(p.title))
-        .when(p.archived && this.scope !== "archived", (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
-        .child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(langBadge(p.lang)))
-        .when(p.use_count > 0, (e) => e.child(div().flex_none().text_size(9.5).text_color(t.dim).child(`${p.use_count}次`)))
-        .when(trash, (e) => e.child(div().flex_none().w(32).h(20).flex().items_center().justify_center().rounded(5).cursor_pointer().bg(tint(t.accent, "1c")).text_size(10.5).font_medium().text_color(t.accent).child("恢复")))
+        .when(p.archived && this.scope !== "archived", (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("归档")))
+        .child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(langBadge(p.lang)))
+        .when(p.use_count > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`${p.use_count}次`)))
+        .when(trash, (e) => e.child(div().flex_none().w(32).h(20).flex().items_center().justify_center().rounded(6).cursor_pointer().bg(tint(t.accent, "1c")).text_size(11).font_medium().text_color(t.accent).child("恢复")))
         .when(!trash && !this.batchMode, (e) => e.child(div().flex_none().w(24).h(20).flex().items_center().justify_center().rounded(4).text_size(12).text_color(activeMenu ? t.accent : t.dim).child("⋯"))))
       .child(h_flex().w_full().min_w(0).gap(6).items_center()
-        .child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(p._catLabel))
-        .when(Boolean(matchHit), (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1c")).text_size(9.5).font_medium().text_color(t.accent).child(matchHit.field)))
+        .child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child(p._catLabel))
+        .when(Boolean(matchHit), (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1c")).text_size(10).font_medium().text_color(t.accent).child(matchHit.field)))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(matchHit ? matchHit.text : (p._snippet || "(空正文)"))));
   }
 
@@ -1286,7 +1286,7 @@ export default class PromptManager extends View {
     return h_flex().w_full().min_w(0).h(CAT_ROW_H).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
       .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(cat.label))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).child(cat.label))
       .child(div().flex_none().text_size(10).text_color(t.dim).child(countLabel));
   }
 
@@ -1301,15 +1301,15 @@ export default class PromptManager extends View {
     });
     return v_flex().relative().flex_none().w(lay.leftWidth).h_full().min_h(0).border_r(1).border_color(this.colDragging?.side === "left" ? t.accent : t.border).bg(t.background)
       .child(v_flex().flex_none().p(8).gap(2).border_b(1).border_color(t.border)
-        .children(nav.wideScopes.map((sc) => h_flex().id(sc.domId).h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11.5)
+        .children(nav.wideScopes.map((sc) => h_flex().id(sc.domId).h(28).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(12)
           .when(sc.active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
           .when(!sc.active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
           .on_click((_e, cx) => this.changeList(lay.isThreePane, cx, () => this.switchScope(sc.id, { isThreePane: lay.isThreePane })))
           .child(div().flex_1().min_w(0).truncate().child(sc.label))
           .child(div().flex_none().text_size(10).text_color(t.dim).child(String(sc.count))))))
-      .child(h_flex().flex_none().h(28).px(10).gap(4).items_center()
-        .child(div().flex_1().text_size(10.5).font_semibold().text_color(t.dim).child(`场景分类 (${categoryFacets.length})`))
-        .child(h_flex().id("pm-cat-add").h(20).px(6).items_center().rounded(5).cursor_pointer().text_size(10.5).text_color(t.accent).hover((s) => s.bg(t.hover))
+      .child(h_flex().flex_none().h(28).px(12).gap(4).items_center()
+        .child(div().flex_1().text_size(11).font_semibold().text_color(t.dim).child(`场景分类 (${categoryFacets.length})`))
+        .child(h_flex().id("pm-cat-add").h(20).px(6).items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.accent).hover((s) => s.bg(t.hover))
           .tooltip("新建场景分类")
           .on_click((_e, cx) => this.openCreateCatModal(cx)).child("+ 新建")))
       .child(div().flex_1().w_full().min_h(0).relative().overflow_hidden()
@@ -1340,20 +1340,20 @@ export default class PromptManager extends View {
         .child(h_flex().gap(4).flex_wrap()
           .children(tagFacets.slice(0, 10).map((tf) => {
             const on = this.tagFilter === tf.tag;
-            return h_flex().id(`pm-tg-${tf.tag}`).h(19).px(6).items_center().rounded(5).cursor_pointer().text_size(10)
+            return h_flex().id(`pm-tg-${tf.tag}`).h(20).px(6).items_center().rounded(6).cursor_pointer().text_size(10)
               .when(on, (x) => x.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
               .when(!on, (x) => x.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover)))
               .on_click((_e, cx) => this.changeList(lay.isThreePane, cx, () => { this.exitStackedSubView(lay.isThreePane); if (this.scope === "trash") this.scope = "all"; this.tagFilter = on ? null : tf.tag; this.planCache = null; this.scroll.scroll_to_item(0); }))
               .child(`#${tf.tag}`);
           })))))
       .child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_t(1).border_color(t.border)
-        .child(h_flex().id("pm-import-json").flex_1().h(22).px(5).items_center().justify_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .child(h_flex().id("pm-import-json").flex_1().h(24).px(6).items_center().justify_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("导入 JSON 或 Markdown 备份（100% 全字段对齐，自动保留 .bak）")
           .on_click((_e, cx) => this.importJson(cx)).child("↑ 导入"))
-        .child(h_flex().id("pm-export-json").h(22).px(6).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .child(h_flex().id("pm-export-json").h(24).px(6).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("导出全量 JSON 备份到 Downloads（含全部字段、分类、归档与回收站）")
           .on_click((_e, cx) => this.exportJson(cx)).child("↓ JSON"))
-        .child(h_flex().id("pm-export-md").h(22).px(6).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .child(h_flex().id("pm-export-md").h(24).px(6).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("导出全量无损 Markdown 到 Downloads（含全部字段，支持再次导入 100% 对齐）")
           .on_click((_e, cx) => this.exportMarkdown(cx)).child("↓ MD")))
       .child(this.colSplitter(t, "left", lay.leftWidth));
@@ -1369,57 +1369,57 @@ export default class PromptManager extends View {
       const ed = this.editing;
       const catBtn = (c) => {
         const on = ed.category === c.id;
-        return h_flex().id(`pm-ed-cat-${c.id}`).h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(11)
+        return h_flex().id(`pm-ed-cat-${c.id}`).h(24).px(8).items_center().rounded(6).cursor_pointer().text_size(11)
           .when(on, (e) => e.bg(t.accent).text_color(t.background).font_medium())
           .when(!on, (e) => e.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover)))
           .on_click((_e, cx) => { ed.category = c.id; cx.notify(); }).child(c.label);
       };
       return wrapBase
-        .child(h_flex().flex_none().h(34).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .child(h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
           .child(div().flex_1().text_size(12).font_semibold().child(ed.isNew ? "新建 Prompt" : `编辑 ${ed.id}`))
-          .child(h_flex().id("pm-ed-cancel").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
+          .child(h_flex().id("pm-ed-cancel").h(24).px(8).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.leaveEditor(cx)).child("取消"))
-          .child(h_flex().id("pm-ed-save").h(22).px(10).items_center().rounded(5).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+          .child(h_flex().id("pm-ed-save").h(24).px(12).items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
             .on_click((_e, cx) => this.saveEditor(cx)).child("保存")))
-        .child(v_flex().relative().flex_1().w_full().min_w(0).min_h(0).child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scroll().track_scroll(this.detailScroll)
+        .child(v_flex().relative().flex_1().w_full().min_w(0).min_h(0).child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(8).overflow_y_scroll().track_scroll(this.detailScroll)
           .child(v_flex().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("标题 *"))
             .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
               .child(Input.new(this.edTitle).flex_1().min_w(0).text_size(12).text_color(t.foreground))))
           .child(h_flex().gap(6).items_center()
             .child(div().text_size(11).text_color(t.muted).child("类型:"))
-            .child(h_flex().id("pm-ed-k-prompt").h(22).px(8).items_center().rounded(5).cursor_pointer().text_size(11)
+            .child(h_flex().id("pm-ed-k-prompt").h(24).px(8).items_center().rounded(6).cursor_pointer().text_size(11)
               .bg(ed.kind === "prompt" ? t.selected : t.raised).text_color(ed.kind === "prompt" ? t.foreground : t.muted)
               .on_click((_e, cx) => { ed.kind = "prompt"; cx.notify(); }).child("Prompt 指令"))
-            .child(h_flex().id("pm-ed-k-prin").h(22).px(8).items_center().rounded(5).cursor_pointer().text_size(11)
+            .child(h_flex().id("pm-ed-k-prin").h(24).px(8).items_center().rounded(6).cursor_pointer().text_size(11)
               .bg(ed.kind === "principle" ? t.selected : t.raised).text_color(ed.kind === "principle" ? t.foreground : t.muted)
               .on_click((_e, cx) => { ed.kind = "principle"; cx.notify(); }).child("思维心法")))
-          .when(Boolean(ed.wasArchived || ed.archived), (x) => x.child(h_flex().id("pm-ed-arch-toggle").h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11).border_1()
+          .when(Boolean(ed.wasArchived || ed.archived), (x) => x.child(h_flex().id("pm-ed-arch-toggle").h(28).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11).border_1()
             .when(ed.archived, (b) => b.bg(tint(t.blocked, "18")).border_color(tint(t.blocked, "55")).text_color(t.blocked))
             .when(!ed.archived, (b) => b.bg(tint(t.ansi2, "16")).border_color(tint(t.ansi2, "50")).text_color(t.ansi2))
             .on_click((_e, cx) => { ed.archived = !ed.archived; cx.notify(); })
             .child(ed.archived ? "📦 当前已归档（仅在归档中显示）· 点此恢复为活跃" : "✓ 保存后将恢复为活跃条目（点此改回已归档）")))
           .child(v_flex().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("场景分类"))
-            .child(h_flex().gap(5).flex_wrap().children(this.store.categories.map(catBtn))))
+            .child(h_flex().gap(6).flex_wrap().children(this.store.categories.map(catBtn))))
           .child(v_flex().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("适用时机"))
-            .child(h_flex().h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-              .child(Input.new(this.edWhen).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))))
+            .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.edWhen).flex_1().min_w(0).text_size(12).text_color(t.foreground))))
           .child(v_flex().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("标签（逗号分隔）"))
-            .child(h_flex().h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-              .child(Input.new(this.edTags).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))))
+            .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.edTags).flex_1().min_w(0).text_size(12).text_color(t.foreground))))
           .child(v_flex().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("Prompt 正文 *（支持 {{变量}} / 【变量】 占位符）"))
             .child(Textarea.new(this.edPrompt).w_full().h(160).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground)))
           .child(v_flex().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("English · Pro 变体（可选）"))
-            .child(Textarea.new(this.edEnVariant).w_full().h(100).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11.5).text_color(t.foreground)))
+            .child(Textarea.new(this.edEnVariant).w_full().h(100).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground)))
           .child(v_flex().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("备注 / 避坑说明"))
-            .child(h_flex().h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-              .child(Input.new(this.edNotes).flex_1().min_w(0).text_size(11.5).text_color(t.foreground)))))
+            .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.edNotes).flex_1().min_w(0).text_size(12).text_color(t.foreground)))))
         .child(scrollLane("pm-d-scroll")))
         .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
     }
@@ -1427,7 +1427,7 @@ export default class PromptManager extends View {
     if (!p) {
       return wrapBase.items_center().justify_center().p(20).gap(6)
         .child(svg("mods/prompt-manager/prompts.svg").size(22).text_color(t.dim))
-        .child(div().text_size(12.5).font_medium().text_color(t.muted).child(this.scope === "trash" ? "点「恢复」把 Prompt 放回原来的分类" : "点击左侧任意 Prompt 查看详情"))
+        .child(div().text_size(13).font_medium().text_color(t.muted).child(this.scope === "trash" ? "点「恢复」把 Prompt 放回原来的分类" : "点击左侧任意 Prompt 查看详情"))
         .when(this.scope !== "trash", (e) => e.child(div().text_size(11).text_color(t.dim).child("支持变量填空、双语变体切换、一键复制与无回车填入终端")))
         .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
     }
@@ -1447,27 +1447,27 @@ export default class PromptManager extends View {
       .child(label);
 
     return wrapBase
-      .child(h_flex().flex_none().h(34).px(10).gap(6).items_center().border_b(1).border_color(t.border)
-        .when(!isThreePane, (e) => e.child(h_flex().id("pm-d-back").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover))
+      .child(h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
+        .when(!isThreePane, (e) => e.child(h_flex().id("pm-d-back").h(24).px(8).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => { this.detailId = null; cx.notify(); }).child("← 返回列表")))
-        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(10).font_medium().text_color(t.accent).child(p.id))
-        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(p._catLabel))
-        .when(p.use_count > 0, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "16")).text_size(10).font_medium().text_color(t.accent).child(`已用 ${p.use_count} 次`)))
-        .when(p.archived, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
+        .child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(10).font_medium().text_color(t.accent).child(p.id))
+        .child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(p._catLabel))
+        .when(p.use_count > 0, (e) => e.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "16")).text_size(10).font_medium().text_color(t.accent).child(`已用 ${p.use_count} 次`)))
+        .when(p.archived, (e) => e.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
         .child(div().flex_1())
-        .when(isThreePane, (e) => e.child(div().id("pm-d-close").px(5).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .when(isThreePane, (e) => e.child(div().id("pm-d-close").px(6).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.detailId = null; cx.notify(); }).child("✕"))))
-      .child(v_flex().relative().flex_1().w_full().min_w(0).min_h(0).child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scroll().track_scroll(this.detailScroll)
+      .child(v_flex().relative().flex_1().w_full().min_w(0).min_h(0).child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(8).overflow_y_scroll().track_scroll(this.detailScroll)
         .child(v_flex().w_full().min_w(0).gap(6)
-          .child(div().w_full().min_w(0).text_size(14).font_semibold().text_color(t.foreground).child(p.title))
-          .child(h_flex().w_full().min_w(0).gap(5).flex_wrap()
+          .child(div().w_full().min_w(0).text_size(15).font_semibold().text_color(t.foreground).child(p.title))
+          .child(h_flex().w_full().min_w(0).gap(6).flex_wrap()
             .child(btn("pm-d-paste", "⚡ 填入终端", (cx) => this.pasteToTerminal(p, cx), { accent: true, tip: "粘贴到下面写明的终端/Agent 输入框（不自动回车）" }))
             .child(btn("pm-d-copy", "📋 复制", (cx) => this.copyPrompt(p, cx), { tip: "复制当前渲染后的 Prompt 正文" }))
             .child(btn("pm-d-edit", "✎ 编辑", (cx) => this.openEditEditor(p, cx)))
             .child(btn("pm-d-pin", p.pinned ? "取消置顶" : "置顶", (cx) => this.togglePin(p, cx), { on: p.pinned }))
             .child(btn("pm-d-arch", p.archived ? "取消归档" : "归档", (cx) => this.toggleArchive([p], !p.archived, cx), { on: p.archived }))
             .child(btn("pm-d-del", "删除", (cx) => this.deleteImmediate([p], cx), { danger: true, tip: "移入回收站，之后仍可从「回收站」恢复" })))
-          .child(div().id("pm-d-target").w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(this.pasteTargetText())))
+          .child(div().id("pm-d-target").w_full().min_w(0).truncate().text_size(11).text_color(t.dim).child(this.pasteTargetText())))
         // Variant switcher
         .when((p.variants || []).length > 0, (e) => e.child(h_flex().w_full().gap(4).flex_wrap().items_center()
           .child(btn("pm-var-main", "主正文", (cx) => { this.activeVariantIdx = -1; this.syncVarSlots(p); cx.notify(); }, { on: this.activeVariantIdx === -1 }))
@@ -1476,10 +1476,10 @@ export default class PromptManager extends View {
         // Smart Variable Fill-in Card (uses pre-allocated InputState pool from init())
         .when(vars.length > 0, (e) => {
           const boundVars = vars.slice(0, MAX_VAR_SLOTS);
-          return e.child(v_flex().w_full().min_w(0).p(10).gap(7).rounded(8).bg(tint(t.accent, "0c")).border_1().border_color(tint(t.accent, "38"))
+          return e.child(v_flex().w_full().min_w(0).p(12).gap(8).rounded(8).bg(tint(t.accent, "0c")).border_1().border_color(tint(t.accent, "38"))
             .child(h_flex().items_center().gap(6)
-              .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.accent).child(`智能占位符填空 (${filledCount}/${vars.length})`))
-              .when(filledCount > 0, (x) => x.child(div().id("pm-vars-clear").px(5).cursor_pointer().text_size(10.5).text_color(t.dim).hover((s) => s.text_color(t.foreground))
+              .child(div().flex_1().text_size(12).font_semibold().text_color(t.accent).child(`智能占位符填空 (${filledCount}/${vars.length})`))
+              .when(filledCount > 0, (x) => x.child(div().id("pm-vars-clear").px(6).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.text_color(t.foreground))
                 .on_click((_e, cx) => {
                   this.varValues = {};
                   this.syncVarSlots(p);
@@ -1490,34 +1490,34 @@ export default class PromptManager extends View {
               const slotInput = this.varSlotInputs[idx];
               return h_flex().w_full().min_w(0).gap(6).items_center()
                 .child(div().flex_none().w(96).truncate().text_size(11).text_color(t.muted).child(vName))
-                .child(h_flex().flex_1().min_w(0).h(24).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
-                  .when(Boolean(slotInput), (x) => x.child(Input.new(slotInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))));
+                .child(h_flex().flex_1().min_w(0).h(24).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
+                  .when(Boolean(slotInput), (x) => x.child(Input.new(slotInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))));
             }))
-            .when(vars.length > MAX_VAR_SLOTS, (x) => x.child(div().text_size(10.5).text_color(t.dim).child(`+${vars.length - MAX_VAR_SLOTS} 个变量超出快速填空上限，可在填入终端后补充`))));
+            .when(vars.length > MAX_VAR_SLOTS, (x) => x.child(div().text_size(11).text_color(t.dim).child(`+${vars.length - MAX_VAR_SLOTS} 个变量超出快速填空上限，可在填入终端后补充`))));
         })
         // Prompt Body Card
-        .child(v_flex().w_full().min_w(0).p(10).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border)
+        .child(v_flex().w_full().min_w(0).p(12).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border)
           .child(h_flex().items_center().gap(6)
             .child(div().flex_1().text_size(11).font_semibold().text_color(t.dim).child(this.activeVariantIdx >= 0 ? `变体正文 · ${p.variants[this.activeVariantIdx]?.label}` : "Prompt 正文"))
             .child(div().text_size(10).text_color(t.dim).child(`${rendered.length} 字`)))
           .child(div().w_full().min_w(0).text_size(12).text_color(t.foreground)
             .child(TextView.markdown("pm-d-body", promptBodyMarkdown(rendered)).raw_html(false).selectable(true))))
         // Usage Guidance Card
-        .when(Boolean(p.when_to_use || p.dont_use_when || p.anti_pattern || p.notes || p.tags.length), (e) => e.child(v_flex().w_full().min_w(0).p(10).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border)
+        .when(Boolean(p.when_to_use || p.dont_use_when || p.anti_pattern || p.notes || p.tags.length), (e) => e.child(v_flex().w_full().min_w(0).p(12).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border)
           .when(Boolean(p.when_to_use), (x) => x.child(v_flex().gap(2)
-            .child(div().text_size(10.5).font_semibold().text_color(t.ansi2).child("适用时机"))
-            .child(div().text_size(11.5).text_color(t.foreground).child(p.when_to_use))))
+            .child(div().text_size(11).font_semibold().text_color(t.ansi2).child("适用时机"))
+            .child(div().text_size(12).text_color(t.foreground).child(p.when_to_use))))
           .when(Boolean(p.dont_use_when), (x) => x.child(v_flex().gap(2)
-            .child(div().text_size(10.5).font_semibold().text_color(t.blocked).child("何时勿用"))
-            .child(div().text_size(11.5).text_color(t.muted).child(p.dont_use_when))))
+            .child(div().text_size(11).font_semibold().text_color(t.blocked).child("何时勿用"))
+            .child(div().text_size(12).text_color(t.muted).child(p.dont_use_when))))
           .when(Boolean(p.anti_pattern), (x) => x.child(v_flex().gap(2)
-            .child(div().text_size(10.5).font_semibold().text_color(t.ansi1).child("常见反例"))
-            .child(div().text_size(11.5).text_color(t.muted).child(p.anti_pattern))))
+            .child(div().text_size(11).font_semibold().text_color(t.ansi1).child("常见反例"))
+            .child(div().text_size(12).text_color(t.muted).child(p.anti_pattern))))
           .when(Boolean(p.notes), (x) => x.child(v_flex().gap(2)
-            .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("备注"))
-            .child(div().text_size(11.5).text_color(t.muted).child(p.notes))))
+            .child(div().text_size(11).font_semibold().text_color(t.dim).child("备注"))
+            .child(div().text_size(12).text_color(t.muted).child(p.notes))))
           .when(p.tags.length > 0, (x) => x.child(h_flex().gap(4).flex_wrap().pt(2)
-            .children(p.tags.map((tg) => div().px(6).h(18).flex().items_center().rounded(5).bg(t.background).text_size(10).text_color(t.muted).child(`#${tg}`)))))))
+            .children(p.tags.map((tg) => div().px(6).h(20).flex().items_center().rounded(6).bg(t.background).text_size(10).text_color(t.muted).child(`#${tg}`)))))))
         .child(scrollLane("pm-d-scroll"))))
       .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
   }
@@ -1550,23 +1550,23 @@ export default class PromptManager extends View {
     const selectedCount = this.selectedIds.size;
     const guardOverlay = (cx) => { this.overlayClickGuardUntil = Date.now() + 240; cx.stop_propagation(); };
 
-    const pill = (id, label, on, fn, count = null, autoNotify = true) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+    const pill = (id, label, on, fn, count = null, autoNotify = true) => h_flex().id(id).h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { cx.stop_propagation(); if (fn(cx) !== false && autoNotify) cx.notify(); })
       .child(label)
-      .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
+      .when(count !== null, (e) => e.child(div().text_size(10).text_color(t.dim).child(String(count))));
 
-    const header = h_flex().flex_none().h(36).px(10).gap(5).items_center().border_b(1).border_color(t.border)
+    const header = h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
       .child(svg("mods/prompt-manager/prompts.svg").size(14).flex_none().text_color(t.accent))
       .child(div().font_semibold().text_size(13).child("Prompt 库"))
-      .child(div().flex_none().px(5).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10).text_color(t.muted).child(
+      .child(div().flex_none().px(6).h(20).flex().items_center().rounded(9999).bg(t.raised).text_size(10).text_color(t.muted).child(
         this.scope === "trash" ? `回收站 ${items.length}/${stats.trashTotal}` : this.scope === "archived" ? `归档 ${stats.filteredTotal}/${stats.archivedTotal}` : `${stats.filteredTotal}/${stats.total}`,
       ))
       .child(div().flex_1())
-      .child(h_flex().id("pm-new").h(23).px(7).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+      .child(h_flex().id("pm-new").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
         .on_click((_e, cx) => this.openNewEditor(cx)).child(compactHeader ? "+" : "+ 新建"))
-      .when(this.scope !== "trash", (h) => h.child(h_flex().id("pm-batch").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(this.scope !== "trash", (h) => h.child(h_flex().id("pm-batch").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
         .when(this.batchMode, (e) => e.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
         .when(!this.batchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .tooltip("批量归类 / 归档 / 删除")
@@ -1577,14 +1577,14 @@ export default class PromptManager extends View {
           if (this.batchMode) this.detailId = null;
           else this.selectedIds.clear();
         })).child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量"))))
-      .child(h_flex().id("pm-sync").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .child(h_flex().id("pm-sync").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("刷新本地 Prompt 列表")
         .on_click((_e, cx) => this.loadStore(cx))
         .child(this.syncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻")))
-      .when(!isStandaloneNow, (e) => e.child(h_flex().id("pm-wide").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(!isStandaloneNow, (e) => e.child(h_flex().id("pm-wide").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("在宽屏独立标签页打开三栏 Prompt 工作台 (Ctrl+Cmd+K)")
         .on_click(() => run("tabs-names.open-prompts-tab")).child(compactHeader ? "↗" : "↗ 宽屏")))
-      .when(isStandaloneNow, (e) => e.child(h_flex().id("pm-dock-sidebar").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(isStandaloneNow, (e) => e.child(h_flex().id("pm-dock-sidebar").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("关闭宽屏标签并回落到右侧边栏")
         .on_click(() => run("tabs-names.dock-prompts")).child(compactHeader ? "↙" : "↙ 侧边栏")));
 
@@ -1594,7 +1594,7 @@ export default class PromptManager extends View {
 
     const mainCol = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
       // Narrow unified filter strip: 全部 + 常用 + 场景分类 (+ progressive 归档 when >0)
-      .when(!isWide, (e) => e.child(h_flex().flex_none().px(8).py(5).gap(3).flex_wrap().border_b(1).border_color(t.border)
+      .when(!isWide, (e) => e.child(h_flex().flex_none().px(8).py(4).gap(4).flex_wrap().border_b(1).border_color(t.border)
         .children(narrowNav.narrowPills.map((item) => pill(
           item.domId,
           item.label,
@@ -1610,7 +1610,7 @@ export default class PromptManager extends View {
           item.count,
         )))))
       // Search & Lang/Sort bar
-      .child(h_flex().flex_none().h(34).px(8).gap(5).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_none().h(36).px(8).gap(6).items_center().border_b(1).border_color(t.border)
         .child(h_flex().flex_1().min_w(0).h(24).pl(8).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
           .child(svg(CHROME("search")).size(12).flex_none().text_color(t.dim))
           .child(Input.new(this.searchInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))
@@ -1623,7 +1623,7 @@ export default class PromptManager extends View {
       // Fixed-height Batch Toolbar (Zero-CLS!)
       .when(this.batchMode, (e) => {
         const armed = Boolean(this.armedDelete);
-        return e.child(h_flex().flex_none().h(32).px(10).gap(5).items_center().overflow_hidden().bg(tint(t.accent, "10")).border_b(1).border_color(tint(t.accent, "44"))
+        return e.child(h_flex().flex_none().h(32).px(12).gap(6).items_center().overflow_hidden().bg(tint(t.accent, "10")).border_b(1).border_color(tint(t.accent, "44"))
           .when(!armed, (row) => row
             .child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(`已选 ${selectedCount} 条`))
             .child(pill("pm-b-all", "全选", false, () => { for (const it of items) this.selectedIds.add(it.id); }))
@@ -1634,7 +1634,7 @@ export default class PromptManager extends View {
                 const targets = this.store.prompts.filter((p) => this.selectedIds.has(p.id));
                 this.toggleArchive(targets, this.scope !== "archived", cx);
               }, null, false))
-              .child(h_flex().id("pm-b-del").h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
+              .child(h_flex().id("pm-b-del").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
                 .bg(tint(t.ansi1, "20")).text_color(t.ansi1).hover((s) => s.bg(tint(t.ansi1, "32")))
                 .on_click((_e, cx) => {
                   const targets = this.store.prompts.filter((p) => this.selectedIds.has(p.id));
@@ -1644,7 +1644,7 @@ export default class PromptManager extends View {
             .child(pill("pm-b-done", "完成", false, () => { this.batchMode = false; this.selectedIds.clear(); this.armedDelete = null; })))
           .when(armed, (row) => row
             .child(div().flex_none().text_size(11).font_semibold().text_color(t.ansi1).child("移入回收站（可撤销）"))
-            .child(h_flex().id("pm-b-del-ok").h(22).px(9).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
+            .child(h_flex().id("pm-b-del-ok").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
               .bg(t.ansi1).text_color(t.background)
               .on_click((_e, cx) => this.deleteImmediate(this.armedDelete.items, cx)).child(`确认删除 ${this.armedDelete.items.length} 条？`))
             .child(div().flex_1())
@@ -1652,9 +1652,9 @@ export default class PromptManager extends View {
       })
       // Virtualized Prompt List
       .child(this.error && !this.store.prompts.length
-        ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
+        ? div().flex_1().p(16).text_size(12).text_color(t.ansi1).child(this.error)
         : binSearch && !this.bin.prepared
-        ? div().flex_1().p(16).text_size(12.5).text_color(t.muted).child("正在搜索…")
+        ? div().flex_1().p(16).text_size(13).text_color(t.muted).child("正在搜索…")
         : items.length === 0
           ? (() => {
             const canExpandAll = Boolean(this.query) && (this.scope !== "all" || this.categoryId !== "__ALL__" || Boolean(this.tagFilter) || Boolean(this.langFilter));
@@ -1663,7 +1663,7 @@ export default class PromptManager extends View {
               ? buildPromptPlan(this.prepared, { scope: "archived", categoryId: "__ALL__", query: this.query }).items.length
               : 0;
             return v_flex().flex_1().p(16).gap(6)
-              .child(div().text_size(12.5).font_medium().text_color(t.muted).child(
+              .child(div().text_size(13).font_medium().text_color(t.muted).child(
                 this.query
                   ? "未找到匹配的 Prompt"
                   : this.scope === "trash"
@@ -1684,7 +1684,7 @@ export default class PromptManager extends View {
                     : "点击右上角「+ 新建」收录新 Prompt，或点左下角「↑ 导入」恢复 JSON / Markdown 备份。",
               ))
               .when(allHits > 0 || archHits > 0, (e) => e.child(h_flex().gap(6).flex_wrap().mt(4)
-                .when(allHits > 0, (x) => x.child(h_flex().id("pm-q-expand-all").h(24).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(tint(t.accent, "1c")).text_size(11).font_medium().text_color(t.accent).hover((s) => s.bg(tint(t.accent, "2c")))
+                .when(allHits > 0, (x) => x.child(h_flex().id("pm-q-expand-all").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().bg(tint(t.accent, "1c")).text_size(11).font_medium().text_color(t.accent).hover((s) => s.bg(tint(t.accent, "2c")))
                   .on_click((_e, cx) => {
                     this.scope = "all";
                     this.categoryId = "__ALL__";
@@ -1694,7 +1694,7 @@ export default class PromptManager extends View {
                     this.scroll.scroll_to_item(0);
                     cx.notify();
                   }).child(`在全部 Prompt 中搜索 (${allHits})`)))
-                .when(archHits > 0, (x) => x.child(h_flex().id("pm-q-expand-arch").h(24).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .when(archHits > 0, (x) => x.child(h_flex().id("pm-q-expand-arch").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
                   .on_click((_e, cx) => {
                     this.scope = "archived";
                     this.categoryId = "__ALL__";
@@ -1740,7 +1740,7 @@ export default class PromptManager extends View {
             .child(scrollLane("pm-vlist")));
 
     const showRowDock = !this.batchMode && Boolean(activeMenuItem);
-    return v_flex().id("prompt-manager").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+    return v_flex().id("prompt-manager").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;
@@ -1786,17 +1786,17 @@ export default class PromptManager extends View {
       .when(showRowDock, (e) => {
         const p = activeMenuItem;
         return e.child(h_flex().id("pm-row-dock").absolute().bottom(14).left(0).right(0).justify_center().px(12)
-          .child(h_flex().max_w(560).px(10).h(36).gap(5).items_center().rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+          .child(h_flex().max_w(560).px(12).h(36).gap(6).items_center().rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().max_w(130).min_w(0).truncate().text_size(11).font_medium().text_color(t.foreground).child(p.title))
-            .child(div().w(1).h(14).bg(t.border))
+            .child(div().w(1).h(16).bg(t.border))
             .child(pill("pm-act-paste", "⚡ 填入", true, (cx) => { guardOverlay(cx); this.pasteToTerminal(p, cx, { useActiveVariant: false }); }, null, false).tooltip(this.pasteTargetText()))
             .child(pill("pm-act-copy", "复制", false, (cx) => { guardOverlay(cx); this.copyPrompt(p, cx, { useActiveVariant: false }); }, null, false))
             .child(pill("pm-act-edit", "编辑", false, (cx) => { guardOverlay(cx); this.openEditEditor(p, cx); }, null, false))
             .child(pill("pm-act-pin", p.pinned ? "取消置顶" : "置顶", p.pinned, (cx) => { guardOverlay(cx); this.togglePin(p, cx); }, null, false))
             .child(pill("pm-act-arch", p.archived ? "取消归档" : "归档", p.archived, (cx) => { guardOverlay(cx); this.toggleArchive([p], !p.archived, cx); }, null, false))
-            .child(h_flex().id("pm-act-del").h(22).px(7).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).bg(tint(t.ansi1, "1e")).text_color(t.ansi1).hover((s) => s.bg(tint(t.ansi1, "32")))
+            .child(h_flex().id("pm-act-del").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).bg(tint(t.ansi1, "1e")).text_color(t.ansi1).hover((s) => s.bg(tint(t.ansi1, "32")))
               .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
               .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
               .on_click((_e, cx) => { guardOverlay(cx); this.deleteImmediate([p], cx); }).child("删除"))
@@ -1806,12 +1806,12 @@ export default class PromptManager extends View {
       .when(Boolean(this.undoBanner), (e) => {
         const u = this.undoBanner;
         return e.child(h_flex().id("pm-undo-toast").absolute().bottom(showRowDock ? 58 : 14).left(0).right(0).justify_center().px(12)
-          .child(h_flex().max_w(460).px(12).h(36).gap(10).items_center().rounded(10).bg(t.popover).border_1().border_color(tint(t.accent, "55")).shadow_md()
+          .child(h_flex().max_w(460).px(12).h(36).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(tint(t.accent, "55")).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().flex_none().w(7).h(7).rounded(4).bg(t.accent))
-            .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(u.label))
-            .child(h_flex().id("pm-undo-run").h(23).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+            .child(div().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(u.label))
+            .child(h_flex().id("pm-undo-run").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
               .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
               .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
               .on_click((_e, cx) => { guardOverlay(cx); this.executeUndo(cx); }).child("↩ 撤销"))
@@ -1828,21 +1828,21 @@ export default class PromptManager extends View {
         return e.child(div().id("pm-cat-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
           .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.leaveEditor(cx); })
           .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
-          .child(v_flex().id("pm-cat-card").w(340).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+          .child(v_flex().id("pm-cat-card").w(340).p(16).gap(8).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().text_size(13).font_semibold().child(isBatch ? `将 ${m.targetIds.length} 条 Prompt 归类到：` : m.mode === "create" ? "新建场景分类" : "编辑场景分类"))
             .when(isBatch, (x) => x.child(v_flex().gap(4)
-              .children(this.store.categories.map((c) => h_flex().id(`pm-bm-${c.id}`).h(28).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).hover((s) => s.bg(t.hover))
+              .children(this.store.categories.map((c) => h_flex().id(`pm-bm-${c.id}`).h(28).px(12).items_center().rounded(6).cursor_pointer().bg(t.raised).hover((s) => s.bg(t.hover))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => { guardOverlay(cx); this.moveItemsToCategory(m.targetIds, c.id, cx); }).child(c.label)))))
             .when(!isBatch, (x) => x
               .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.accent)
                 .child(Input.new(this.catNameInput).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
-              .child(h_flex().h(26).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
-                .child(Input.new(this.catDescInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground)))
+              .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
+                .child(Input.new(this.catDescInput).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
               .child(h_flex().pt(4).gap(8).items_center()
-                .when(Boolean(renCat && renCat.id !== "general"), (d) => d.child(h_flex().id("pm-cat-del-btn").h(25).px(9).items_center().rounded(6).cursor_pointer().bg(tint(t.ansi1, "1e")).text_size(11).text_color(t.ansi1)
+                .when(Boolean(renCat && renCat.id !== "general"), (d) => d.child(h_flex().id("pm-cat-del-btn").h(24).px(8).items_center().rounded(6).cursor_pointer().bg(tint(t.ansi1, "1e")).text_size(11).text_color(t.ansi1)
                   .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                   .on_click((_e, cx) => {
                     guardOverlay(cx);
@@ -1852,10 +1852,10 @@ export default class PromptManager extends View {
                     cx.notify();
                   }).child("删除分类")))
                 .child(div().flex_1())
-                .child(h_flex().id("pm-cat-no").h(25).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
+                .child(h_flex().id("pm-cat-no").h(24).px(12).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
                   .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                   .on_click((_e, cx) => { guardOverlay(cx); this.leaveEditor(cx); }).child("取消"))
-                .child(h_flex().id("pm-cat-ok").h(25).px(12).items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+                .child(h_flex().id("pm-cat-ok").h(24).px(12).items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
                   .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                   .on_click((_e, cx) => { guardOverlay(cx); this.commitCatModal(cx); }).child("保存"))))));
       })
@@ -1865,16 +1865,16 @@ export default class PromptManager extends View {
         return e.child(div().id("pm-del-cat-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
           .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.delCatModal = null; cx.notify(); })
           .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
-          .child(v_flex().id("pm-del-cat-card").w(340).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(tint(t.ansi1, "55")).shadow_md()
+          .child(v_flex().id("pm-del-cat-card").w(340).p(16).gap(8).rounded(8).bg(t.popover).border_1().border_color(tint(t.ansi1, "55")).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().text_size(13).font_semibold().child(`删除分类「${d.cat.label}」？`))
-            .child(div().text_size(11.5).text_color(t.muted).child(d.count > 0 ? `该分类下的 ${d.count} 条 Prompt 不会被删除，将自动移入「通用场景」。` : "该分类当前为空，删除后不可恢复。"))
+            .child(div().text_size(12).text_color(t.muted).child(d.count > 0 ? `该分类下的 ${d.count} 条 Prompt 不会被删除，将自动移入「通用场景」。` : "该分类当前为空，删除后不可恢复。"))
             .child(h_flex().pt(4).gap(8).justify_end()
-              .child(h_flex().id("pm-dc-no").h(25).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
+              .child(h_flex().id("pm-dc-no").h(24).px(12).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => { guardOverlay(cx); this.delCatModal = null; cx.notify(); }).child("取消"))
-              .child(h_flex().id("pm-dc-ok").h(25).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(11).font_semibold().text_color(t.background)
+              .child(h_flex().id("pm-dc-ok").h(24).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(11).font_semibold().text_color(t.background)
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => { guardOverlay(cx); this.confirmDeleteCategory(d.cat, cx); }).child("确认删除")))));
       })

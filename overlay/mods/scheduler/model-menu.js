@@ -51,9 +51,9 @@ export default class ModelMenu {
       .w_full()
       .when(long, (el) => el.h(TALLEST).overflow_y_scroll())
       .when(!long, (el) => el.min_h(0))
-      .p(5)
+      .p(6)
       .bg(t.popover)
-      .text_size(12.8)
+      .text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           closeOverlay(p.overlay);
@@ -74,13 +74,13 @@ export default class ModelMenu {
           .flex_none()
           .when(Boolean(r.rule), (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
           .child(r.section
-            ? div().px(8).pt(3).pb(4).text_size(11).text_color(t.dim).truncate().child(r.section)
+            ? div().px(8).pt(2).pb(4).text_size(11).text_color(t.dim).truncate().child(r.section)
             : h_flex()
               .id(`sc-mi-${i}`)
               .h(ROW)
               .px(8)
-              .gap(9)
-              .rounded(7)
+              .gap(8)
+              .rounded(8)
               .items_center()
               .cursor_pointer()
               .text_color(t.foreground)
