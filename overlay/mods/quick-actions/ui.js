@@ -17,7 +17,7 @@ export const baseName = (p) => String(p ?? "").replace(/[\\/]+$/, "").split(/[\\
 export function button(t, id, text, action, { kind = "plain", iconName = null, tip = null, disabled = false } = {}) {
   const primary = kind === "primary";
   const fg = disabled ? t.dim : primary ? t.solid_foreground : kind === "danger" ? t.blocked : t.foreground;
-  let el = h_flex().id(id).h(28).px(11).gap(6).items_center().flex_none().rounded(7)
+  let el = h_flex().id(id).h(28).px(12).gap(6).items_center().flex_none().rounded(8)
     .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
     .text_color(fg).text_size(12).font_medium();
   if (!disabled) el = el.cursor_pointer().hover((s) => s.opacity(0.85)).on_click((_e, cx) => action(cx));
@@ -54,32 +54,32 @@ export function toggle(t, id, label, on, flip, tip = null) {
   return h_flex().id(id).gap(8).items_center().cursor_pointer().flex_none()
     .when(Boolean(tip), (e) => e.tooltip(tip))
     .on_click((_e, cx) => flip(cx))
-    .child(div().w(30).h(17).rounded(9).p(2).flex().bg(on ? t.accent : t.input).when(on, (e) => e.justify_end())
-      .child(div().size(13).rounded(7).bg(on ? t.accent_foreground : t.foreground)))
+    .child(div().w(30).h(16).rounded(8).p(2).flex().bg(on ? t.accent : t.input).when(on, (e) => e.justify_end())
+      .child(div().size(13).rounded(8).bg(on ? t.accent_foreground : t.foreground)))
     .child(div().text_size(12).text_color(t.foreground).child(label));
 }
 
 /** A single-line text field. */
 export function field(t, state, { w = null } = {}) {
-  let el = Input.new(state).h(30).px(9).rounded(7).border_1().border_color(t.input).bg(t.background)
-    .text_size(12.3).text_color(t.foreground);
+  let el = Input.new(state).h(32).px(8).rounded(8).border_1().border_color(t.input).bg(t.background)
+    .text_size(13).text_color(t.foreground);
   el = w ? el.w(w).flex_none() : el.w_full();
   return el;
 }
 
 /** A multi-line text field. */
 export function area(t, state) {
-  let el = Textarea.new(state).w_full().px(9).py(6).rounded(7).border_1().border_color(t.input).bg(t.background)
-    .text_size(12.3).text_color(t.foreground);
+  let el = Textarea.new(state).w_full().px(8).py(6).rounded(8).border_1().border_color(t.input).bg(t.background)
+    .text_size(13).text_color(t.foreground);
   return el;
 }
 
 /** A row of options in one frame; the chosen one is lit. options: [{ value, label, tip? }]. */
 export function segmented(t, id, options, value, pick) {
-  return h_flex().flex_none().flex_wrap().p(3).gap(2).rounded(8).bg(t.background).border_1().border_color(t.border)
+  return h_flex().flex_none().flex_wrap().p(4).gap(2).rounded(8).bg(t.background).border_1().border_color(t.border)
     .children(options.map((o, i) => {
       const on = o.value === value;
-      return h_flex().id(`${id}-${i}`).h(26).px(11).items_center().rounded(6).cursor_pointer().text_size(12)
+      return h_flex().id(`${id}-${i}`).h(28).px(12).items_center().rounded(6).cursor_pointer().text_size(12)
         .bg(on ? t.raised : t.background).text_color(on ? t.foreground : t.muted)
         .when(on, (el) => el.font_semibold().border_1().border_color(t.input).shadow_sm())
         .hover((st) => st.text_color(t.foreground))
@@ -91,11 +91,11 @@ export function segmented(t, id, options, value, pick) {
 
 /** A settings row: the label and its hint at the left, the control at the right. */
 export function formRow(t, label, hint, control, { error = null, last = false } = {}) {
-  return h_flex().w_full().gap(20).py(14).items_start()
+  return h_flex().w_full().gap(20).py(12).items_start()
     .when(!last, (el) => el.border_b(1).border_color(t.border))
-    .child(v_flex().w(200).flex_none().gap(3).pt(5)
-      .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(label))
-      .when(Boolean(hint), (el) => el.child(div().text_size(11.2).text_color(t.dim).child(hint))))
+    .child(v_flex().w(200).flex_none().gap(4).pt(4)
+      .child(div().text_size(13).font_medium().text_color(t.foreground).child(label))
+      .when(Boolean(hint), (el) => el.child(div().text_size(11).text_color(t.dim).child(hint))))
     .child(v_flex().flex_1().min_w(0).gap(6).items_start()
       .child(control)
       .when(Boolean(error), (el) => el.child(errorLine(t, error))));
@@ -103,14 +103,14 @@ export function formRow(t, label, hint, control, { error = null, last = false } 
 
 /** An alert icon and a text that wraps (a long error is not cut). */
 export function errorLine(t, text, color = t.blocked) {
-  return h_flex().w_full().gap(5).items_start().text_size(11.2).text_color(color)
+  return h_flex().w_full().gap(6).items_start().text_size(11).text_color(color)
     .child(svg(icon("alert")).size(12).flex_none().text_color(color))
     .child(div().flex_1().min_w(0).whitespace_normal().child(String(text)));
 }
 
 /** A small token that can be clicked (the variables). */
 export function token(t, id, text, tip, click) {
-  return div().id(id).h(22).px(8).flex().items_center().rounded(6).cursor_pointer()
+  return div().id(id).h(24).px(8).flex().items_center().rounded(6).cursor_pointer()
     .bg(tint(t.accent, "16")).text_color(t.accent).font_family(mono()).text_size(11)
     .hover((st) => st.bg(tint(t.accent, "2a")))
     .tooltip(tip)

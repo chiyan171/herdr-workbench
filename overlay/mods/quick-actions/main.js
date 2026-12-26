@@ -156,7 +156,7 @@ export default class QuickActions extends View {
   statusView(t) {
     return h_flex().id("qa-status").size_full().items_center().justify_center()
       .bg(t.chrome)
-      .child(div().id("qa-open").size(22).flex().items_center().justify_center().rounded(5).cursor_pointer()
+      .child(div().id("qa-open").size(22).flex().items_center().justify_center().rounded(6).cursor_pointer()
         .text_color(this.busy || anyRunning() ? t.working : t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("Quick Actions: click to open the list")
@@ -710,7 +710,7 @@ export default class QuickActions extends View {
     // output keep DIALOG_H. The question the runner opens has a height of its own and fills it.
     const fitted = !this.props.confirm;
     const tall = this.view === "output" || (this.view === "edit" && this.draft);
-    return v_flex().id("quick-actions").min_h(0).bg(t.popover).text_color(t.foreground)
+    return v_flex().id("quick-actions").min_w(0).min_h(0).overflow_hidden().bg(t.popover).text_color(t.foreground)
       .when(!fitted, (el) => el.size_full())
       .when(fitted, (el) => el.w_full().max_h(DIALOG_H).when(Boolean(tall), (el) => el.h(DIALOG_H)))
       .track_focus(this.handle).relative()

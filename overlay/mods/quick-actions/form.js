@@ -25,7 +25,7 @@ export function errors(d) {
 function iconPicker(v, t, d) {
   return h_flex().flex_wrap().gap(4).children(ICONS.map((name, i) => {
     const on = d.icon === name;
-    return div().id(`qa-icon-${i}`).size(30).flex().items_center().justify_center().rounded(7).cursor_pointer()
+    return div().id(`qa-icon-${i}`).size(30).flex().items_center().justify_center().rounded(8).cursor_pointer()
       .border_1().border_color(on ? t.accent : t.border).bg(on ? U.tint(t.accent, "22") : t.background)
       .hover((s) => s.bg(t.hover)).tooltip(name)
       .on_click((_e, cx) => v.set(cx, (x) => { x.icon = name; }))
@@ -36,11 +36,11 @@ function iconPicker(v, t, d) {
 function preview(v, t) {
   const p = v.preview;
   let body;
-  if (!p) body = div().text_size(11.5).text_color(t.dim).child("Reading the terminal…");
+  if (!p) body = div().text_size(12).text_color(t.dim).child("Reading the terminal…");
   else if (p.error) body = U.errorLine(t, p.error, p.filtered || p.info ? t.muted : t.blocked);
   else body = v_flex().gap(6).w_full()
-    .child(div().text_size(11.2).text_color(t.dim).child(howText(p)))
-    .child(v_flex().relative().w_full().max_h(150).child(v_flex().id("qa-preview").w_full().max_h(150).overflow_y_scroll().p(8).rounded(7).bg(t.background)
+    .child(div().text_size(11).text_color(t.dim).child(howText(p)))
+    .child(v_flex().relative().w_full().max_h(150).child(v_flex().id("qa-preview").w_full().max_h(150).overflow_y_scroll().p(8).rounded(8).bg(t.background)
       .border_1().border_color(t.border).font_family(U.mono()).text_size(11).text_color(t.foreground).whitespace_normal()
       .child(p.expanded)).child(scrollLane("qa-preview")));
   return body;
@@ -57,7 +57,7 @@ function writerPanel(v, t) {
     .child(U.area(t, w.desc))
     .child(installed.length
       ? U.segmented(t, "qa-agent", installed.map((a) => ({ value: a.key, label: a.name })), w.agent, (val, cx) => { w.agent = val; cx.notify(); })
-      : div().text_size(11.5).text_color(t.blocked).child("No agent is installed."))
+      : div().text_size(12).text_color(t.blocked).child("No agent is installed."))
     .child(U.segmented(t, "qa-agent-where", [
       { value: "tab", label: "In a tab", tip: "You see the agent and can help it" },
       { value: "background", label: "In the background", tip: "No tab: a toast shows the end" },
@@ -87,9 +87,9 @@ export function editView(v, t) {
   const wj = v.demo ? null : jobOf("write", d.id);
   const writing = isRunning(wj);
   const st = writing ? jobState(t, wj) : null;
-  const writingRow = writing ? h_flex().w_full().gap(8).items_center().p(10).rounded(8).border_1().border_color(U.tint(st.color, "55")).bg(U.tint(st.color, "12"))
+  const writingRow = writing ? h_flex().w_full().gap(8).items_center().p(12).rounded(8).border_1().border_color(U.tint(st.color, "55")).bg(U.tint(st.color, "12"))
     .child(svg(U.icon("refresh")).size(13).flex_none().spin(900).text_color(st.color))
-    .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.foreground).child(`${wj.agentName ?? "The agent"} writes the script in the background · ${st.text}`))
+    .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(`${wj.agentName ?? "The agent"} writes the script in the background · ${st.text}`))
     .child(U.button(t, "qa-agent-out", "Output", (cx) => v.openOutput(cx, "write", d)))
     .child(U.button(t, "qa-agent-stop", "Stop", (cx) => v.stopJobOf(cx, "write", d), { kind: "danger", iconName: "close" })) : null;
   const agentButtons = h_flex().gap(8)
@@ -101,7 +101,7 @@ export function editView(v, t) {
       (val, cx) => v.set(cx, (x) => { x.source = val; })))
     .when(d.source === "inline", (el) => el
       .child(U.area(t, v.script).font_family(U.mono()))
-      .child(h_flex().flex_wrap().gap(5).children(VARIABLES.map(([name, tip], i) => U.token(t, `qa-var-${i}`, `{${name}}`, tip, insert(name))))
+      .child(h_flex().flex_wrap().gap(6).children(VARIABLES.map(([name, tip], i) => U.token(t, `qa-var-${i}`, `{${name}}`, tip, insert(name))))
         .child(U.token(t, "qa-var-ask", "{ask:Name}", "Asks the person for a value before the run. {ask:Name=default} gives a default.", (cx) => { v.script.replace("{ask:Name}"); v.script.focus(); cx.notify(); }))))
     .when(d.source === "file", (el) => el.child(
       h_flex().gap(8).w_full()
@@ -141,7 +141,7 @@ export function editView(v, t) {
   return v_flex().size_full().min_h(0)
     .child(h_flex().w_full().h(58).px(16).gap(12).items_center().flex_none().border_b(1).border_color(t.border)
       .child(back)
-      .child(div().size(32).flex_none().rounded(9).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
+      .child(div().size(32).flex_none().rounded(8).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
         .child(svg(U.icon(d.icon)).size(16).text_color(t.accent)))
       .child(div().flex_1().min_w(0).text_size(15).font_semibold().truncate().child(live.name || (v.isNew ? "New action" : "(no name)")))
       .when(Boolean(U.closeX(t, v)), (e) => e.child(U.closeX(t, v))))
@@ -158,7 +158,7 @@ export function editView(v, t) {
 function keyRow(v, t, d) {
   if (!v.hasKeybinds || !keybindsEnabled()) {
     return U.formRow(t, "Key", "Add this action to keys.json, for example:",
-      div().text_size(11.5).font_family(U.mono()).text_color(t.muted).child(`"ctrl-shift-1": "quick-actions.run-${d.id}"`), { last: true });
+      div().text_size(12).font_family(U.mono()).text_color(t.muted).child(`"ctrl-shift-1": "quick-actions.run-${d.id}"`), { last: true });
   }
   if (v.isNew) {
     return U.formRow(t, "Key", "Shortcuts run quick-actions.run-<id> in keys.json.",
@@ -167,7 +167,7 @@ function keyRow(v, t, d) {
   const bound = actionShortcuts(d.id);
   const control = h_flex().gap(8).items_center().flex_wrap()
     .children(bound.map((s) => div().h(24).px(8).flex().items_center().rounded(6)
-      .bg(t.raised).border_1().border_color(t.input).font_family(U.mono()).text_size(11.5).font_semibold().text_color(t.foreground)
+      .bg(t.raised).border_1().border_color(t.input).font_family(U.mono()).text_size(12).font_semibold().text_color(t.foreground)
       .child(s.label)))
     .when(!bound.length, (el) => el.child(div().text_size(12).text_color(t.dim).child("No shortcut")))
     .child(U.button(t, "qa-edit-key", bound.length ? "Edit in Keybinds…" : "Set shortcut…",
@@ -181,21 +181,21 @@ export function confirmView(v, t) {
   const p = v.preview;
   return v_flex().size_full().min_h(0)
     .child(h_flex().w_full().h(58).px(16).gap(12).items_center().flex_none().border_b(1).border_color(t.border)
-      .child(div().size(32).flex_none().rounded(9).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
+      .child(div().size(32).flex_none().rounded(8).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
         .child(svg(U.icon(a?.icon ?? "zap")).size(16).text_color(t.accent)))
-      .child(v_flex().flex_1().min_w(0).gap(1)
+      .child(v_flex().flex_1().min_w(0).gap(2)
         .child(div().text_size(15).font_semibold().truncate().child(a ? `Run ${a.name}?` : v.loaded ? "The action is gone." : "Reading…"))
-        .child(div().text_size(11.5).text_color(t.dim).truncate().child(p && !p.error ? howText(p) : "")))
+        .child(div().text_size(12).text_color(t.dim).truncate().child(p && !p.error ? howText(p) : "")))
       .when(Boolean(U.closeX(t, v)), (e) => e.child(U.closeX(t, v))))
     .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("qa-confirm-body").flex_1().min_h(0).overflow_y_scroll().p(16).gap(8)
-      .when(Boolean(v.askFields?.length), (el) => el.child(v_flex().w_full().gap(10).pb(6)
+      .when(Boolean(v.askFields?.length), (el) => el.child(v_flex().w_full().gap(8).pb(6)
         .children(v.askFields.map((f) => v_flex().w_full().gap(4)
-          .child(div().text_size(11.5).font_medium().text_color(t.muted).child(f.label))
+          .child(div().text_size(12).font_medium().text_color(t.muted).child(f.label))
           .child(U.field(t, f.state))))))
-      .child(!p ? div().text_size(11.5).text_color(t.dim).child("Reading the terminal…")
+      .child(!p ? div().text_size(12).text_color(t.dim).child("Reading the terminal…")
         : p.error ? U.errorLine(t, p.error)
-        : div().w_full().p(10).rounded(7).bg(t.background).border_1().border_color(t.border)
-          .font_family(U.mono()).text_size(11.5).text_color(t.foreground).whitespace_normal().child(p.expanded))).child(scrollLane("qa-confirm-body")))
+        : div().w_full().p(12).rounded(8).bg(t.background).border_1().border_color(t.border)
+          .font_family(U.mono()).text_size(12).text_color(t.foreground).whitespace_normal().child(p.expanded))).child(scrollLane("qa-confirm-body")))
     .child(h_flex().w_full().px(16).py(12).gap(8).items_center().justify_end().flex_none().border_t(1).border_color(t.border).bg(t.surface)
       .child(U.button(t, "qa-no", "Cancel", (cx) => (v.props.confirm ? v.close_() : v.back(cx))))
       .child(U.button(t, "qa-yes", "Run", (cx) => v.confirmRun(cx), { kind: "primary", iconName: "play", disabled: !p || Boolean(p.error) || Boolean(v.running) })));

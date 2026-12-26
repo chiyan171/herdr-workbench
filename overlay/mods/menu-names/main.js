@@ -274,10 +274,13 @@ export default class Menu extends View {
       .id("menu")
       .track_focus(this.handle)
       .w_full()
+      .min_w(0)
       .min_h(0)
-      .p(5)
+      .overflow_hidden()
+      .p(6)
+      .rounded(8)
       .bg(t.popover)
-      .text_size(12.8)
+      .text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "down") this.at = this.at < 0 ? 0 : (this.at + 1) % list.length;
         else if (e.key === "up") this.at = this.at < 0 ? list.length - 1 : (this.at + list.length - 1) % list.length;
@@ -291,13 +294,13 @@ export default class Menu extends View {
       .children(
         list.map((it, i) =>
           v_flex()
-            .when(i > 0 && (isCloseCommand(it[1]) || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme") || list[i - 1][1] === "terminal.copy"), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+            .when(i > 0 && (isCloseCommand(it[1]) || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme") || list[i - 1][1] === "terminal.copy"), el => el.child(div().mx(8).my(4).h(1).bg(t.border)))
             .child(h_flex()
             .id(`mi-${i}`)
-            .h(31)
+            .h(32)
             .px(8)
-            .gap(9)
-            .rounded(7)
+            .gap(8)
+            .rounded(6)
             .items_center()
             .justify_between()
             .text_color(t.foreground)
@@ -305,7 +308,7 @@ export default class Menu extends View {
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.choose(i, cx))
             .child(svg(menuIcon(it[1], it[2])).size(14).flex_none().text_color(t.muted))
-            .child(div().flex_1().child(it[0]))
+            .child(div().flex_1().min_w(0).truncate().child(it[0]))
             .child(div().text_size(11).text_color(t.dim).child(shortcut(it[1], it[2])))),
         ),
       );

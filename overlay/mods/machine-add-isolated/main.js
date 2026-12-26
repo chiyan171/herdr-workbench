@@ -189,15 +189,15 @@ export default class MachineAddIsolated extends View {
 
   logoutCard(t, m) {
     const command = `sudo loginctl enable-linger -- ${shellArg(m.logout_linger_user ?? "<user>")}`;
-    return v_flex().id(`ma-logout-${m.name}`).mx(10).mb(8).p(12).gap(8).rounded(10)
+    return v_flex().id(`ma-logout-${m.name}`).mx(10).mb(8).p(12).gap(8).rounded(8)
       .bg(tint(t.blocked, "14")).border_1().border_color(tint(t.blocked, "40"))
-      .child(div().text_size(12.8).font_semibold().text_color(t.foreground).child(`Agents on ${m.name} stop when you disconnect`))
-      .child(div().text_size(12.5).line_height("18px").text_color(t.muted)
+      .child(div().text_size(13).font_semibold().text_color(t.foreground).child(`Agents on ${m.name} stop when you disconnect`))
+      .child(div().text_size(13).line_height("18px").text_color(t.muted)
         .child("The server ends your programs when your last login closes, for example when your laptop sleeps."))
-      .child(div().text_size(12.5).text_color(t.muted).child(`Run this on ${m.name} once:`))
+      .child(div().text_size(13).text_color(t.muted).child(`Run this on ${m.name} once:`))
       .child(h_flex().gap(8).items_center()
         .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(command))
-        .child(div().id(`ma-logout-copy-${m.name}`).px(10).py(4).rounded(6).bg(t.raised).text_color(t.foreground)
+        .child(div().id(`ma-logout-copy-${m.name}`).px(12).py(4).rounded(6).bg(t.raised).text_color(t.foreground)
           .text_size(12).cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => { cx.write_to_clipboard(command); this.copiedCommand = command; cx.notify(); })
           .child(this.copiedCommand === command ? "Copied" : "Copy")));
@@ -210,14 +210,14 @@ export default class MachineAddIsolated extends View {
       .mb(8)
       .p(12)
       .gap(8)
-      .rounded(10)
+      .rounded(8)
       .bg(tint(t.blocked, "14"))
       .border_1()
       .border_color(tint(t.blocked, "40"))
-      .child(div().text_size(12.8).font_semibold().text_color(t.foreground).child(`${mac.name} is a Mac: allow its folders once`))
+      .child(div().text_size(13).font_semibold().text_color(t.foreground).child(`${mac.name} is a Mac: allow its folders once`))
       .child(
         div()
-          .text_size(12.5)
+          .text_size(13)
           .line_height("18px")
           .text_color(t.muted)
           .child("macOS asks on the Mac's own screen before an agent reads Desktop, Documents or Downloads, and waits until someone answers. Give herdr-core Full Disk Access there and it never asks again: in the list, press + and pick this file:"),
@@ -234,7 +234,7 @@ export default class MachineAddIsolated extends View {
               .px(12)
               .flex()
               .items_center()
-              .rounded(7)
+              .rounded(8)
               .bg(t.solid)
               .text_color(t.solid_foreground)
               .text_size(12)
@@ -265,10 +265,10 @@ export default class MachineAddIsolated extends View {
   message(t, target) {
     const text = String(this.state[target]).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const command = this.pendingCmds[target] || `hc machine add ${shellArg(target)}`;
-    return v_flex().gap(5)
+    return v_flex().gap(6)
       .child(div().text_size(12).text_color(t.blocked).child(TextView.html(`ma-message-${target}`, `<span>${text}</span>`).selectable(true)))
       .when(this.pending.has(target), (el) => el.child(h_flex().child(div()
-        .id(`ma-copy-${target}`).px(10).py(4).rounded(6).bg(t.raised).text_color(t.foreground)
+        .id(`ma-copy-${target}`).px(12).py(4).rounded(6).bg(t.raised).text_color(t.foreground)
         .text_size(12).cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => { cx.write_to_clipboard(command); this.copiedCommand = command; cx.notify(); })
         .child(this.copiedCommand === command ? "Copied" : "Copy"))));
@@ -280,9 +280,9 @@ export default class MachineAddIsolated extends View {
     return v_flex()
       .id("ma-isolation-card")
       .mt(12)
-      .p(10)
-      .gap(7)
-      .rounded(9)
+      .p(12)
+      .gap(8)
+      .rounded(8)
       .bg(t.background)
       .border_1()
       .border_color(err ? (t.blocked ?? t.ansi1 ?? t.border) : t.border)
@@ -307,19 +307,19 @@ export default class MachineAddIsolated extends View {
               .border_1()
               .border_color(this.isolate ? t.accent : t.input)
               .bg(this.isolate ? t.accent : t.raised)
-              .text_size(10.5)
+              .text_size(11)
               .font_semibold()
               .text_color(t.solid_foreground ?? t.background)
               .child(this.isolate ? "✓" : ""),
           )
-          .child(div().flex_1().min_w(0).text_size(12.2).font_medium().text_color(t.foreground).child("默认启用专属 Session 隔离（推荐，防多人串会话）")),
+          .child(div().flex_1().min_w(0).text_size(12).font_medium().text_color(t.foreground).child("默认启用专属 Session 隔离（推荐，防多人串会话）")),
       )
       .when(this.isolate, (el) => el
         .child(
           h_flex()
             .gap(8)
             .items_center()
-            .child(div().flex_none().text_size(11.5).text_color(t.dim).child("Session 名"))
+            .child(div().flex_none().text_size(12).text_color(t.dim).child("Session 名"))
             .child(
               Input.new(this.sessionInput)
                 .flex_1()
@@ -329,7 +329,7 @@ export default class MachineAddIsolated extends View {
                 .border_1()
                 .border_color(err ? (t.blocked ?? t.ansi1 ?? t.accent) : this.sessionFocused ? t.accent : t.input)
                 .bg(t.popover)
-                .text_size(12.2)
+                .text_size(12)
                 .text_color(t.foreground),
             ),
         )
@@ -359,10 +359,10 @@ export default class MachineAddIsolated extends View {
           .child(
             div()
               .px(6)
-              .py(1)
+              .py(2)
               .rounded(4)
               .bg(t.raised)
-              .text_size(10.5)
+              .text_size(11)
               .text_color(machine?.session ? t.muted : t.dim)
               .child(sessLabel),
           )
@@ -371,11 +371,11 @@ export default class MachineAddIsolated extends View {
         ? h_flex().gap(6).items_center().text_size(12).text_color(t.muted).child(svg(I("spinner")).size(12).text_color(t.working).spin(900)).child("Connecting")
         : div()
             .id(`ma-add-${target}`)
-            .px(10)
-            .h(26)
+            .px(12)
+            .h(28)
             .flex()
             .items_center()
-            .rounded(7)
+            .rounded(8)
             .border_1()
             .border_color(t.input)
             .bg(t.raised)
@@ -391,9 +391,9 @@ export default class MachineAddIsolated extends View {
       .child(
         h_flex()
           .id(`ma-row-${target}`)
-          .h(40)
-          .px(10)
-          .gap(10)
+          .h(36)
+          .px(12)
+          .gap(8)
           .items_center()
           .rounded(8)
           .hover((s) => s.bg(t.hover))
@@ -417,20 +417,20 @@ export default class MachineAddIsolated extends View {
       .on_key_down((e, cx) => this.key(e, cx))
       .w_full()
       .min_h(0)
-      .p(18)
+      .p(16)
       .bg(t.popover)
       .text_color(t.foreground)
-      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().child("Add a machine")).child(div().id("ma-esc").px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")))
+      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().child("Add a machine")).child(div().id("ma-esc").px(6).py(2).rounded(6).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")))
       .child(
         div()
           .pt(6)
-          .text_size(12.8)
+          .text_size(13)
           .line_height("19px")
           .text_color(t.muted)
           .child("A VPS, a Mac mini, a box at home: Herdr reaches it over ssh, and agents there keep running while your laptop sleeps."),
       )
       .child(this.isolationCard(t))
-      .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child(hosts.length ? "From your ssh config" : "Your ssh config lists no hosts"))
+      .child(div().pt(12).pb(6).text_size(12).font_medium().text_color(t.dim).child(hosts.length ? "From your ssh config" : "Your ssh config lists no hosts"))
       .child(
         v_flex()
           .id("ma-hosts")
@@ -440,21 +440,21 @@ export default class MachineAddIsolated extends View {
           .overflow_y_scroll()
           .children(
             this.hosts === null
-              ? [div().px(10).py(8).text_size(12.5).text_color(t.dim).child("Reading ~/.ssh/config…")]
+              ? [div().px(12).py(8).text_size(13).text_color(t.dim).child("Reading ~/.ssh/config…")]
               : hosts.filter((h) => !this.isAdded(h.alias)).map((h) => this.row(t, h.alias, h.alias, [h.user, h.hostname].filter(Boolean).join("@") || (h.aliases.length ? `also ${h.aliases.join(", ")}` : ""))),
           ),
       )
       .when(this.added.length > 0, (el) => el.child(v_flex().id("ma-added").max_h(240).min_h(0).overflow_y_scroll()
         .children(this.added.map((m) => this.row(t, m.target, m.name, m.target)))))
-      .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child("Or type how ssh reaches it"))
+      .child(div().pt(12).pb(6).text_size(12).font_medium().text_color(t.dim).child("Or type how ssh reaches it"))
       .child(
         h_flex()
           .gap(8)
           .child(
             Input.new(this.input)
               .flex_1()
-              .h(34)
-              .px(10)
+              .h(36)
+              .px(12)
               .gap(6)
               .items_center()
               .rounded(8)
@@ -467,14 +467,14 @@ export default class MachineAddIsolated extends View {
           .child(
             div()
               .id("ma-add-typed")
-              .h(34)
-              .px(14)
+              .h(36)
+              .px(12)
               .flex()
               .items_center()
               .rounded(8)
               .bg(t.solid)
               .text_color(t.solid_foreground)
-              .text_size(12.5)
+              .text_size(13)
               .font_medium()
               .when(!this.typed.trim(), (el) => el.opacity(0.4))
               .cursor_pointer()

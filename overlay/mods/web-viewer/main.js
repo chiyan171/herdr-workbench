@@ -704,7 +704,7 @@ export default class WebViewer extends View {
     } catch {}
 
     const btn = (id, label, onClick, { disabled = false, accent = false } = {}) =>
-      h_flex().id(id).h(22).px(7).flex_none().items_center().rounded(5).text_size(11).whitespace_nowrap()
+      h_flex().id(id).h(24).px(8).flex_none().items_center().rounded(6).text_size(11).whitespace_nowrap()
         .when(disabled, (e) => e.text_color(t.dim).opacity(0.45))
         .when(!disabled && accent, (e) => e.cursor_pointer().bg(t.solid).text_color(t.solid_foreground).font_medium())
         .when(!disabled && !accent, (e) => e.cursor_pointer().bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
@@ -724,7 +724,7 @@ export default class WebViewer extends View {
           .child(btn("wv-reload", this.loading ? "…" : "↻", (cx) => this.sendAction("reload", cx)))
           .child(
             h_flex().flex_1().min_w(48).h(24).px(narrow ? 6 : 8).items_center().overflow_hidden().rounded(6).bg(t.raised).border_1().border_color(t.border)
-              .child(Input.new(this.urlInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))
+              .child(Input.new(this.urlInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))
           )
           .when(!narrow, (el) => el
             .child(btn("wv-zout", "−", (cx) => this.sendAction("zoom-out", cx)))
@@ -771,11 +771,11 @@ export default class WebViewer extends View {
             this.scheduleSync(cx, false);
           })
           .when(Boolean(this.cut), (el) => el
-            .child(div().w_full().max_w(520).px(16).text_center().text_size(12.5).font_medium().text_color(t.foreground).child(this.connecting ? `正在连接 ${this.tunnel.on}:${this.tunnel.port}…` : `到 ${this.tunnel.on}:${this.tunnel.port} 的隧道断开了，网页先隐藏。`))
+            .child(div().w_full().max_w(520).px(16).text_center().text_size(13).font_medium().text_color(t.foreground).child(this.connecting ? `正在连接 ${this.tunnel.on}:${this.tunnel.port}…` : `到 ${this.tunnel.on}:${this.tunnel.port} 的隧道断开了，网页先隐藏。`))
             .when(Boolean(this.cutWhy), (el) => el.child(div().w_full().max_w(520).px(16).text_center().text_size(12).text_color(t.blocked).child(this.cutWhy)))
             .child(btn("wv-reconnect", "重新连接", (cx) => this.reconnect(cx), { accent: true, disabled: this.connecting })))
           .when(Boolean(this.error) && !this.cut, (el) => el
-            .child(div().w_full().max_w(520).px(16).text_center().text_size(12.5).font_medium().text_color(t.blocked).child(`原生 WebView 加载失败：${this.error}`))
+            .child(div().w_full().max_w(520).px(16).text_center().text_size(13).font_medium().text_color(t.blocked).child(`原生 WebView 加载失败：${this.error}`))
             .child(h_flex().gap(8).flex_wrap().justify_center().px(12)
               .child(btn("wv-err-retry", "重试", (cx) => { setShared("web.starts", null); this.scheduleSync(cx, true); }))
               .child(btn("wv-err-ext", "↗ 外部浏览器打开", (cx) => this.openExternal(cx), { accent: true }))))

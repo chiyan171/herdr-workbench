@@ -102,7 +102,7 @@ const waitsIn = (entry) => entry.items.filter((x) => x.wait).map((x) => x.wait);
 const MANY = 4; // agents that get the same task at once
 
 const btn = (id, label, t, action, { enabled = true, accent = false, danger = false } = {}) =>
-  h_flex().id(id).flex_none().h(26).px(10).items_center().rounded(6).text_size(11.5)
+  h_flex().id(id).flex_none().h(28).px(12).items_center().rounded(6).text_size(12)
     .text_color(!enabled ? t.dim : accent ? t.solid_foreground : danger ? t.ansi1 : t.foreground)
     .when(enabled && accent, (e) => e.bg(t.solid).font_medium().cursor_pointer().on_click(action))
     .when(enabled && !accent, (e) => e.bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action))
@@ -110,7 +110,7 @@ const btn = (id, label, t, action, { enabled = true, accent = false, danger = fa
     .child(label);
 
 const pill = (id, label, t, active, action) =>
-  h_flex().id(id).flex_none().h(22).px(8).gap(5).items_center().rounded(5).text_size(11).cursor_pointer()
+  h_flex().id(id).flex_none().h(24).px(8).gap(6).items_center().rounded(6).text_size(11).cursor_pointer()
     .bg(active ? t.selected : t.raised)
     .text_color(active ? t.foreground : t.muted)
     .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1081,10 +1081,10 @@ export default class AgentOrchestrator extends View {
   undoBar(t) {
     const hold = (el) => el.on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_mouse_up("left", (_e, cx) => cx.stop_propagation());
     return h_flex().id("ao-undo-toast").absolute().bottom(14).left(0).right(0).justify_center().px(12)
-      .child(hold(h_flex()).max_w(360).px(12).h(36).gap(10).items_center().rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+      .child(hold(h_flex()).max_w(360).px(12).h(36).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
         .child(div().flex_none().w(7).h(7).rounded(4).bg(t.accent))
-        .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(this.undo.label))
-        .child(h_flex().id("ao-undo-ok").h(23).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+        .child(div().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(this.undo.label))
+        .child(h_flex().id("ao-undo-ok").h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
           .on_click((_e, cx) => { cx.stop_propagation(); const { steps } = this.undo; this.undo = null; for (const back of steps) back(); cx.notify(); }).child("↩ 撤销"))
         .child(div().id("ao-undo-x").px(4).flex_none().cursor_pointer().text_size(11).text_color(t.dim).hover((h) => h.text_color(t.foreground))
           .on_click((_e, cx) => { cx.stop_propagation(); this.undo = null; cx.notify(); }).child("✕")));
@@ -1580,21 +1580,21 @@ export default class AgentOrchestrator extends View {
   renderProfiles(t, cx) {
     const profs = this.profilesStore.profiles;
     const editing = this.editingProfileId !== null;
-    return v_flex().flex_1().min_h(0).gap(10)
+    return v_flex().flex_1().min_h(0).gap(8)
       .child(h_flex().items_center().justify_between()
-        .child(div().font_semibold().text_size(14.5).child("Agent Launch Profiles"))
+        .child(div().font_semibold().text_size(15).child("Agent Launch Profiles"))
         .child(btn("ao-prof-new", "+ 新建 Profile", t, (_e, cx) => this.leaveOpenForm(cx, () => this.startEditProfile(null)), { accent: !editing })))
       .children(this.fileNote(t, "profiles"))
-      .when(editing, (e) => e.child(v_flex().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(t.border)
+      .when(editing, (e) => e.child(v_flex().p(12).gap(8).rounded(8).bg(t.surface).border_1().border_color(t.border)
         .child(h_flex().gap(8)
-          .child(v_flex().flex_1().gap(3).child(div().text_size(11).text_color(t.dim).child("名称"))
-            .child(frame(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input), "ao-f-inName", this.inName).child(Input.new(this.inName).flex_1().min_w(0).text_size(12))))
-          .child(v_flex().flex_1().gap(3).child(div().text_size(11).text_color(t.dim).child("命令 (CLI)"))
-            .child(frame(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input), "ao-f-inCmd", this.inCmd).child(Input.new(this.inCmd).flex_1().min_w(0).text_size(12)))))
-        .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("参数 (Args)"))
-          .child(frame(v_flex().flex_none(), "ao-f-inArgs", this.inArgs).child(Textarea.new(this.inArgs).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input))))
-        .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("环境变量 (可选，每行 KEY=VALUE)"))
-          .child(frame(v_flex().flex_none(), "ao-f-inEnv", this.inEnv).child(Textarea.new(this.inEnv).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input))))
+          .child(v_flex().flex_1().gap(4).child(div().text_size(11).text_color(t.dim).child("名称"))
+            .child(frame(h_flex().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input), "ao-f-inName", this.inName).child(Input.new(this.inName).flex_1().min_w(0).text_size(12))))
+          .child(v_flex().flex_1().gap(4).child(div().text_size(11).text_color(t.dim).child("命令 (CLI)"))
+            .child(frame(h_flex().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input), "ao-f-inCmd", this.inCmd).child(Input.new(this.inCmd).flex_1().min_w(0).text_size(12)))))
+        .child(v_flex().gap(4).child(div().text_size(11).text_color(t.dim).child("参数 (Args)"))
+          .child(frame(v_flex().flex_none(), "ao-f-inArgs", this.inArgs).child(Textarea.new(this.inArgs).h(48).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input))))
+        .child(v_flex().gap(4).child(div().text_size(11).text_color(t.dim).child("环境变量 (可选，每行 KEY=VALUE)"))
+          .child(frame(v_flex().flex_none(), "ao-f-inEnv", this.inEnv).child(Textarea.new(this.inEnv).h(48).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input))))
         .child(h_flex().justify_end().gap(6)
           .child(btn("ao-prof-cancel", "取消", t, (_e, cx) => this.leaveOpenForm(cx)))
           .child(btn("ao-prof-save", "保存 Profile", t, (_e, cx) => this.saveProfileEdit(cx), { accent: true })))))
@@ -1607,8 +1607,8 @@ export default class AgentOrchestrator extends View {
               .child(v_flex().flex_1().min_w(0).gap(2)
                 .child(h_flex().gap(6).items_center()
                   .child(div().font_medium().truncate().child(pf.name))
-                  .child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(pf.badge))
-                  .when(isDef, (x) => x.child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.ansi2).child("默认"))))
+                  .child(div().px(6).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(pf.badge))
+                  .when(isDef, (x) => x.child(div().px(6).rounded(4).bg(t.raised).text_size(10).text_color(t.ansi2).child("默认"))))
                 .child(div().text_size(11).text_color(t.dim).truncate().child(joinArgs([pf.command, ...(pf.args ?? [])]))))
               .child(btn(`ao-pf-run-${pf.id}`, "▶ 启动", t, (_e, cx) => this.leaveOpenForm(cx, () => this.launchProfileNow(saved())), { accent: true }))
               .when(!isDef, (x) => x.child(btn(`ao-pf-def-${pf.id}`, "设默认", t, (_e, cx) => this.setDefaultProfile(pf.id, cx))))
@@ -1638,9 +1638,9 @@ export default class AgentOrchestrator extends View {
     const canSend = isAgentTerminal(curTerm) && st !== "blocked" && !qState.inFlight;
     const statusLabel = qState.gone === "away" ? "终端不在线，机器连不上。指令都留着，回来后由你恢复队列" : qState.gone ? `终端已关闭，指令会保留 ${GONE_KEEP_DAYS} 天` : st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : !st ? "未检测到 Agent（检测到空闲的 Agent 后自动投递）" : held && !qState.paused ? "第一条在等额度恢复" : st === "error" ? "error（上一轮出错，队列先不发。看一眼终端，再点「现在发送」）" : waiting || "idle / done（就绪）";
 
-    return v_flex().flex_1().min_h(0).gap(9)
+    return v_flex().flex_1().min_h(0).gap(8)
       .child(h_flex().items_center().justify_between()
-        .child(div().font_semibold().text_size(14.5).child("Prompt Queue · 终端指令排队"))
+        .child(div().font_semibold().text_size(15).child("Prompt Queue · 终端指令排队"))
         .child(h_flex().gap(6)
           .child(btn("ao-q-pause", qState.paused ? "▶ 恢复队列" : "⏸ 暂停队列", t, (_e, cx) => {
             this.sendOp({ kind: "pause", terminal: this.selectedTerminal, paused: !qState.paused, seen: qState.lastError });
@@ -1648,13 +1648,13 @@ export default class AgentOrchestrator extends View {
           }, { enabled: Boolean(this.selectedTerminal) }))
           .child(btn("ao-q-clear", "清空", t, (_e, cx) => this.removeQueued({ kind: "clear", ids: qState.items.map((x) => x.id) }, qState.items, 0, cx), { enabled: qState.items.length > 0, danger: true }))))
       .children(this.fileNote(t, "queues"))
-      .child(h_flex().id("ao-queue-targets").flex_none().max_h(80).overflow_y_scroll().gap(5).items_center().flex_wrap()
+      .child(h_flex().id("ao-queue-targets").flex_none().max_h(80).overflow_y_scroll().gap(6).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("目标终端:"))
         .children(liveTerms.map((tm) => [tm, String(tm.address ?? tm.id)]).filter(([tm, addr]) => isAgentTerminal(tm) || addr === this.selectedTerminal || shared(SH_QCOUNTS)?.[addr])
           .map(([tm, addr]) => pick(addr, tm.title || addr, shared(SH_QCOUNTS)?.[addr]?.count)))
         .children(goneTerms.map(([addr, q]) => pick(addr, `${q.title || addr} · ${q.gone === "away" ? "不在线" : "已关闭"}`, q.items.length))))
       .child(div().text_size(11).text_color(st === "blocked" ? t.ansi1 : t.dim).child(`状态: ${statusLabel}${qState.inFlight ? " · 正在投递…" : ""}`))
-      .when(heirs.length > 0, (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
+      .when(heirs.length > 0, (e) => e.child(h_flex().gap(6).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("全部转给:"))
         .children(heirs.map((tm) => {
           const to = String(tm.address ?? tm.id);
@@ -1676,7 +1676,7 @@ export default class AgentOrchestrator extends View {
               .child(btn(`ao-qs-${it.id}`, "保存", t, (_e, cx) => this.saveEdit(cx), { enabled: Boolean(this.inEdit.value().trim()), accent: true }))) : h_flex().flex_none().p(8).gap(6).items_center().rounded(6).bg(t.surface)
             .child(div().flex_none().w(20).text_size(11).text_color(t.dim).child(`#${idx + 1}`))
             .child(v_flex().flex_1().min_w(0).child(div().text_size(12).truncate().child(it.text))
-              .when(Boolean(it.wait), (e) => e.child(div().text_size(10.5).text_color(t.dim).truncate().child(until(it.wait)))))
+              .when(Boolean(it.wait), (e) => e.child(div().text_size(11).text_color(t.dim).truncate().child(until(it.wait)))))
             .child(btn(`ao-qu-${it.id}`, "↑", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: -1 }); cx.notify(); }, { enabled: idx > 0 }))
             .child(btn(`ao-qd-${it.id}`, "↓", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: 1 }); cx.notify(); }, { enabled: idx < qState.items.length - 1 }))
             .when(Boolean(kind || it.wait), (e) => e.child(btn(`ao-qw-${it.id}`, it.wait ? "不等了" : "等额度", t, (_e, cx) => { this.sendOp({ kind: "wait", terminal: this.selectedTerminal, itemId: it.id, on: !it.wait }); cx.notify(); })))
@@ -1696,15 +1696,15 @@ export default class AgentOrchestrator extends View {
     if (!this.handoffTarget && destTerms[0]) this.handoffTarget = String(destTerms[0].address ?? destTerms[0].id);
     const preview = this.rebuildHandoffPreview();
 
-    return v_flex().flex_1().min_h(0).gap(9)
+    return v_flex().flex_1().min_h(0).gap(8)
       .child(h_flex().flex_none().items_center().justify_between()
-        .child(div().font_semibold().text_size(14.5).child("Agent Handoff · 一键上下文交接"))
+        .child(div().font_semibold().text_size(15).child("Agent Handoff · 一键上下文交接"))
         .child(btn("ao-ho-ref", this.busy ? "采集中…" : "↻ 重新采集", t, (_e, cx) => this.loadHandoffContext(cx), { enabled: !this.busy })))
       .child(h_flex().flex_none().gap(6).items_center()
         .child(div().text_size(11).text_color(t.dim).child("交接方式:"))
         .child(pill("ao-ho-existing", "发给已有 Agent", t, this.handoffDestKind === "existing", (_e, cx) => { this.handoffDestKind = "existing"; cx.notify(); }))
         .child(pill("ao-ho-newtab", "按 Profile 新开 Agent", t, this.handoffDestKind === "new-tab", (_e, cx) => { this.handoffDestKind = "new-tab"; cx.notify(); })))
-      .when(this.handoffDestKind === "existing", (e) => e.child(h_flex().id("ao-handoff-targets").flex_none().max_h(80).overflow_y_scroll().gap(5).items_center().flex_wrap()
+      .when(this.handoffDestKind === "existing", (e) => e.child(h_flex().id("ao-handoff-targets").flex_none().max_h(80).overflow_y_scroll().gap(6).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("目标 Agent:"))
         .when(!destTerms.length, (x) => x.child(div().text_size(11).text_color(t.muted).child("无其他运行中 Agent（可切换「按 Profile 新开」或复制）")))
         .children(destTerms.map((tm) => {
@@ -1718,10 +1718,10 @@ export default class AgentOrchestrator extends View {
         return e.child(v_flex().flex_none().gap(4)
           .child(h_flex().items_center().justify_between()
             .child(div().text_size(11).text_color(t.dim).child(`启动 Profile${picker.activeProfile ? ` · 已选: ${picker.activeProfile.name}` : ""}`))
-            .when(picker.items.length > 6, (x) => x.child(div().text_size(10.5).text_color(t.dim).child(`共 ${picker.items.length} 项 · 可滚动`))))
+            .when(picker.items.length > 6, (x) => x.child(div().text_size(11).text_color(t.dim).child(`共 ${picker.items.length} 项 · 可滚动`))))
           .child(div().h(listH).relative()
             .child(v_flex().id("ao-handoff-profiles-scroll").absolute().inset_0().overflow_y_scroll().pr(8)
-              .child(h_flex().gap(5).flex_wrap()
+              .child(h_flex().gap(6).flex_wrap()
                 .children(picker.items.map((pf) => pill(
                   `ao-hp-${pf.id}`,
                   pf.id === picker.defaultId ? `★ ${pf.name}` : pf.name,
@@ -1731,7 +1731,7 @@ export default class AgentOrchestrator extends View {
                 )))))
             .child(scrollLane("ao-handoff-profiles-scroll"))));
       })
-      .child(frame(v_flex().flex_none(), "ao-f-inHandoffNote", this.inHandoffNote).child(Textarea.new(this.inHandoffNote).h(54).px(8).py(5).rounded(6).bg(t.background).border_1().border_color(t.input)))
+      .child(frame(v_flex().flex_none(), "ao-f-inHandoffNote", this.inHandoffNote).child(Textarea.new(this.inHandoffNote).h(54).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input)))
       .child(div().flex_1().min_h(0).relative().rounded(6).bg(t.surface).border_1().border_color(t.border)
         .child(v_flex().id("ao-handoff-scroll").absolute().inset_0().overflow_y_scroll().p(8)
           .child(div().text_size(11).text_color(t.muted).child(preview || "正在采集最近终端输出与 Git 摘要…")))
@@ -1759,7 +1759,7 @@ export default class AgentOrchestrator extends View {
     return v_flex().flex_1().min_h(0).justify_between().gap(8)
       .child(v_flex().flex_none().gap(8)
         .child(h_flex().flex_none().items_center().justify_between()
-          .child(div().font_semibold().text_size(14.5).child("新建隔离 Worktree Space"))
+          .child(div().font_semibold().text_size(15).child("新建隔离 Worktree Space"))
           .when(runs.length > 0, (e) => e.child(pill("ao-wt-runs", `列表 (${runs.length})`, t, false, (_e, cx) => { this.mode = "worktree-runs"; this.error = null; cx.notify(); }))))
         .children(this.fileNote(t, "worktrees"))
         .child(div().flex_none().text_size(11).text_color(t.dim).truncate().child(`主仓库: ${repoRoot}${on ? ` (${on})` : ""}`))
@@ -1770,31 +1770,31 @@ export default class AgentOrchestrator extends View {
           .when(this.wtSourceKind === "pr", (e) => e
             .child(pill("ao-wt-gh", "GitHub PR", t, this.wtForgeKind === "github", (_e, cx) => { this.wtForgeKind = "github"; cx.notify(); }))
             .child(pill("ao-wt-gl", "GitLab MR", t, this.wtForgeKind === "gitlab", (_e, cx) => { this.wtForgeKind = "gitlab"; cx.notify(); }))))
-        .child(v_flex().flex_none().gap(3)
+        .child(v_flex().flex_none().gap(4)
           .child(div().flex_none().text_size(11).text_color(t.dim).child(this.wtSourceKind === "pr" ? `PR / MR 编号（从远端 ${this.wtRemote}${this.p.prRepo ? ` · ${this.p.prRepo}` : ""} 拉取）` : "分支名称"))
-          .child(frame(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input), "ao-f-inWtBranch", this.inWtBranch).child(Input.new(this.inWtBranch).flex_1().min_w(0).text_size(12.5))))
-        .child(v_flex().flex_none().gap(3)
+          .child(frame(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input), "ao-f-inWtBranch", this.inWtBranch).child(Input.new(this.inWtBranch).flex_1().min_w(0).text_size(13))))
+        .child(v_flex().flex_none().gap(4)
           .child(div().flex_none().text_size(11).text_color(t.dim).child("Worktree 存放父目录（可选，留空放主仓库同级）"))
           .child(frame(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input), "ao-f-inWtBase", this.inWtBase).child(Input.new(this.inWtBase).flex_1().min_w(0).text_size(12))))
         .child(div().flex_none().text_size(11).text_color(previewPath ? t.ansi2 : t.dim).truncate().child(`目标路径: ${previewPath || "填好分支后显示"}${previewPath && many ? "-<Agent 名>" : ""}`))
-        .child(v_flex().flex_none().gap(3)
+        .child(v_flex().flex_none().gap(4)
           .child(div().flex_none().text_size(11).text_color(t.dim).child("初始化命令（可选，存在这台电脑，这个仓库以后都用它；成功后才启动 Agent）"))
           .child(frame(v_flex().flex_none(), "ao-f-inSetup", this.inSetup).child(Textarea.new(this.inSetup).h(48).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input))))
-        .child(v_flex().flex_none().gap(5)
+        .child(v_flex().flex_none().gap(6)
           .child(h_flex().flex_none().gap(6).items_center().justify_between()
             .child(pill("ao-wt-auto", this.wtStartAgent ? "✓ 创建后自动拉起 Agent" : "□ 仅创建 Space", t, this.wtStartAgent,
               (_e, cx) => { this.wtStartAgent = !this.wtStartAgent; cx.notify(); }))
             .when(this.wtStartAgent, (x) => x
               .child(pill("ao-wt-many", many ? "✓ 同一任务给多个 Agent" : "□ 同一任务给多个 Agent", t, Boolean(many),
                 (_e, cx) => { this.wtMany = many ? null : [picker.activeId]; cx.notify(); }))
-              .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.dim).truncate().child(
+              .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate().child(
                 `${many ? `已选 ${many.length} 个（2 到 ${MANY} 个），各有自己的分支和 Space` : picker.activeProfile ? `已选: ${picker.activeProfile.name}` : ""}${picker.items.length > 6 ? ` · 共 ${picker.items.length} 项可滚动` : ""}`,
               ))))
           .when(this.wtStartAgent, (e) => {
             const listH = Math.min(84, Math.max(28, Math.ceil(picker.items.length / 3) * 28));
             return e.child(div().flex_none().h(listH).relative()
               .child(v_flex().id("ao-wt-profiles-scroll").absolute().inset_0().overflow_y_scroll().pr(8)
-                .child(h_flex().gap(5).flex_wrap()
+                .child(h_flex().gap(6).flex_wrap()
                   .children(picker.items.map((pf) => pill(
                     `ao-wp-${pf.id}`,
                     pf.id === picker.defaultId ? `★ ${pf.name}` : pf.name,
@@ -1809,7 +1809,7 @@ export default class AgentOrchestrator extends View {
                   )))))
               .child(scrollLane("ao-wt-profiles-scroll")));
           }))
-        .when(Boolean(many), (e) => e.child(v_flex().flex_none().gap(3)
+        .when(Boolean(many), (e) => e.child(v_flex().flex_none().gap(4)
           .child(div().flex_none().text_size(11).text_color(t.dim).child("任务（Agent 准备好以后自动发给它）"))
           .child(frame(v_flex().flex_none(), "ao-f-inTask", this.inTask).child(Textarea.new(this.inTask).h(64).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input))))))
       .child(h_flex().flex_none().justify_end().gap(6)
@@ -1827,8 +1827,8 @@ export default class AgentOrchestrator extends View {
       if (wt.task && shared(SH_QSTATE)?.byTerminal?.[wt.agent]?.items.some((x) => x.id === wt.id)) return "任务在排队，Agent 空闲后自动发出";
       return { working: "Agent 正在工作", blocked: "Agent 在等你确认", idle: "Agent 空闲", done: "Agent 做完了" }[extractTerminalStatus(live.find((x) => x.address === wt.agent))] ?? "Agent 已启动";
     };
-    return v_flex().flex_1().min_h(0).gap(9)
-      .child(div().flex_none().font_semibold().text_size(14.5).child("Worktree 列表"))
+    return v_flex().flex_1().min_h(0).gap(8)
+      .child(div().flex_none().font_semibold().text_size(15).child("Worktree 列表"))
       .children(this.fileNote(t, "worktrees"))
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("ao-runs-scroll").absolute().inset_0().overflow_y_scroll().gap(6)
@@ -1843,7 +1843,7 @@ export default class AgentOrchestrator extends View {
               .child(btn(`ao-wr-open-${wt.id}`, wt.error && wt.terminal ? "打开输出" : "打开", t, () => this.openRun(wt), { enabled: open.has(wt.space), accent: true }))
               .when(Boolean(wt.error) || wt.step === "done", (e) => e.child(act("ao-wr-gone", "移出列表", wt, "forget"))))
             .child(div().text_size(11).text_color(wt.error ? t.ansi1 : t.dim).child(says(wt)))
-            .when(Boolean(wt.group) && Boolean(wt.space), (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
+            .when(Boolean(wt.group) && Boolean(wt.space), (e) => e.child(h_flex().gap(6).items_center().flex_wrap()
               .child(div().text_size(11).text_color(t.dim).child("对比:"))
               .children([null, ...runs.filter((r) => r.group === wt.group && r !== wt && r.space).reverse()].map((other) => pill(`ao-wr-cmp-${wt.id}-${other?.id ?? "from"}`, other?.name ?? "任务开始时", t, false, (_e, cx) => this.compareRuns(wt, other, cx)))))))))
         .child(scrollLane("ao-runs-scroll")));
@@ -1854,17 +1854,17 @@ export default class AgentOrchestrator extends View {
     const own = info?.branchCommits?.length ?? 0;
     const plan = info ? evaluateWorktreeCleanup(info, { force: this.wtForce, deleteBranch: this.wtDeleteBranch, ignoredSeen: true }) : null;
     const lost = info?.isLinked ? lossCount(info) : 0;
-    return v_flex().flex_1().min_h(0).gap(10)
-      .child(div().flex_none().font_semibold().text_size(14.5).child("关闭并清理 Worktree Space"))
-      .child(div().flex_none().text_size(11.5).text_color(t.dim).truncate().child(`路径: ${this.p.folder || ""}`))
+    return v_flex().flex_1().min_h(0).gap(8)
+      .child(div().flex_none().font_semibold().text_size(15).child("关闭并清理 Worktree Space"))
+      .child(div().flex_none().text_size(12).text_color(t.dim).truncate().child(`路径: ${this.p.folder || ""}`))
       .when(this.busy && !info, (e) => e.child(div().text_size(12).text_color(t.muted).child("正在检测 Worktree 脏状态、锁与分支合并情况…")))
-      .when(Boolean(info), (e) => e.child(v_flex().p(10).gap(5).rounded(6).bg(t.surface).border_1().border_color(t.border)
+      .when(Boolean(info), (e) => e.child(v_flex().p(12).gap(6).rounded(6).bg(t.surface).border_1().border_color(t.border)
         .child(div().text_size(12).child(`分支: ${info.branch || "(detached)"} · ${info.isLinked ? "Linked Worktree" : "主仓库（禁止移除）"}`))
-        .when(info.isLinked, (x) => x.child(div().text_size(11.5).text_color(lost ? t.ansi1 : t.ansi2)
+        .when(info.isLinked, (x) => x.child(div().text_size(12).text_color(lost ? t.ansi1 : t.ansi2)
           .child(lost ? `⚠ 清理会永久删除下面 ${lost} 项，不进废纸篓` : "✓ 工作区干净，没有会丢失的文件或提交")))
-        .when(info.locked, (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child(`⚠ 已锁定${info.lockReason ? `：${info.lockReason}` : ""}。可能有人或程序还在用它，确定不用了再强制清理`)))
-        .when(info.submodules, (x) => x.child(div().text_size(11.5).text_color(t.blocked).child("⚠ 里面有子模块，Git 只肯强制清理")))
-        .when(Boolean(info.branch), (x) => x.child(div().text_size(11.5).text_color(info.merged && !own ? t.ansi2 : t.blocked)
+        .when(info.locked, (x) => x.child(div().text_size(12).text_color(t.ansi1).child(`⚠ 已锁定${info.lockReason ? `：${info.lockReason}` : ""}。可能有人或程序还在用它，确定不用了再强制清理`)))
+        .when(info.submodules, (x) => x.child(div().text_size(12).text_color(t.blocked).child("⚠ 里面有子模块，Git 只肯强制清理")))
+        .when(Boolean(info.branch), (x) => x.child(div().text_size(12).text_color(info.merged && !own ? t.ansi2 : t.blocked)
           .child(own ? `⚠ 有 ${own} 个提交只在这个分支上，删除分支就会丢失` : info.merged ? "✓ 分支已合并至默认分支" : "⚠ 分支尚未合并至默认分支")))))
       .when(Boolean(info?.isLinked), (e) => e.child(h_flex().gap(8).flex_wrap()
         .when(Boolean(info.branch), (x) => x.child(pill("ao-wt-delbr", this.wtDeleteBranch ? "✓ 同时删除本地分支" : "□ 同时删除本地分支", t, this.wtDeleteBranch,
@@ -1921,8 +1921,8 @@ export default class AgentOrchestrator extends View {
       else if (nextMode === "worktree-create") this.loadRepo(cx);
       cx.notify();
     };
-    return v_flex().id("agent-orchestrator-dialog").track_focus(this.handle).relative().size_full().min_w(0).min_h(0).p(14).gap(8)
-      .rounded(10).bg(t.popover).text_color(t.foreground).text_size(12.5)
+    return v_flex().id("agent-orchestrator-dialog").track_focus(this.handle).relative().size_full().min_w(0).min_h(0).overflow_hidden().p(16).gap(8)
+      .rounded(8).bg(t.popover).text_color(t.foreground).text_size(13)
       .key_context("LeaveForm").on_action(`${MOD}.leave-form`, (_e, cx) => this.closeDialog(cx))
       .on_key_down((e, cx) => {
         if (leaveKey(this, e, cx)) return;

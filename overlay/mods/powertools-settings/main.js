@@ -174,9 +174,9 @@ export default class PowerToolsSettings extends View {
     const field = (label, key, multi = false) => v_flex().gap(4).child(div().text_size(12).text_color(t.muted).child(label)).child(input(t, f[key], multi));
     const flag = (id, label) => h_flex().items_center().gap(6)
       .child(toggle(t, id, label, f[id], cx => { f[id] = !f[id]; cx.notify(); })).child(label);
-    return v_flex().gap(10).text_size(13)
-      .child(div().font_semibold().text_size(16).child(f.original ? "Edit launcher" : "Add a custom launcher"))
-      .child(h_flex().gap(10).child(div().flex_1().min_w(0).child(field("Menu name", "label")))
+    return v_flex().gap(8).text_size(13)
+      .child(div().font_semibold().text_size(15).child(f.original ? "Edit launcher" : "Add a custom launcher"))
+      .child(h_flex().gap(8).child(div().flex_1().min_w(0).child(field("Menu name", "label")))
         .child(div().flex_1().min_w(0).child(field("Unique ID", "id"))))
       .child(h_flex().gap(16).child(flag("file", "Files")).child(flag("folder", "Folders")))
       .child(field("File extensions (optional)", "extensions"))
@@ -193,7 +193,7 @@ export default class PowerToolsSettings extends View {
   appRow(t, entry, i, on) {
     const id = apps.appId(entry), label = apps.appLabel(entry);
     const action = fn => this.busy ? null : fn;
-    const controls = h_flex().gap(3).items_center();
+    const controls = h_flex().gap(4).items_center();
     if (on) {
       controls.child(button(t, id + "-up", "Move up", action(i > 0 && (cx => this.save(cx, apps.move(this.doc, i, -1)))), "up"))
         .child(button(t, id + "-down", "Move down", action(i < this.doc.apps.length - 1 && (cx => this.save(cx, apps.move(this.doc, i, 1)))), "down"));
@@ -276,19 +276,19 @@ done`;
     const shown = list.slice(0, 80);
     return v_flex().w_full().gap(12).text_size(13)
       .child(h_flex().items_center().gap(8)
-        .child(div().flex_1().font_semibold().text_size(16).child("从本机应用添加"))
+        .child(div().flex_1().font_semibold().text_size(15).child("从本机应用添加"))
         .child(button(t, "picker-refresh", "重新扫描", cx => { this.installedCache = null; this.openAppPicker(cx); }))
         .child(button(t, "picker-back", "返回", cx => { this.picker = null; cx.notify(); })))
       .child(input(t, pk.input))
       .when(Boolean(pk.error), (el) => el.child(caption(t, pk.error, t.blocked)))
       .child(pk.loading
-        ? div().p(12).text_size(12.5).text_color(t.dim).child("正在扫描 /Applications 与系统应用目录…")
+        ? div().p(12).text_size(13).text_color(t.dim).child("正在扫描 /Applications 与系统应用目录…")
         : shown.length === 0
-          ? div().p(12).text_size(12.5).text_color(t.dim).child("未找到匹配的本机应用")
+          ? div().p(12).text_size(13).text_color(t.dim).child("未找到匹配的本机应用")
           : card(t, shown.map((item, idx) => {
             const added = isAdded(item);
             return row(t, item.name, item.bundle, added
-              ? div().px(8).py(3).rounded(5).bg(t.raised).text_size(11.5).text_color(t.dim).child("已启用")
+              ? div().px(8).py(2).rounded(6).bg(t.raised).text_size(12).text_color(t.dim).child("已启用")
               : button(t, `pick-app-${idx}`, "添加", this.busy ? null : cx => {
                 this.save(cx, apps.addInstalledApp(this.doc, item));
               }, null, true));
@@ -303,7 +303,7 @@ done`;
     const act = fn => this.busy ? null : fn;
     const disabled = apps.inactive(this.doc, this.platform);
     const enabled = this.doc.apps.map((entry, i) => this.appRow(t, entry, i, true));
-    return v_flex().w_full().gap(26)
+    return v_flex().w_full().gap(24)
       .child(v_flex().w_full().child(heading(t, "Open in menus"))
         .child(card(t, enabled.length ? enabled : [row(t, "No apps", "The Open in menus show no apps.", div())]))
         .child(caption(t, "Choose which apps appear in the Open in menus in Files, Search and Spaces.")))
@@ -334,7 +334,7 @@ done`;
   quick(t) {
     const dir = shared(DIR);
     return v_flex().w_full().child(card(t, [row(t, "Agent-written scripts", dir || DEFAULT_DIR,
-      h_flex().gap(5).child(button(t, "pick-dir", "Choose folder…", cx => {
+      h_flex().gap(6).child(button(t, "pick-dir", "Choose folder…", cx => {
         cx.spawn(async cx => {
           try {
             const path = await pickFolder({ prompt: "Folder for agent-written scripts" });
@@ -529,18 +529,18 @@ done`;
     const viewport = globalThis.window?.viewport_size?.() ?? { width: 880 / 0.85, height: 620 / 0.85 };
     const zoom = settings()?.zoom || 1;
     const compact = viewport.width / zoom < 700;
-    const nav = v_flex().min_h_full().p(10).gap(2)
-      .child(div().px(10).pt(6).pb(12).text_size(16).font_semibold().text_color(t.foreground).child("Power Tools Settings"));
+    const nav = v_flex().min_h_full().p(12).gap(2)
+      .child(div().px(12).pt(6).pb(12).text_size(15).font_semibold().text_color(t.foreground).child("Power Tools Settings"));
     for (const [id, [label, glyph]] of Object.entries(sections)) {
       const on = id === this.section;
-      nav.child(h_flex().id("section-" + id).gap(10).px(10).py(7).items_center().rounded(7).cursor_pointer()
+      nav.child(h_flex().id("section-" + id).gap(8).px(12).py(8).items_center().rounded(8).cursor_pointer()
         .bg(on ? t.raised : "#00000000").hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { this.section = id; if (id === "guide") this.setGuide("status", cx); this.bodyScroll?.scroll_to_item?.(0); this.handle.focus(); cx.notify(); })
         .child(icon(glyph, 15).text_color(on ? t.accent : t.dim))
-        .child(div().flex_1().min_w(0).text_size(13.5).text_color(on ? t.foreground : t.muted).child(label)));
+        .child(div().flex_1().min_w(0).text_size(13).text_color(on ? t.foreground : t.muted).child(label)));
     }
-    const body = v_flex().px(compact ? 14 : 28).py(compact ? 16 : 22).gap(18)
-      .child(h_flex().items_center().child(div().flex_1().text_size(21).font_semibold().child(sections[this.section][0]))
+    const body = v_flex().px(compact ? 14 : 28).py(compact ? 16 : 22).gap(16)
+      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().child(sections[this.section][0]))
         .child(button(t, "close-settings", "Close settings", cx => this.leave(cx), "x")));
     if (this.section === "web") body.child(this.webSettings(t));
     else if (this.section === "quick") body.child(this.quick(t));
@@ -549,7 +549,7 @@ done`;
     else {
       body.child(this.external(t));
     }
-    return h_flex().id("powertools-settings").relative().w_full().h(Math.max(1, Math.min(620, viewport.height * 0.85 / zoom - 2))).min_h(0)
+    return h_flex().id("powertools-settings").relative().w_full().min_w(0).h(Math.max(1, Math.min(620, viewport.height * 0.85 / zoom - 2))).min_h(0).overflow_hidden()
       .bg(t.popover).text_color(t.foreground).track_focus(this.handle)
       .key_context("LeaveForm").on_action("powertools-settings.leave-form", (_e, cx) => this.leave(cx))
       .on_key_down((e, cx) => {
@@ -564,7 +564,7 @@ done`;
         .overflow_y_scroll().child(nav)).child(scrollLane("nav")))
       .child(v_flex().relative().flex_1().min_w(0).h_full().min_h(0).child(v_flex().id("settings-body").flex_1().min_h(0)
         .overflow_y_scroll().track_scroll(this.bodyScroll).child(body)).child(scrollLane("settings-body")))
-      .when(Boolean(this.error), el => el.child(h_flex().id("settings-error-toast").absolute().bottom(14).left(20).right(20).px(12).py(8).gap(10).items_center().rounded(9).bg(t.popover).border_1().border_color(t.ansi1).shadow_md()
+      .when(Boolean(this.error), el => el.child(h_flex().id("settings-error-toast").absolute().bottom(16).left(20).right(20).px(12).py(8).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(t.ansi1).shadow_md()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
         .child(div().flex_1().min_w(0).text_size(12).text_color(t.ansi1).child(this.error))
@@ -574,10 +574,10 @@ done`;
       .when(Boolean(this.reset), el => el.child(div().id("settings-reset-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
         .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.reset = false; cx.notify(); })
         .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-        .child(v_flex().id("settings-reset-card").w(360).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+        .child(v_flex().id("settings-reset-card").w(360).p(16).gap(8).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-          .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("恢复默认外部应用配置？"))
+          .child(div().text_size(13).font_semibold().text_color(t.foreground).child("恢复默认外部应用配置？"))
           .child(div().text_size(12).text_color(t.muted).child("将恢复默认外部应用配置（默认启用 VS Code，关闭其他内置预设并移除自定义启动器）。"))
           .child(h_flex().pt(4).gap(8).justify_end()
             .child(button(t, "reset-cancel", "Cancel", cx => { this.reset = false; cx.notify(); }))

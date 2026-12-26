@@ -59,13 +59,13 @@ export default class Continue extends View {
     return h_flex()
       .w_full()
       .h_full()
-      .px(14)
+      .px(12)
       .items_center()
-      .rounded(9)
+      .rounded(8)
       .border_1()
       .border_color(t.border)
       .bg(t.popover)
-      .text_size(12.5)
+      .text_size(13)
       .text_color(t.dim)
       .child(div().truncate().child("Finding the newest session here…"));
   }

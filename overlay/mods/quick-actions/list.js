@@ -23,7 +23,7 @@ export const allowed = (v, a) => { const c = v.demo ? v.demoCtx : v.ctx; return 
 
 /** A small label with an icon. */
 function meta(t, iconName, text, tip = null) {
-  return h_flex().flex_none().gap(5).items_center().h(20).px(7).rounded(5).bg(t.background).border_1().border_color(t.border)
+  return h_flex().flex_none().gap(6).items_center().h(20).px(8).rounded(6).bg(t.background).border_1().border_color(t.border)
     .when(Boolean(tip), (e) => e.tooltip(tip))
     .child(svg(U.icon(iconName)).size(11).flex_none().text_color(t.dim))
     .child(div().text_size(11).text_color(t.muted).child(text));
@@ -43,7 +43,7 @@ function jobChip(v, t, a, i, kind) {
   const j = v.demo ? null : jobOf(kind, a.id);
   if (!j) return null;
   const st = jobState(t, j);
-  return h_flex().id(`qa-job-${kind}-${i}`).flex_none().gap(5).items_center().h(20).px(7).rounded(5).cursor_pointer()
+  return h_flex().id(`qa-job-${kind}-${i}`).flex_none().gap(6).items_center().h(20).px(8).rounded(6).cursor_pointer()
     .bg(U.tint(st.color, "14")).border_1().border_color(U.tint(st.color, "55"))
     .hover((s) => s.bg(U.tint(st.color, "2a")))
     .tooltip(j.reason ? `${j.reason} Click to see the output.` : "Click to see the output.")
@@ -57,7 +57,7 @@ function row(v, t, a, i, selected) {
   const running = v.running === a.id;
   const confirm = v.confirmDelete === a.id;
   const color = ok ? t.accent : t.dim;
-  const tile = div().size(36).flex_none().rounded(10).flex().items_center().justify_center().bg(U.tint(color, "1f"))
+  const tile = div().size(36).flex_none().rounded(8).flex().items_center().justify_center().bg(U.tint(color, "1f"))
     .child(svg(U.icon(a.icon)).size(17).text_color(color));
   const shortcuts = v.demo ? [] : actionShortcuts(a.id);
   const metas = h_flex().gap(6).flex_wrap()
@@ -65,13 +65,13 @@ function row(v, t, a, i, selected) {
     .child(meta(t, ...(WHERE[a.where] ?? WHERE.terminal)))
     .when(a.confirm || (a.source === "inline" && asksOf(a.script).length > 0), (el) => el.child(meta(t, "check", "asks first")))
     .when(Boolean(a.filter.trim()), (el) => el.child(meta(t, "filter", filterParts(a.filter).join(", "), ok ? "Runs only here" : "Not for this terminal")))
-    .children(shortcuts.map((s) => div().h(20).px(7).flex().items_center().rounded(5)
-      .bg(t.raised).border_1().border_color(t.input).font_family(U.mono()).text_size(10.5).font_semibold().text_color(t.foreground)
+    .children(shortcuts.map((s) => div().h(20).px(8).flex().items_center().rounded(6)
+      .bg(t.raised).border_1().border_color(t.input).font_family(U.mono()).text_size(11).font_semibold().text_color(t.foreground)
       .child(s.label)))
     .children([jobChip(v, t, a, i, "run"), jobChip(v, t, a, i, "write")].filter(Boolean));
   // While the action runs in the background, the button shows its output (Stop is there).
   const bg = !v.demo && isRunning(jobOf("run", a.id));
-  const runButton = h_flex().id(`qa-run-${i}`).h(28).px(10).gap(5).items_center().flex_none().rounded(7)
+  const runButton = h_flex().id(`qa-run-${i}`).h(28).px(12).gap(6).items_center().flex_none().rounded(8)
     .bg(U.tint(ok ? t.accent : t.dim, "1a")).text_color(ok ? t.accent : t.dim).text_size(12).font_medium()
     .when(bg, (el) => el.cursor_pointer().hover((s) => s.bg(U.tint(t.accent, "33")))
       .on_click((_e, cx) => { cx.stop_propagation(); v.openOutput(cx, "run", a); }))
@@ -89,23 +89,23 @@ function row(v, t, a, i, selected) {
       v.confirmDelete = null;
       v.remove(cx, a);
     }, confirm ? t.blocked : null));
-  return h_flex().id(`qa-row-${i}`).w_full().px(12).py(10).gap(12).items_center().rounded(10)
+  return h_flex().id(`qa-row-${i}`).w_full().px(12).py(8).gap(12).items_center().rounded(8)
     .border_1().border_color(selected ? t.accent : t.border).bg(selected ? t.hover : t.surface)
     .when(!ok, (el) => el.opacity(0.7))
     .hover((s) => s.border_color(selected ? t.accent : t.input))
     .cursor_pointer()
     .on_click((_e, cx) => { v.selected = i; v.confirmDelete = null; v.keepKeys(); cx.notify(); })
     .child(tile)
-    .child(v_flex().flex_1().min_w(0).gap(5)
-      .child(div().min_w(0).truncate().text_size(13.5).font_semibold().text_color(t.foreground).child(a.name || "(no name)"))
+    .child(v_flex().flex_1().min_w(0).gap(6)
+      .child(div().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(a.name || "(no name)"))
       .child(metas))
     .child(actions);
 }
 
 function empty(v, t) {
   const bad = v.listError;
-  return v_flex().flex_1().items_center().justify_center().gap(14).p(30)
-    .child(div().size(56).rounded(16).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
+  return v_flex().flex_1().items_center().justify_center().gap(12).p(24)
+    .child(div().size(56).rounded(8).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
       .child(svg(U.icon("actions")).size(26).text_color(t.accent)))
     .child(v_flex().w_full().items_center().gap(4)
       .child(div().text_size(15).font_semibold().child(bad ? "Your actions can't be read" : "No actions yet"))
@@ -132,11 +132,11 @@ export function listView(v, t, notice) {
   if (v.selected >= list.length) v.selected = Math.max(0, list.length - 1);
   const all = v.shownList();
   const header = h_flex().w_full().h(58).px(16).gap(12).items_center().flex_none().border_b(1).border_color(t.border)
-    .child(div().size(32).flex_none().rounded(9).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
+    .child(div().size(32).flex_none().rounded(8).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
       .child(svg(U.icon("actions")).size(16).text_color(t.accent)))
-    .child(v_flex().flex_1().min_w(0).gap(1)
+    .child(v_flex().flex_1().min_w(0).gap(2)
       .child(div().text_size(15).font_semibold().child("Quick Actions"))
-      .child(div().text_size(11.5).text_color(t.dim).truncate().child(targetText(v))))
+      .child(div().text_size(12).text_color(t.dim).truncate().child(targetText(v))))
     .when(v.hasSettings, el => el.child(U.iconButton(t, "qa-settings", "gear", "Quick Actions settings", () =>
       openOverlay({ mod: "powertools-settings", kind: "dialog", width: 880, props: { section: "quick" } }))))
     .child(U.button(t, "qa-new", "New", (cx) => v.edit(cx, null), { kind: "primary", iconName: "plus" }))
@@ -152,12 +152,12 @@ export function listView(v, t, notice) {
       .child(list.length
         ? v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("qa-list").flex_1().min_h(0).overflow_y_scroll().track_scroll(v.listScroll).p(16).gap(6)
           .children(list.map((a, i) => row(v, t, a, i, i === v.selected)))).child(scrollLane("qa-list"))
-        : v_flex().flex_1().items_center().justify_center().text_size(12.5).text_color(t.dim).child("No action has this name."))
-      .child(h_flex().w_full().h(34).px(16).gap(14).items_center().flex_none().border_t(1).border_color(t.border)
+        : v_flex().flex_1().items_center().justify_center().text_size(13).text_color(t.dim).child("No action has this name."))
+      .child(h_flex().w_full().h(36).px(16).gap(12).items_center().flex_none().border_t(1).border_color(t.border)
         .text_size(11).text_color(t.dim)
         .child("↑ ↓ select").child("Enter run").child("Esc close")))
     .when(all.length === 0, (e) => e.child(empty(v, t)))
-    .when(Boolean(notice), (e) => e.child(h_flex().id("qa-notice-toast").absolute().bottom(42).left(16).right(16).gap(8).items_center().p(10).rounded(8).bg(t.popover).border_1().border_color(U.tint(t.blocked, "66")).shadow_md()
+    .when(Boolean(notice), (e) => e.child(h_flex().id("qa-notice-toast").absolute().bottom(42).left(16).right(16).gap(8).items_center().p(12).rounded(8).bg(t.popover).border_1().border_color(U.tint(t.blocked, "66")).shadow_md()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
       .child(svg(U.icon("alert")).size(14).flex_none().text_color(t.blocked))

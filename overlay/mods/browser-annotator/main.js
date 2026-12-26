@@ -295,24 +295,24 @@ export default class BrowserAnnotator extends View {
     const activeTabNow = (activeSpNow?.tabs ?? []).find((tb) => tb.active)?.id || "";
     const isStandaloneNow = this.standalone || Boolean(activeTabNow && (panes() ?? []).some((p) => p.tab === activeTabNow && p.mod === "browser-annotator"));
 
-    const btn = (id, label, fn, { accent = false } = {}) => h_flex().id(id).h(22).px(8).flex_none().items_center().rounded(5).cursor_pointer().text_size(11)
+    const btn = (id, label, fn, { accent = false } = {}) => h_flex().id(id).h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(accent, (e) => e.bg(t.solid).text_color(t.solid_foreground).font_medium())
       .when(!accent, (e) => e.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => fn(cx))
       .child(label);
 
     if (this.dialogMode) {
-      return v_flex().id("browser-open-url-dialog").size_full().p(14).gap(10).bg(t.popover).text_color(t.foreground).text_size(12.5)
+      return v_flex().id("browser-open-url-dialog").size_full().p(16).gap(8).bg(t.popover).text_color(t.foreground).text_size(13)
         .track_focus(this.handle)
         .on_key_down((e) => {
           if (e.key === "escape" && props()?.overlay) closeOverlay(props().overlay);
         })
         .child(h_flex().items_center().gap(6)
           .child(svg("mods/browser-annotator/browser.svg").size(15).flex_none().text_color(t.accent))
-          .child(div().font_semibold().text_size(13.5).child("打开网页 / 本地 HTML")))
+          .child(div().font_semibold().text_size(13).child("打开网页 / 本地 HTML")))
         .child(div().text_size(11).text_color(t.dim).child("在 Herdr 标签页中打开网址或 HTML 文件，打开后自动内嵌「🎯 标注」能力。"))
-        .child(h_flex().w_full().h(30).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-          .child(Input.new(this.urlInput).flex_1().min_w(0).text_size(12.5).text_color(t.foreground)))
+        .child(h_flex().w_full().h(32).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+          .child(Input.new(this.urlInput).flex_1().min_w(0).text_size(13).text_color(t.foreground)))
         .child(h_flex().justify_end().gap(8)
           .child(btn("ba-dlg-cancel", "取消", () => { if (props()?.overlay) closeOverlay(props().overlay); }))
           .child(btn("ba-dlg-go", "打开并标注", (cx) => {
@@ -321,17 +321,17 @@ export default class BrowserAnnotator extends View {
           }, { accent: true })));
     }
 
-    const header = h_flex().flex_none().h(36).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+    const header = h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
       .child(svg("mods/browser-annotator/browser.svg").size(14).flex_none().text_color(t.accent))
       .child(div().font_semibold().text_size(13).child("网页 / HTML 标注"))
-      .child(div().flex_none().px(6).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(`${this.tabs.length} 标签`))
+      .child(div().flex_none().px(6).h(20).flex().items_center().rounded(9999).bg(t.raised).text_size(11).text_color(t.muted).child(`${this.tabs.length} 标签`))
       .child(div().flex_1())
       .child(btn("ba-ref", this.loading ? "…" : "↻ 刷新", (cx) => this.refresh(cx)))
       .when(!isStandaloneNow, (e) => e.child(btn("ba-wide", "↗ 宽屏", () => run("tabs-names.open-browser-tab"))))
       .when(isStandaloneNow, (e) => e.child(btn("ba-dock-sidebar", "↙ 侧边栏", () => run("tabs-names.dock-browser"))));
 
-    const launchBar = h_flex().flex_none().h(38).px(10).gap(6).items_center().border_b(1).border_color(t.border)
-      .child(h_flex().flex_1().min_w(0).h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+    const launchBar = h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_1().min_w(0).h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
         .child(Input.new(this.urlInput).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
       .child(btn("ba-go", "打开并标注", (cx) => this.launchAndAnnotate(cx), { accent: true }));
 
@@ -339,12 +339,12 @@ export default class BrowserAnnotator extends View {
       .when(isWide, (e) => e.flex_none().w(LEFT_W).h_full().border_r(1).border_color(t.border))
       .when(!isWide, (e) => e.flex_1().h_full())
       .min_w(0).min_h(0).overflow_hidden()
-      .child(h_flex().flex_none().h(28).px(10).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_none().h(28).px(12).items_center().border_b(1).border_color(t.border)
         .child(div().text_size(11).font_semibold().text_color(t.dim).child("运行中的浏览器标签 (CDP)")))
       .child(this.error
         ? div().flex_1().p(12).text_size(12).text_color(t.ansi1).child(this.error)
         : this.tabs.length === 0
-          ? v_flex().flex_1().p(14).gap(6)
+          ? v_flex().flex_1().p(16).gap(6)
             .child(div().text_size(12).font_medium().text_color(t.muted).child("暂无运行中的 Browser 标签"))
             .child(div().text_size(11).text_color(t.dim).child("在上方输入网址（如 localhost:3000）或本地 HTML 路径，或在编辑器打开 HTML 后点击「🎯 标注并修复」。"))
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
@@ -353,12 +353,12 @@ export default class BrowserAnnotator extends View {
                 const out = [];
                 for (let i = range.start; i < Math.min(this.tabs.length, range.end); i++) {
                   const tb = this.tabs[i];
-                  out.push(v_flex().w_full().min_w(0).h(TAB_ROW_H).flex_none().px(10).py(6).gap(4).border_b(1).border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover))
+                  out.push(v_flex().w_full().min_w(0).h(TAB_ROW_H).flex_none().px(12).py(6).gap(4).border_b(1).border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover))
                     .child(h_flex().w_full().min_w(0).gap(6).items_center()
                       .when(tb.attached, (e) => e.child(div().flex_none().w(7).h(7).rounded(4).bg(t.ansi2)))
                       .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(tb.title || tb.url))
-                      .child(div().flex_none().px(6).h(18).flex().items_center().rounded(4).bg(tb.attached ? tint(t.ansi2, "22") : tint(t.accent, "22")).text_size(10).text_color(tb.attached ? t.ansi2 : t.accent).child(tb.attached ? "🎯 已挂载" : "点击标注")))
-                    .child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(tb.url)));
+                      .child(div().flex_none().px(6).h(20).flex().items_center().rounded(4).bg(tb.attached ? tint(t.ansi2, "22") : tint(t.accent, "22")).text_size(10).text_color(tb.attached ? t.ansi2 : t.accent).child(tb.attached ? "🎯 已挂载" : "点击标注")))
+                    .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.dim).child(tb.url)));
                 }
                 return out;
               }).track_scroll(this.tabsScroll).size_full()
@@ -367,22 +367,22 @@ export default class BrowserAnnotator extends View {
             .child(scrollLane("ba-tabs-vlist")));
 
     const histPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
-      .child(h_flex().flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_none().h(28).px(12).gap(6).items_center().border_b(1).border_color(t.border)
         .child(div().text_size(11).font_semibold().text_color(t.dim).child(`最近标注提交记录 (${this.history.length})`)))
       .child(this.history.length === 0
-        ? div().flex_1().p(14).text_size(11.5).text_color(t.dim).child("在页面中点选元素或截图标注并提交给 Agent 后，记录将展示在此处，支持一键重发或复制。")
+        ? div().flex_1().p(16).text_size(12).text_color(t.dim).child("在页面中点选元素或截图标注并提交给 Agent 后，记录将展示在此处，支持一键重发或复制。")
         : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
           .child(div().absolute().inset_0()
             .child(v_virtual_list("ba-hist-vlist", this.history.length, HIST_ROW_H, (i) => this.history[i].id, (range) => {
               const out = [];
               for (let i = range.start; i < Math.min(this.history.length, range.end); i++) {
                 const h = this.history[i];
-                out.push(v_flex().w_full().min_w(0).h(HIST_ROW_H).flex_none().px(10).py(6).gap(3).border_b(1).border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover))
+                out.push(v_flex().w_full().min_w(0).h(HIST_ROW_H).flex_none().px(12).py(6).gap(4).border_b(1).border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover))
                   .child(h_flex().w_full().min_w(0).gap(6).items_center()
                     .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(h.title || h.url || "标注记录"))
-                    .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "20")).text_size(10).text_color(t.accent).child(`${h.count || 0} 项`))
+                    .child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "20")).text_size(10).text_color(t.accent).child(`${h.count || 0} 项`))
                     .child(div().flex_none().text_size(10).text_color(t.dim).child("点击重发 / 右键复制")))
-                  .child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(h.globalNote || h.url || ""))
+                  .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.muted).child(h.globalNote || h.url || ""))
                   .when(Boolean(h.screenshotPath), (e) => e.child(div().w_full().min_w(0).truncate().text_size(10).text_color(t.dim).child(`截图: ${h.screenshotPath}`))));
               }
               return out;
@@ -391,7 +391,7 @@ export default class BrowserAnnotator extends View {
               .on_item_secondary_click((id, _event, cx) => { const h = this.history.find((x) => x.id === id); if (h) { cx.write_to_clipboard(h.prompt || ""); notify({ title: "已复制标注修复 Prompt", level: "info", timeout: 1800 }); } })))
           .child(scrollLane("ba-hist-vlist")));
 
-    return v_flex().id("browser-annotator").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+    return v_flex().id("browser-annotator").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;

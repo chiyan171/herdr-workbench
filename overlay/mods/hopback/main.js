@@ -515,7 +515,7 @@ export default class Hopback extends View {
   }
 
   badge(t, text, color) {
-    return div().flex_none().px(5).rounded(4).border_1().border_color(color).text_size(10).text_color(color).child(text);
+    return div().flex_none().px(6).rounded(4).border_1().border_color(color).text_size(10).text_color(color).child(text);
   }
 
   row(t, s, i) {
@@ -525,9 +525,9 @@ export default class Hopback extends View {
     const about = [agentName(s.agent), tidy(s.directory || "")];
     if (s.forked_from) about.push(`fork of a ${agentName(s.forked_from.agent)} session`);
     const title = renaming
-      ? h_flex().h(20).px(6).rounded(5).border_1().border_color(t.accent).bg(t.background)
-          .child(Input.new(this.renameInput).flex_1().h_full().text_size(12.8).text_color(t.foreground))
-      : h_flex().gap(5).items_center().min_w(0)
+      ? h_flex().h(20).px(6).rounded(6).border_1().border_color(t.accent).bg(t.background)
+          .child(Input.new(this.renameInput).flex_1().h_full().text_size(13).text_color(t.foreground))
+      : h_flex().gap(6).items_center().min_w(0)
           .when(!!s.pinned, (el) => el.child(svg(`${ICONS}/pin.svg`).size(12).flex_none().text_color(t.accent)))
           .child(div().truncate().text_size(13).text_color(s.hidden ? t.dim : t.foreground).child(s.title || "(untitled)"));
     return h_flex()
@@ -535,10 +535,10 @@ export default class Hopback extends View {
       .h(ROW)
       .flex_none()
       .mx(4)
-      .px(10)
-      .gap(10)
+      .px(12)
+      .gap(8)
       .items_center()
-      .rounded(7)
+      .rounded(8)
       .cursor_pointer()
       .when(on, (el) => el.bg(t.hover))
       .hover((st) => st.bg(t.hover))
@@ -572,17 +572,17 @@ export default class Hopback extends View {
     return v_flex()
       .p(4)
       .gap(2)
-      .child(div().px(10).pt(4).pb(8).truncate().text_size(12).text_color(t.dim).child(heading))
+      .child(div().px(12).pt(4).pb(8).truncate().text_size(12).text_color(t.dim).child(heading))
       .children(
         items.map((it, i) =>
           h_flex()
             .id(`hb-p-${i}`)
             .h(it.about ? 46 : 32)
             .flex_none()
-            .px(10)
-            .gap(10)
+            .px(12)
+            .gap(8)
             .items_center()
-            .rounded(7)
+            .rounded(8)
             .cursor_pointer()
             .when(i === at, (el) => el.bg(t.hover))
             .hover((st) => st.bg(t.hover))
@@ -601,9 +601,9 @@ export default class Hopback extends View {
     return div()
       .id(id)
       .px(8)
-      .py(3)
+      .py(2)
       .rounded(6)
-      .text_size(11.5)
+      .text_size(12)
       .cursor_pointer()
       .text_color(on ? t.foreground : t.dim)
       .when(on, (el) => el.bg(t.hover))
@@ -627,15 +627,15 @@ export default class Hopback extends View {
         f.at = i;
         this.doFork(cx);
       });
-      return f.error ? el.child(div().px(10).pt(6).text_size(12).text_color(t.blocked).child(f.error)) : el;
+      return f.error ? el.child(div().px(12).pt(6).text_size(12).text_color(t.blocked).child(f.error)) : el;
     }
     if (this.mode === "perm") {
       const items = POLICIES.map((p, i) => ({ ...p, key: p.id === this.policy ? `current · ${i + 1}` : String(i + 1) }));
       return this.panel(t, "When hopback starts an agent (also for hb in the terminal)", items, this.permAt, (i, cx) => this.setPolicy(i, cx));
     }
-    if (this.error) return div().p(14).text_size(12.5).text_color(t.blocked).child(this.error);
+    if (this.error) return div().p(16).text_size(13).text_color(t.blocked).child(this.error);
     const count = this.sessions.length;
-    if (!count) return div().p(14).text_size(12.5).text_color(t.dim).child(this.loading ? "Searching…" : "No sessions match.");
+    if (!count) return div().p(16).text_size(13).text_color(t.dim).child(this.loading ? "Searching…" : "No sessions match.");
     return v_flex().children(this.sessions.slice(this.top, this.top + ROWS).map((s, k) => this.row(t, s, this.top + k)));
   }
 
@@ -675,8 +675,8 @@ export default class Hopback extends View {
       .id("hopback")
       .w_full()
       .min_h(0)
-      .p(18)
-      .gap(10)
+      .p(16)
+      .gap(8)
       .bg(t.popover)
       .text_size(13)
       .on_key_down((e, cx) => this.onKey(e, cx))
@@ -686,12 +686,12 @@ export default class Hopback extends View {
           .when(this.showHidden, (el) => el.child(this.chip(t, "hb-hidden", "Showing hidden ✕", true, (cx) => this.runMenu("hidden", cx))))
           .child(this.chip(t, "hb-all", "Everywhere", !this.here, (cx) => this.setScope(false, cx)))
           .child(this.chip(t, "hb-here", sp ? `This space · ${sp.name}` : "This space", this.here, (cx) => this.setScope(true, cx)))
-          .child(div().id("hb-esc").px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")),
+          .child(div().id("hb-esc").px(6).py(2).rounded(6).text_size(11).text_color(t.dim).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")),
       )
       .child(
-        h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(9).border_1().border_color(this.mode === "rename" ? t.border : t.accent).bg(t.background)
+        h_flex().h(36).flex_none().px(12).gap(8).items_center().rounded(8).border_1().border_color(this.mode === "rename" ? t.border : t.accent).bg(t.background)
           .child(svg(`${ICONS}/search.svg`).size(15).text_color(t.dim))
-          .child(Input.new(this.input).flex_1().h_full().text_size(12.8).text_color(t.foreground)),
+          .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground)),
       )
       .when(this.agents.length > 1, (el) =>
         el.child(h_flex().gap(2).items_center().children(tabs.map((a) => this.chip(t, `hb-a-${a.id ?? "all"}`, a.label, a.id === this.agent, (cx) => this.setAgent(a.id, cx))))),
@@ -714,7 +714,7 @@ export default class Hopback extends View {
           .child(this.body(t)),
       )
       .child(
-        h_flex().flex_none().items_center().gap(14).text_size(11).text_color(t.dim)
+        h_flex().flex_none().items_center().gap(12).text_size(11).text_color(t.dim)
           .children(this.hints().map((h) => div().flex_none().child(h)))
           .child(div().flex_1())
           .when(!!status, (el) => el.child(status))
