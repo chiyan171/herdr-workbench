@@ -39,9 +39,9 @@ const short = (sha) => sha.slice(0, 7);
 
 // How a repository of the "repos" list stands: its branch, a dot and the number of files
 // changed, and how far it is ahead of its upstream and behind it.
-const stands = (t, s) => h_flex().flex_none().gap(5).items_center().text_size(11).text_color(t.dim)
+const stands = (t, s) => h_flex().flex_none().gap(6).items_center().text_size(11).text_color(t.dim)
   .when(Boolean(s.branch), (e) => e.child(div().max_w(110).truncate().child(s.branch)))
-  .when(Boolean(s.changes), (e) => e.child(h_flex().gap(3).items_center().text_color(t.blocked).child(div().w(6).h(6).rounded(3).bg(t.blocked)).child(String(s.changes))))
+  .when(Boolean(s.changes), (e) => e.child(h_flex().gap(4).items_center().text_color(t.blocked).child(div().w(6).h(6).rounded(4).bg(t.blocked)).child(String(s.changes))))
   .when(Boolean(s.ahead), (e) => e.child(div().child(`↑${s.ahead}`)))
   .when(Boolean(s.behind), (e) => e.child(div().child(`↓${s.behind}`)));
 
@@ -342,9 +342,9 @@ export default class Menu {
       .w_full()
       .when(long, (el) => el.h(TALLEST).overflow_y_scroll())
       .when(!long, (el) => el.min_h(0))
-      .p(5)
+      .p(6)
       .bg(t.popover)
-      .text_size(12.8)
+      .text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "down") this.at = (this.at + 1) % choices.length;
         else if (e.key === "up") this.at = (this.at + choices.length - 1) % choices.length;
@@ -358,14 +358,14 @@ export default class Menu {
           .flex_none()
           .when(Boolean(r.rule), (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
           .child(r.section
-            ? div().px(8).pt(3).pb(4).text_size(11).text_color(t.dim).truncate().child(r.section)
+            ? div().px(8).pt(2).pb(4).text_size(11).text_color(t.dim).truncate().child(r.section)
             : h_flex()
               .id(`mi-${i}`)
               .h(ROW)
               .px(8)
-              .gap(9)
+              .gap(8)
               .cursor_pointer()
-              .rounded(7)
+              .rounded(8)
               .items_center()
               .text_color(t.foreground)
               .when(choices[this.at] === r, (el) => el.bg(t.selected))

@@ -8,7 +8,7 @@ import { placeOverlay } from "./overlay-place.js";
 import { scrollLane } from "./scroll-lane.js";
 
 function button(t, id, label, click) {
-  return div().id(id).flex_none().px(9).py(5).rounded(5).cursor_pointer().bg(t.raised)
+  return div().id(id).flex_none().px(8).py(4).rounded(6).cursor_pointer().bg(t.raised)
     .hover((s) => s.bg(t.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_click((_e, cx) => click(cx)).child(label);
 }
@@ -60,8 +60,8 @@ export default class Failure {
 
   render() {
     const t = theme(), { run } = this.target, job = this.job;
-    return v_flex().id("ci-window").size_full().min_h(0).p(14).gap(10).bg(t.popover)
-      .border_1().border_color(t.border).rounded(10).text_size(12).text_color(t.foreground)
+    return v_flex().id("ci-window").size_full().min_h(0).p(16).gap(8).bg(t.popover)
+      .border_1().border_color(t.border).rounded(8).text_size(12).text_color(t.foreground)
       .track_focus(this.handle).on_key_down((e, cx) => {
         if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.overlay); }
       })
@@ -71,10 +71,10 @@ export default class Failure {
         .child(button(t, "ci-web", "Open on GitHub", (cx) => cx.open_url(run.url)))
         .child(button(t, "ci-close", "Close", () => closeOverlay(this.overlay))))
       .when(this.jobs.length > 0, (el) => el.child(v_flex().relative().w_full().flex_none().child(v_flex().id("ci-jobs").flex_none().h(Math.min(116, 27 * this.jobs.length)).overflow_y_scroll()
-        .children(this.jobs.map((j) => h_flex().id(`ci-job-${j.id}`).h(27).flex_none().items_center().px(7).gap(6)
+        .children(this.jobs.map((j) => h_flex().id(`ci-job-${j.id}`).h(28).flex_none().items_center().px(8).gap(6)
           .rounded(4).cursor_pointer().when(j.id === job?.id, (row) => row.bg(t.selected)).hover((row) => row.bg(t.hover))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.select(j, cx))
-          .child(div().w(6).h(6).rounded(3).bg(t.blocked))
+          .child(div().w(6).h(6).rounded(4).bg(t.blocked))
           .child(div().flex_1().min_w(0).truncate().child(j.name))
           .child(div().flex_none().text_color(t.muted).child(j.conclusion))))).child(scrollLane("ci-jobs"))))
       .when(Boolean(job), (el) => el.child(h_flex().items_center().gap(6)

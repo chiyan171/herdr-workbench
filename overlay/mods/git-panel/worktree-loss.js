@@ -74,8 +74,8 @@ export function lossList(t, loss) {
   })] : []);
   return div().flex_1().min_h(0).relative()
     .child(div().absolute().inset_0().child(v_virtual_list("worktree-loss", rows.length, ROW, (i) => String(i), (range) => rows.slice(range.start, range.end).map((row) =>
-      row.title ? h_flex().w_full().h(ROW).items_center().text_size(11.5).text_color(t.ansi1).child(row.title)
-        : h_flex().w_full().h(ROW).pl(16).pr(12).gap(8).items_center().text_size(11.5)
+      row.title ? h_flex().w_full().h(ROW).items_center().text_size(12).text_color(t.ansi1).child(row.title)
+        : h_flex().w_full().h(ROW).pl(16).pr(12).gap(8).items_center().text_size(12)
           .child(div().flex_none().max_w(300).truncate().text_color(t.foreground).child(row.name))
           .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(row.folder)))).size_full()))
     .child(scrollLane("worktree-loss"));

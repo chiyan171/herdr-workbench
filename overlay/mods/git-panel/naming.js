@@ -132,36 +132,36 @@ export default class Naming {
         ? (!this.pathText.trim() ? "请输入 Worktree 目录路径" : this.wtCreateNew ? nameError(this.text.trim()) : (!this.text.trim() && !n.at ? "请输入已有分支名或提交" : null))
         : nameError(this.text.trim());
     const ok = error === null;
-    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(12).items_center().rounded(8)
       .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
-      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(13).font_medium().cursor_pointer()
       .when(primary && !ok, (el) => el.opacity(0.5))
       .hover((s) => s.opacity(0.88)).on_click(action).child(text);
     return v_flex().id("naming").track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); } })
-      .w_full().min_h(0).p(18).bg(t.popover).text_color(t.foreground)
+      .w_full().min_h(0).p(16).bg(t.popover).text_color(t.foreground)
       .child(h_flex().items_center().gap(8).child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().child(title))
         .child(div().flex_none().text_size(11).text_color(t.dim).child("Esc")))
-      .when(this.isWtAdd, (el) => el.child(h_flex().pt(10).gap(6).items_center()
-        .child(h_flex().id("wt-mode-new").h(22).px(8).items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(this.isWtAdd, (el) => el.child(h_flex().pt(8).gap(6).items_center()
+        .child(h_flex().id("wt-mode-new").h(24).px(8).items_center().rounded(6).cursor_pointer().text_size(11)
           .when(this.wtCreateNew, (s) => s.bg(t.selected).text_color(t.foreground).font_medium())
           .when(!this.wtCreateNew, (s) => s.bg(t.raised).text_color(t.muted))
           .on_click((_e, cx) => { this.wtCreateNew = true; cx.notify(); }).child("新建分支 (-b)"))
-        .child(h_flex().id("wt-mode-exist").h(22).px(8).items_center().rounded(6).cursor_pointer().text_size(11)
+        .child(h_flex().id("wt-mode-exist").h(24).px(8).items_center().rounded(6).cursor_pointer().text_size(11)
           .when(!this.wtCreateNew, (s) => s.bg(t.selected).text_color(t.foreground).font_medium())
           .when(this.wtCreateNew, (s) => s.bg(t.raised).text_color(t.muted))
           .on_click((_e, cx) => { this.wtCreateNew = false; cx.notify(); }).child("检出已有分支 / 提交"))))
-      .child(div().pt(this.isWtAdd ? 10 : 16).pb(7).text_size(11.5).text_color(t.dim).child(
+      .child(div().pt(this.isWtAdd ? 10 : 16).pb(8).text_size(12).text_color(t.dim).child(
         this.isWtAdd ? (this.wtCreateNew ? "新分支名" : "已有分支名或提交 SHA")
           : this.isWtMove ? "目标目录绝对路径"
             : this.isWtLock ? "锁定原因（可选）"
               : isStash ? "Message (optional)" : isRename ? "New branch name" : n.what === "branch" && n.go ? "Name (it is switched to)" : "Name"))
-      .child(Input.new(this.input).h(34).px(10).rounded(9).border_1().border_color(error ? t.blocked : this.inputFocused ? t.accent : t.input).bg(t.background).text_size(12.5).text_color(t.foreground))
+      .child(Input.new(this.input).h(36).px(12).rounded(8).border_1().border_color(error ? t.blocked : this.inputFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
       .when(this.isWtAdd && Boolean(this.pathInput), (el) => el
-        .child(div().pt(10).pb(6).text_size(11.5).text_color(t.dim).child("Worktree 目录路径"))
-        .child(Input.new(this.pathInput).h(34).px(10).rounded(9).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
-      .child(div().h(18).pt(5).text_size(11).text_color(t.blocked).child(error ?? ""))
-      .child(h_flex().pt(10).gap(8).justify_end()
+        .child(div().pt(8).pb(6).text_size(12).text_color(t.dim).child("Worktree 目录路径"))
+        .child(Input.new(this.pathInput).h(36).px(12).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
+      .child(div().h(20).pt(4).text_size(11).text_color(t.blocked).child(error ?? ""))
+      .child(h_flex().pt(8).gap(8).justify_end()
         .child(button("nm-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
         .child(button("nm-save", this.isWtAdd ? "创建 Worktree" : this.isWtMove ? "移动" : this.isWtLock ? "锁定" : isStash ? "Stash" : isRename ? "Rename" : "Create", true, () => this.submit())));
   }

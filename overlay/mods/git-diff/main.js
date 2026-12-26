@@ -1068,10 +1068,10 @@ printf '\\n%s:END\\n' "$B"`;
 
   findBar(t) {
     const f = this.finding, n = this.drawn ? f.hits.length : 0;
-    const go = (id, icon, tip, by) => h_flex().id(id).flex_none().h(24).px(5).items_center().rounded(6).tooltip(tip).text_color(n ? t.muted : t.dim)
+    const go = (id, icon, tip, by) => h_flex().id(id).flex_none().h(24).px(6).items_center().rounded(6).tooltip(tip).text_color(n ? t.muted : t.dim)
       .when(n > 0, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { this.findNext(by); cx.notify(); }))
       .child(svg(CHROME(icon)).size(13).flex_none());
-    return h_flex().id("gd-find").flex_none().h(36).px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
+    return h_flex().id("gd-find").flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
       .child(Input.new(this.query).flex_1().min_w(60).h(24).px(8).rounded(6).border_1().border_color(f.query && !n ? t.blocked : t.input).bg(t.background).text_size(12))
       .child(div().flex_none().text_size(11).text_color(f.query && !n ? t.blocked : t.dim)
         .child(!f.query || !this.doc ? "" : !n ? "没有找到" : f.at >= 0 ? `${f.at + 1}/${n} 行` : `${n} 行`))
@@ -1079,7 +1079,7 @@ printf '\\n%s:END\\n' "$B"`;
         .child(this.doc.cutBytes ? "只查了前 256 KB" : `只查了前 ${diff.MOST} 行`)))
       .child(go("gd-find-prev", "chevron-left", "上一处（Shift+Enter，或在差异里按 Shift+N）", -1))
       .child(go("gd-find-next", "chevron-right", "下一处（Enter，或在差异里按 N）", 1))
-      .child(h_flex().id("gd-find-close").flex_none().h(24).px(7).items_center().rounded(6).tooltip("关闭（Esc）").text_color(t.muted).cursor_pointer()
+      .child(h_flex().id("gd-find-close").flex_none().h(24).px(8).items_center().rounded(6).tooltip("关闭（Esc）").text_color(t.muted).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { this.closeFind(); cx.notify(); }).child("×"));
   }
 
@@ -1188,12 +1188,12 @@ printf '\\n%s:END\\n' "$B"`;
     const title = !s ? "Diff" : s.kind === "work" ? "Uncommitted changes" : s.kind === "branch" ? review.branchName(s.branch) : s.kind === "pr" ? `${s.provider === "gitlab" ? "!" : "#"}${s.number} ${this.pull?.title ?? s.title}` : s.title || (s.kind === "compare" ? `${String(s.from).slice(0, 7)} → ${String(s.to).slice(0, 7)}` : s.sha.slice(0, 7));
     const sub = !s ? "" : s.kind === "work" ? base(this.req.root) : s.kind === "branch" ? "against " + review.branchName(s.base) : s.kind === "pr" ? s.repo : s.sub ?? "";
     const side = this.layout() === "split", compact = this.width() < 490;
-    return h_flex().flex_none().h(40).px(12).gap(8).items_center().border_b(1).border_color(t.border)
+    return h_flex().flex_none().h(36).px(12).gap(8).items_center().border_b(1).border_color(t.border)
       .child(div().flex_none().max_w(compact ? "32%" : "45%").truncate().font_semibold().child(title))
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(sub))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(sub))
       .when(Boolean(s), (e) => e.child(this.button(t, "gd-turns", CHROME("clock"), "看 Agent 每一轮改了什么，或撤回一轮", "turns", { label: compact ? "" : "每轮改动", on: Boolean(s.turn) })))
       .when(all.length > 0, (e) => e
-        .child(div().flex_none().px(6).h(20).flex().items_center().rounded(5).bg(t.raised).text_size(11)
+        .child(div().flex_none().px(6).h(20).flex().items_center().rounded(6).bg(t.raised).text_size(11)
           .text_color(seen === all.length ? t.ansi2 : t.dim).child(compact ? `${seen}/${all.length}` : `${seen}/${all.length} Viewed`))
         .when(seen > 0 || this.hideViewed, (x) => x.child(this.button(t, "gd-hide-viewed", null,
           this.hideViewed ? "显示全部文件（含已阅）" : "隐藏已标记 Viewed 的文件", "hide-viewed", { label: "隐藏已阅", on: this.hideViewed })))
@@ -1201,7 +1201,7 @@ printf '\\n%s:END\\n' "$B"`;
           "查看批注并直发 Agent（点击任意变更行可新增批注）", "review-notes", { label: (s.kind === "pr" ? "给 Agent 的批注" : "批注") + (noteTotal ? ` (${noteTotal})` : ""), on: noteTotal > 0 })))
         .child(compact
           ? this.button(t, "gd-mode", ICON(side ? "split" : "unified"), "Switch diff layout (S)", "mode", { label: side ? "Split" : "Unified", on: true })
-          : h_flex().flex_none().rounded(7).gap(1).p(2).bg(t.raised)
+          : h_flex().flex_none().rounded(8).gap(2).p(2).bg(t.raised)
             .child(this.button(t, "gd-unified", ICON("unified"), "Show one column (S)", "unified", { label: "Unified", on: !side }))
             .child(this.button(t, "gd-split", ICON("split"), "Show side by side (S)", "split", { label: "Split", on: side }))
             .when(this.mode !== "auto", (x) => x.child(this.button(t, "gd-auto", null, "Choose the layout to fit the pane", "auto", { label: "Auto" }))))
@@ -1210,7 +1210,7 @@ printf '\\n%s:END\\n' "$B"`;
 
   turnBar(t) {
     const { note, warn } = turnSaid(this.req.source.turn);
-    return v_flex().flex_none().px(8).py(4).gap(3).border_b(1).border_color(t.border)
+    return v_flex().flex_none().px(8).py(4).gap(4).border_b(1).border_color(t.border)
       .child(h_flex().items_center().gap(8)
         .child(this.button(t, "gd-turn-back", null, "先列出会改动哪些文件，再决定", "turn-back", { label: this.req.source.turn.kind === "back" ? `${verbOf(this.req.source.turn)}…` : "撤回这一轮…" }))
         .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(note)))
@@ -1221,7 +1221,7 @@ printf '\\n%s:END\\n' "$B"`;
     const p = this.pull, r = this.range, drafts = (this.reviewState?.drafts ?? []).length, open = p?.threads.filter((x) => !x.resolved).length;
     const warn = !p ? null : p.late ? `没有读到最新的评审，下面是上次读到的。${p.late}` : p.head !== r.tip ? "有新的提交，请点“刷新”" : p.unsure ? "上次提交没有收到回应。再点一次“提交评审”会先核对，不会重复发送" : null;
     const read = r?.checkpoint?.tip === r?.tip && r?.checkpoint?.fork === r?.fork;
-    return v_flex().flex_none().px(8).py(4).gap(3).border_b(1).border_color(t.border)
+    return v_flex().flex_none().px(8).py(4).gap(4).border_b(1).border_color(t.border)
       .child(h_flex().flex_wrap().items_center().gap(4)
         .child(this.button(t, "gd-refresh-review", null, "重新读取提交和讨论", "review-refresh", { label: "刷新" }))
         .when(Boolean(p), (e) => e
@@ -1237,7 +1237,7 @@ printf '\\n%s:END\\n' "$B"`;
   reviewBar(t) {
     const r = this.range, state = this.reviewState ?? {}, count = (state.notes ?? []).length;
     const marked = r && state.checkpoint?.tip === r.tip && state.checkpoint.fork === r.fork;
-    return v_flex().flex_none().px(8).py(4).gap(3).border_b(1).border_color(t.border)
+    return v_flex().flex_none().px(8).py(4).gap(4).border_b(1).border_color(t.border)
       .child(h_flex().flex_wrap().items_center().gap(4)
         .child(this.button(t, "gd-refresh-review", null, "Read both branch tips again", "review-refresh", { label: "Refresh" }))
         .when(Boolean(r?.since), (e) => e.child(this.button(t, "gd-scope", null, "Switch the comparison range", "review-scope",
@@ -1297,8 +1297,8 @@ printf '\\n%s:END\\n' "$B"`;
                 .child(div().w(10).flex_none().text_size(11).text_color(markColor(t, file.mark)).child(file.mark))
                 .child(div().flex_none().max_w(122).truncate().text_color(viewed ? t.muted : t.foreground).child(base(file.path)))
                 .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(parent(file.path)))
-                .when(Boolean(talked?.get(file.path)), (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.accent).child(`💬${talked.get(file.path)}`)))
-                .when(nCount > 0, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.accent).child(`${this.pull ? "⚡" : "💬"}${nCount}`)))
+                .when(Boolean(talked?.get(file.path)), (e) => e.child(div().flex_none().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.accent).child(`💬${talked.get(file.path)}`)))
+                .when(nCount > 0, (e) => e.child(div().flex_none().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.accent).child(`${this.pull ? "⚡" : "💬"}${nCount}`)))
                 .child(this.counts(t, file)));
             }
           }
@@ -1329,7 +1329,7 @@ printf '\\n%s:END\\n' "$B"`;
 
   counts(t, file) {
     return h_flex().flex_none().gap(4).items_center().text_size(11)
-      .when(Boolean(file.binary), (e) => e.child(div().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child("BIN")))
+      .when(Boolean(file.binary), (e) => e.child(div().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("BIN")))
       .when(!file.binary && file.add > 0, (e) => e.child(div().text_color(t.ansi2).child(`+${file.add}`)))
       .when(!file.binary && file.del > 0, (e) => e.child(div().text_color(t.ansi1).child(`−${file.del}`)));
   }
@@ -1341,10 +1341,10 @@ printf '\\n%s:END\\n' "$B"`;
     const at = this.filePos(f), viewed = this.isViewed(f), dir = f.from ? `原名 ${f.from}` : parent(f.path);
     const narrow = this.narrow(), compact = this.width() < 490;
     const roomy = this.width() - (narrow ? 0 : LIST) >= 640; // else the file's name has no place left
-    return h_flex().flex_none().h(34).px(10).gap(7).items_center().border_b(1).border_color(t.border).bg(t.surface)
+    return h_flex().flex_none().h(36).px(12).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
       .child(div().flex_none().text_size(11).text_color(markColor(t, f.mark)).child(f.mark))
-      .child(h_flex().id("gd-current-file").flex_1().min_w(0).h(25).gap(5).items_center()
-        .when(narrow, (e) => e.px(4).rounded(5).cursor_pointer().hover((x) => x.bg(t.hover))
+      .child(h_flex().id("gd-current-file").flex_1().min_w(0).h(24).gap(6).items_center()
+        .when(narrow, (e) => e.px(4).rounded(6).cursor_pointer().hover((x) => x.bg(t.hover))
           .tooltip(`Choose a changed file (F) · ${f.path}`).on_click(() => this.pickFile()))
         .child(div().flex_none().max_w(narrow ? "85%" : "45%").truncate().font_medium().child(base(f.path)))
         .when(!narrow, (e) => e.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir)))
@@ -1394,7 +1394,7 @@ printf '\\n%s:END\\n' "$B"`;
     if (!ends && !found.length) {
       return h_flex().flex_none().children(styled.hardPieces.map((p) => div().flex_none().whitespace_nowrap()
         .when(Boolean(p.tone), (e) => e.text_color(t[toneColor[p.tone]]))
-        .when(p.marked, (e) => e.bg(strong).rounded(2)).child(p.hardText)));
+        .when(p.marked, (e) => e.bg(strong).rounded(4)).child(p.hardText)));
     }
     const hit = found.length && this.finding.rows?.[this.finding.hits[this.finding.at]];
     const here = hit && (hit === line || hit.left === line || hit.right === line);
@@ -1402,8 +1402,8 @@ printf '\\n%s:END\\n' "$B"`;
     const pieces = wrap.clipPieces(all, start, end);
     return h_flex().flex_none().children(pieces.map((p) => div().flex_none().whitespace_nowrap()
       .when(Boolean(p.tone), (e) => e.text_color(t[toneColor[p.tone]]))
-      .when(p.marked, (e) => e.bg(strong).rounded(2))
-      .when(Boolean(p.found), (e) => (here ? e.bg(t.ansi3).text_color(t.background) : e.bg(tints.found)).rounded(2)).child(hard(p.text))));
+      .when(p.marked, (e) => e.bg(strong).rounded(4))
+      .when(Boolean(p.found), (e) => (here ? e.bg(t.ansi3).text_color(t.background) : e.bg(tints.found)).rounded(4)).child(hard(p.text))));
   }
 
   gap(doc, row, t) {
@@ -1411,7 +1411,7 @@ printf '\\n%s:END\\n' "$B"`;
     const count = hide ? row.showing : Math.min(remaining, GAP_LINES);
     const words = `${count}${!hide && count < remaining ? ` of ${remaining}` : ""} unchanged line${count === 1 ? "" : "s"}`;
     const reading = !hide && this.gapBusy?.doc === doc && this.gapBusy.hunk === row.hunk;
-    return h_flex().w_full().h(ROW).flex_none().px(10).gap(5).items_center().bg(t.surface)
+    return h_flex().w_full().h(ROW).flex_none().px(12).gap(6).items_center().bg(t.surface)
       .font_family(".SystemUIFont").text_size(11).text_color(doc.oldBlob ? t.accent : t.dim)
       .when(Boolean(doc.oldBlob), (e) => e.cursor_pointer())
       .child(div().flex_none().child(hide ? "▴" : "▾"))
@@ -1421,9 +1421,9 @@ printf '\\n%s:END\\n' "$B"`;
   hunk(doc, row, t) {
     const action = doc.stage?.patches[row.hunk];
     const busy = this.hunkBusy?.doc === doc && this.hunkBusy.index === row.hunk;
-    return h_flex().w_full().h(ROW).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_color(t.border)
+    return h_flex().w_full().h(ROW).flex_none().px(12).gap(8).items_center().bg(t.raised).border_t(1).border_color(t.border)
       .text_size(11).when(Boolean(action && !this.hunkBusy), (e) => e.cursor_pointer())
-      .when(Boolean(action), (e) => e.child(div().flex_none().px(7).rounded(4).bg(t.surface).font_family(".SystemUIFont")
+      .when(Boolean(action), (e) => e.child(div().flex_none().px(8).rounded(4).bg(t.surface).font_family(".SystemUIFont")
         .text_color(busy ? t.muted : t.foreground).child(busy ? "Updating index…" : doc.stage.staged ? "Unstage hunk" : "Stage hunk")))
       .child(div().flex_none().text_color(t.dim).child(`@@ ${row.old} → ${row.next}`))
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(hard(row.note || "")));
@@ -1431,7 +1431,7 @@ printf '\\n%s:END\\n' "$B"`;
 
   talk(row, t) {
     const press = ["head", "foot", "apart", "draft"].includes(row.part);
-    return h_flex().w_full().h(ROW).flex_none().pl(14).pr(12).gap(8).items_center().overflow_hidden().bg(t.surface).border_l(3)
+    return h_flex().w_full().h(ROW).flex_none().pl(12).pr(12).gap(8).items_center().overflow_hidden().bg(t.surface).border_l(3)
       .border_color(row.part === "draft" ? t.blocked : row.resolved ? t.border : t.accent).cursor_pointer()
       .child(div().flex_none().max_w("96%").truncate().whitespace_nowrap().when(press || row.part === "who", (e) => e.text_size(Math.max(11, SIZE - 1)))
         .text_color(row.part === "foot" || row.part === "apart" ? t.accent : row.part === "body" ? t.foreground : t.muted).child(hard(row.say) || "\u00a0"))
@@ -1476,7 +1476,7 @@ printf '\\n%s:END\\n' "$B"`;
       const noted = !part && (side.kind === "+" || side.kind === "-") && this.hasLineNote(sideName, side.n);
       return el.when(Boolean(bg), (e) => e.bg(bg))
         .child(this.number(part ? null : side.n, t))
-        .when(noted, (e) => e.child(div().w(8).flex_none().text_size(9).text_color(t.accent).child("●")))
+        .when(noted, (e) => e.child(div().w(8).flex_none().text_size(10).text_color(t.accent).child("●")))
         .child(this.text(doc, side, t, part, cuts));
     };
     return h_flex().w_full().h(ROW).flex_none().child(half(row.left, ends?.[0], "old")).child(div().w(1).h_full().flex_none().bg(t.border)).child(half(row.right, ends?.[1], "new"));
@@ -1577,7 +1577,7 @@ printf '\\n%s:END\\n' "$B"`;
     return div().size_full().relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(SIZE)
       .child(side || this.wrap ? lines : v_flex().relative().size_full().child(v_flex().id("gd-x").size_full().overflow_x_scroll().child(div().w_full().min_w(width).h_full().child(lines))).child(scrollLane("gd-x", "horizontal")))
       .child(scrollLane("gd-rows"))
-      .when(doc.cut, (e) => e.child(div().absolute().bottom(8).right(16).px(8).py(3).rounded(6).bg(t.raised).text_size(11).text_color(t.muted).child(doc.cutBytes ? "Only the first 256 KB are shown" : `Only the first ${diff.MOST} lines are shown`)));
+      .when(doc.cut, (e) => e.child(div().absolute().bottom(8).right(16).px(8).py(2).rounded(6).bg(t.raised).text_size(11).text_color(t.muted).child(doc.cutBytes ? "Only the first 256 KB are shown" : `Only the first ${diff.MOST} lines are shown`)));
   }
 
   render(cx) {
@@ -1609,7 +1609,7 @@ printf '\\n%s:END\\n' "$B"`;
     this.readAgain(cx);
     this.talkMoved(cx);
     const t = theme(), table = this.table(t, cx);
-    return v_flex().id("git-diff").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(12.5)
+    return v_flex().id("git-diff").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;
@@ -1646,7 +1646,7 @@ printf '\\n%s:END\\n' "$B"`;
           .when(Boolean(this.finding), (e) => e.child(this.findBar(t)))
           .child(div().flex_1().min_h(0).relative()
             .child(table)
-            .when(Boolean(this.actionError), (e) => e.child(h_flex().id("gd-error-toast").absolute().bottom(12).left(12).right(12).px(10).py(6).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(t.ansi1).shadow_md()
+            .when(Boolean(this.actionError), (e) => e.child(h_flex().id("gd-error-toast").absolute().bottom(12).left(12).right(12).px(12).py(6).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(t.ansi1).shadow_md()
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
               .child(div().flex_1().min_w(0).text_size(11).text_color(t.ansi1).child(this.actionError))

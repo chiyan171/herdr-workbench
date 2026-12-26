@@ -50,20 +50,20 @@ export default class Naming {
     const title = this.make ? `New ${this.make} in “${ops.base(n.into || n.root || "")}”` : `Rename “${this.was}”`;
     const error = ops.nameError(this.text.trim());
     const ok = error === null;
-    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(12).items_center().rounded(8)
       .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
-      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(13).font_medium().cursor_pointer()
       .when(primary && !ok, (el) => el.opacity(0.5))
       .hover((s) => s.opacity(0.88)).on_click(action).child(text);
     return v_flex().id("naming").track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); } })
-      .w_full().min_h(0).p(18).bg(t.popover).text_color(t.foreground)
+      .w_full().min_h(0).p(16).bg(t.popover).text_color(t.foreground)
       .child(h_flex().items_center().gap(8).child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().child(title))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(formatShortcut("escape", window()?.platform === "macos"))))
-      .child(div().pt(16).pb(7).text_size(11.5).text_color(t.dim).child("Name"))
-      .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(error ? t.blocked : this.inputFocused ? t.accent : t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
-      .child(div().h(18).pt(5).text_size(11).text_color(t.blocked).child(error ?? ""))
-      .child(h_flex().pt(14).gap(8).justify_end()
+      .child(div().pt(16).pb(8).text_size(12).text_color(t.dim).child("Name"))
+      .child(Input.new(this.input).h(36).px(12).rounded(8).border_1().border_color(error ? t.blocked : this.inputFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
+      .child(div().h(20).pt(4).text_size(11).text_color(t.blocked).child(error ?? ""))
+      .child(h_flex().pt(12).gap(8).justify_end()
         .child(button("nm-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
         .child(button("nm-save", this.make ? "Create" : "Rename", true, () => this.submit())));
   }

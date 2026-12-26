@@ -73,15 +73,15 @@ export function prWatch(panel, ctx, it, repo, t, cx) {
     if (found.length === 1 && found[0].address !== watch?.agent.terminal) await give(found[0])();
     else if (me.id === id) me.found = found;
   };
-  const link = (key, label, fn) => div().id(`fg-w-${key}`).flex_none().px(5).rounded(4).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(act(fn)).child(label);
+  const link = (key, label, fn) => div().id(`fg-w-${key}`).flex_none().px(6).rounded(4).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(act(fn)).child(label);
   const on = Boolean(watch?.on), said = watch && (watch.error || watch.note || (!on && watch.why));
   const wrong = watch && (watch.error || watch.warned || (!on && it.state === "open"));
 
   return v_flex().gap(4).text_size(11)
     .child(h_flex().gap(6).items_center().flex_wrap()
-      .child(h_flex().id("fg-w-switch").h(23).px(8).gap(5).flex_none().items_center().rounded(5).bg(t.raised).cursor_pointer().text_color(on ? t.ansi2 : t.foreground).when(Boolean(me.busy), (e) => e.opacity(0.5)).hover((s) => s.bg(t.hover))
+      .child(h_flex().id("fg-w-switch").h(24).px(8).gap(6).flex_none().items_center().rounded(6).bg(t.raised).cursor_pointer().text_color(on ? t.ansi2 : t.foreground).when(Boolean(me.busy), (e) => e.opacity(0.5)).hover((s) => s.bg(t.hover))
         .tooltip(what(it.provider)).on_click(act(on ? () => scheduler("unwatch", id) : choose))
-        .child(div().w(6).h(6).rounded(3).bg(on ? t.ansi2 : t.dim))
+        .child(div().w(6).h(6).rounded(4).bg(on ? t.ansi2 : t.dim))
         .child(me.busy ? "请稍候…" : on ? `盯着这个 ${kind}: 开` : `盯着这个 ${kind}: 关`))
       .when(on, (e) => e
         .child(div().min_w(0).max_w(260).truncate().text_color(t.muted).child(`有事告诉 ${watch.agent.name}`))
@@ -90,9 +90,9 @@ export function prWatch(panel, ctx, it, repo, t, cx) {
         .child(div().flex_none().text_color(t.dim).child(`${clock(watch.lookedAt)} 看过`))
         .when(Boolean(watch.woke), (x) => x.child(div().min_w(0).truncate().text_color(t.dim).child(`${clock(watch.woke.at)} 告诉过它：${watch.woke.what}`)))))
     .when(Boolean(said), (e) => e.child(div().text_color(wrong ? t.ansi1 : t.muted).child(on ? said : `已停止盯它：${said}`)))
-    .when(Boolean(me.found), (e) => e.child(v_flex().gap(3).child(div().text_color(t.muted).child("有事告诉哪个 Agent？"))
-      .children((me.found ?? []).slice(0, 8).map((a, i) => h_flex().id(`fg-w-a-${i}`).h(26).px(8).gap(7).items_center().rounded(5).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(act(give(a)))
-        .child(div().flex_none().w(6).h(6).rounded(3).bg(a.blocked ? t.ansi1 : a.ready ? t.ansi2 : t.blocked))
+    .when(Boolean(me.found), (e) => e.child(v_flex().gap(4).child(div().text_color(t.muted).child("有事告诉哪个 Agent？"))
+      .children((me.found ?? []).slice(0, 8).map((a, i) => h_flex().id(`fg-w-a-${i}`).h(28).px(8).gap(8).items_center().rounded(6).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(act(give(a)))
+        .child(div().flex_none().w(6).h(6).rounded(4).bg(a.blocked ? t.ansi1 : a.ready ? t.ansi2 : t.blocked))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(a.title))
         .child(div().flex_none().max_w(170).truncate().text_color(t.muted).child(a.place + (a.address === watch?.agent.terminal ? "（现在是它）" : "")))))
       .child(link("no", "取消", async () => { me.found = null; }))));

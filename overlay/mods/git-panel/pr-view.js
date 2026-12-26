@@ -952,7 +952,7 @@ export class ForgeController {
     const kindLabel = (k) => k === "image" ? "图片" : k === "doc" ? "文档" : k === "html" ? "网页" : k === "text" ? "文本" : k === "media" ? "媒体" : "附件";
     const block = v_flex().w_full().min_w(0).gap(6);
     if (this.previewMode === "raw") {
-      block.child(div().text_size(11.5).text_color(t.foreground).child(text.slice(0, 8000)));
+      block.child(div().text_size(12).text_color(t.foreground).child(text.slice(0, 8000)));
     } else {
       block.child(div().w_full().min_w(0).text_size(12).text_color(t.foreground)
         .child(TextView.markdown(id, md).selectable(true)
@@ -969,13 +969,13 @@ export class ForgeController {
           if (loadingCount < 3) this.ensureAttachment(att, ctx, cx, { openAfter: false, fromRender: true });
         }
         if (st?.status === "ready" && st.relPath) {
-          imgWrap.child(v_flex().id(`${id}-img-${i}`).gap(3).p(4).rounded(6).bg(t.background).border_1().border_color(t.border).cursor_pointer()
+          imgWrap.child(v_flex().id(`${id}-img-${i}`).gap(4).p(4).rounded(6).bg(t.background).border_1().border_color(t.border).cursor_pointer()
             .hover((s) => s.border_color(t.accent))
             .on_click((_e, cx) => this.openLocalAttachment(att, st.localPath, cx))
             .child(image(st.relPath).max_h(220).max_w(420).rounded(4))
             .child(div().max_w(260).truncate().text_size(10).text_color(t.dim).child(att.name)));
         } else if (st?.status === "loading") {
-          imgWrap.child(div().px(8).py(6).rounded(5).bg(t.raised).text_size(10.5).text_color(t.dim).child(`加载图片 ${att.name}…`));
+          imgWrap.child(div().px(8).py(6).rounded(6).bg(t.raised).text_size(11).text_color(t.dim).child(`加载图片 ${att.name}…`));
         }
       }
       block.child(imgWrap);
@@ -985,14 +985,14 @@ export class ForgeController {
         .children(atts.map((att, idx) => {
           const st = this.attachState.get(att.url);
           const loading = st?.status === "loading";
-          return h_flex().id(`${id}-att-${idx}`).h(24).px(8).gap(6).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
-            .child(div().flex_none().px(4).rounded(3).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child(kindLabel(att.kind)))
+          return h_flex().id(`${id}-att-${idx}`).h(24).px(8).gap(6).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
+            .child(div().flex_none().px(4).rounded(4).bg(tint(t.accent, "22")).text_size(10).text_color(t.accent).child(kindLabel(att.kind)))
             .child(div().max_w(220).truncate().text_size(11).text_color(t.foreground).child(att.name))
-            .child(div().id(`${id}-att-pv-${idx}`).flex_none().px(5).h(18).flex().items_center().rounded(4).bg(t.raised).cursor_pointer().text_size(10.5).text_color(t.accent)
+            .child(div().id(`${id}-att-pv-${idx}`).flex_none().px(6).h(20).flex().items_center().rounded(4).bg(t.raised).cursor_pointer().text_size(11).text_color(t.accent)
               .hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => this.ensureAttachment(att, ctx, cx, { openAfter: true }))
               .child(loading ? "下载中…" : "预览"))
-            .child(div().id(`${id}-att-ext-${idx}`).flex_none().px(5).h(18).flex().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted)
+            .child(div().id(`${id}-att-ext-${idx}`).flex_none().px(6).h(20).flex().items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted)
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .on_click((_e, cx) => cx.open_url(att.url))
               .child("↗"));
@@ -1059,15 +1059,15 @@ export class ForgeController {
     const filtered = filterForgeItems(this.items, { role: this.role, query: this.query, me: this.me });
     const selItem = resolveSelectedItem(this.items, this.selectedKey, this.detail);
 
-    const pill = (id, label, on, fn, count = null) => h_flex().id(id).h(21).px(7).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10.5)
+    const pill = (id, label, on, fn, count = null) => h_flex().id(id).h(20).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { fn(cx); cx.notify(); })
       .child(label)
-      .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
+      .when(count !== null, (e) => e.child(div().text_size(10).text_color(t.dim).child(String(count))));
 
     const actBtn = (id, label, fn, { accent = false, danger = false, off = false, noNotify = false } = {}) =>
-      h_flex().id(id).h(23).px(8).flex_none().items_center().rounded(5).text_size(11)
+      h_flex().id(id).h(24).px(8).flex_none().items_center().rounded(6).text_size(11)
         .when(accent, (e) => e.bg(t.solid).text_color(t.solid_foreground).font_medium())
         .when(!accent && danger, (e) => e.bg(t.raised).text_color(t.ansi1))
         .when(!accent && !danger, (e) => e.bg(t.raised).text_color(t.foreground))
@@ -1085,9 +1085,9 @@ export class ForgeController {
       .min_w(0).min_h(0).overflow_hidden()
       // Toolbar: repo + refresh + create
       .child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_b(1).border_color(t.border)
-        .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(24).pl(6).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.searchInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-          .when(Boolean(this.query || this.searchInput.value()), (c) => c.child(div().id(`fg-${this.provider}-q-clr`).flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空搜索")
+          .when(Boolean(this.query || this.searchInput.value()), (c) => c.child(div().id(`fg-${this.provider}-q-clr`).flex_none().px(4).rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空搜索")
             .on_click((_e, cx) => { cx.stop_propagation(); this.searchInput.set_value(""); this.query = ""; this.scroll.scroll_to_item(0); this.searchInput.focus(); cx.notify(); }).child("✕"))))
         .child(actBtn(`fg-${this.provider}-new`, `+ ${kindName}`, () => this.openCreate(ctx), { accent: true }))
         .child(actBtn(`fg-${this.provider}-cfg`, "⚙ 配置", (cx) => this.openConfig(ctx, cx)))
@@ -1098,22 +1098,22 @@ export class ForgeController {
         const activeProf = this.account(ctx) ?? {};
         const profLabel = `${activeProf.name || activeProf.host || (isGl ? "未配置 GitLab" : "默认账号")}${activeProf.boundBy ? "（固定）" : ""}`;
         const profMeta = activeProf.username ? `@${activeProf.username}` : (activeProf.host || "");
-        return e.child(h_flex().flex_none().h(26).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(tint(t.raised, "38"))
-          .child(h_flex().id(`fg-${this.provider}-prof-pick`).flex_1().min_w(0).h(20).px(6).gap(4).items_center().rounded(5)
-            .bg(this.pickingProfile ? t.selected : t.background).border_1().border_color(this.pickingProfile ? t.accent : t.border).cursor_pointer().text_size(10.5)
+        return e.child(h_flex().flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(tint(t.raised, "38"))
+          .child(h_flex().id(`fg-${this.provider}-prof-pick`).flex_1().min_w(0).h(20).px(6).gap(4).items_center().rounded(6)
+            .bg(this.pickingProfile ? t.selected : t.background).border_1().border_color(this.pickingProfile ? t.accent : t.border).cursor_pointer().text_size(11)
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => {
               this.pickingProfile = !this.pickingProfile;
               if (this.pickingProfile) this.pickingRepo = false;
               cx.notify();
             })
-            .child(div().flex_none().w(6).h(6).rounded(3).bg(activeProf.token ? t.ansi2 : t.dim))
+            .child(div().flex_none().w(6).h(6).rounded(4).bg(activeProf.token ? t.ansi2 : t.dim))
             .child(div().flex_none().max_w(130).truncate().font_medium().text_color(t.foreground).child(profLabel))
             .when(Boolean(profMeta && profMeta !== profLabel), (c) => c.child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(profMeta)))
             .when(!profMeta || profMeta === profLabel, (c) => c.child(div().flex_1()))
-            .when(profiles.length > 1, (c) => c.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9).text_color(t.muted).child(`${profiles.length}`)))
-            .child(div().flex_none().text_size(9).text_color(t.dim).child(this.pickingProfile ? "▴" : "▾")))
-          .child(div().id(`fg-${this.provider}-prof-add`).flex_none().h(20).px(6).flex().items_center().rounded(5).bg(t.raised).text_size(10).text_color(t.muted).cursor_pointer()
+            .when(profiles.length > 1, (c) => c.child(div().flex_none().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(`${profiles.length}`)))
+            .child(div().flex_none().text_size(10).text_color(t.dim).child(this.pickingProfile ? "▴" : "▾")))
+          .child(div().id(`fg-${this.provider}-prof-add`).flex_none().h(20).px(6).flex().items_center().rounded(6).bg(t.raised).text_size(10).text_color(t.muted).cursor_pointer()
             .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("新增 Token 配置")
             .on_click((_e, cx) => { cx.stop_propagation(); this.openConfig(ctx, cx, { addNew: true }); }).child("+ Token")));
       })
@@ -1122,35 +1122,35 @@ export class ForgeController {
         return e.child(v_flex().flex_none().px(6).py(4).gap(2).border_b(1).border_color(t.border).bg(t.popover)
           .children(profiles.map((p) => {
             const isAct = p.id === this.cfg?.activeProfileId;
-            return h_flex().id(`fg-${this.provider}-pf-${p.id}`).h(28).px(8).gap(6).items_center().rounded(5).cursor_pointer()
+            return h_flex().id(`fg-${this.provider}-pf-${p.id}`).h(28).px(8).gap(6).items_center().rounded(6).cursor_pointer()
               .when(isAct, (s) => s.bg(t.selected))
               .when(!isAct, (s) => s.hover((h) => h.bg(t.hover)))
               .on_click((_e, cx) => this.switchProfile(ctx, p.id, cx))
-              .child(div().flex_none().w(12).text_size(10.5).text_color(t.accent).child(isAct ? "✓" : ""))
+              .child(div().flex_none().w(12).text_size(11).text_color(t.accent).child(isAct ? "✓" : ""))
               .child(v_flex().flex_1().min_w(0).gap(0)
                 .child(div().truncate().text_size(11).font_medium().text_color(t.foreground).child(p.name || p.host || "默认账号"))
-                .child(div().truncate().text_size(9.5).text_color(t.dim).child(`${p.host || "(未设域名)"}${p.username ? ` · @${p.username}` : ""}${p.token ? ` · ${maskForgeToken(p.token)}` : " · CLI登录态"}`)));
+                .child(div().truncate().text_size(10).text_color(t.dim).child(`${p.host || "(未设域名)"}${p.username ? ` · @${p.username}` : ""}${p.token ? ` · ${maskForgeToken(p.token)}` : " · CLI登录态"}`)));
           }))
           .children([bindRows(this, ctx, t)].filter(Boolean))
-          .child(h_flex().id(`fg-${this.provider}-pf-mgr`).h(24).px(8).mt(2).gap(6).items_center().rounded(5).border_t(1).border_color(t.border).cursor_pointer()
+          .child(h_flex().id(`fg-${this.provider}-pf-mgr`).h(24).px(8).mt(2).gap(6).items_center().rounded(6).border_t(1).border_color(t.border).cursor_pointer()
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.openConfig(ctx, cx, { addNew: true }))
-            .child(div().text_size(10.5).text_color(t.accent).child("+ 新增 / 管理多账号 Token…"))));
+            .child(div().text_size(11).text_color(t.accent).child("+ 新增 / 管理多账号 Token…"))));
       })
       .child(h_flex().flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(tint(t.raised, "55"))
-        .child(h_flex().id(`fg-${this.provider}-repo-pick`).flex_1().min_w(0).h(21).px(6).gap(4).items_center().rounded(5).bg(this.pickingRepo ? t.selected : t.background).border_1().border_color(this.pickingRepo ? t.accent : t.border).cursor_pointer().text_size(11).text_color(t.foreground)
+        .child(h_flex().id(`fg-${this.provider}-repo-pick`).flex_1().min_w(0).h(20).px(6).gap(4).items_center().rounded(6).bg(this.pickingRepo ? t.selected : t.background).border_1().border_color(this.pickingRepo ? t.accent : t.border).cursor_pointer().text_size(11).text_color(t.foreground)
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => {
             this.pickingRepo = !this.pickingRepo;
             if (this.pickingRepo) { this.pickingProfile = false; this.loadRepos(ctx, cx, { force: false }); }
             cx.notify();
           })
-          .child(div().flex_none().text_size(10.5).text_color(t.accent).child(target.mode === "all" ? "🌐" : "📁"))
+          .child(div().flex_none().text_size(11).text_color(t.accent).child(target.mode === "all" ? "🌐" : "📁"))
           .child(div().flex_1().min_w(0).truncate().child(target.mode === "current" ? (target.missingCurrent ? "当前: 未绑定远端" : `当前: ${target.label}`) : target.label))
-          .child(div().flex_none().text_size(9.5).text_color(t.dim).child(this.pickingRepo ? "▴" : "▾")))
+          .child(div().flex_none().text_size(10).text_color(t.dim).child(this.pickingRepo ? "▴" : "▾")))
         .child(pill(`fg-${this.provider}-rp-cur`, "当前", target.mode === "current", (cx) => this.selectRepoScope(ctx, "current", "", cx, { explicit: true })))
         .child(pill(`fg-${this.provider}-rp-all`, "全部", target.mode === "all", (cx) => this.selectRepoScope(ctx, "all", "", cx)))
-        .child(div().id(`fg-${this.provider}-rp-sync`).flex_none().h(21).px(6).flex().items_center().rounded(5).bg(t.raised).text_size(10.5).text_color(t.accent).cursor_pointer()
+        .child(div().id(`fg-${this.provider}-rp-sync`).flex_none().h(20).px(6).flex().items_center().rounded(6).bg(t.raised).text_size(11).text_color(t.accent).cursor_pointer()
           .hover((s) => s.bg(t.hover)).tooltip(repo ? "一键同步当前仓库到本地" : "选择仓库一键同步到本地")
           .on_click((_e, cx) => {
             cx.stop_propagation();
@@ -1191,30 +1191,30 @@ export class ForgeController {
           const filteredRepos = filterForgeRepos(this.repos, this.repoQuery);
           const rem = isGl ? ctx?.remotes?.gitlab : ctx?.remotes?.github;
           return v_flex().flex_1().w_full().min_h(0).overflow_hidden()
-            .child(h_flex().flex_none().h(30).px(8).gap(4).items_center().border_b(1).border_color(t.border)
-              .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+            .child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_b(1).border_color(t.border)
+              .child(h_flex().flex_1().min_w(0).h(24).pl(6).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
                 .child(Input.new(this.repoFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-                .when(Boolean(this.repoQuery || this.repoFilterInput.value()), (c) => c.child(div().id(`fg-${this.provider}-rq-clr`).flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空仓库搜索")
+                .when(Boolean(this.repoQuery || this.repoFilterInput.value()), (c) => c.child(div().id(`fg-${this.provider}-rq-clr`).flex_none().px(4).rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空仓库搜索")
                   .on_click((_e, cx) => { cx.stop_propagation(); this.repoFilterInput.set_value(""); this.repoQuery = ""; this.repoScroll.scroll_to_item(0); this.repoFilterInput.focus(); cx.notify(); }).child("✕"))))
               .child(pill(`fg-${this.provider}-rp-syncmode`, "⬇ 点击同步", Boolean(this.repoPickForSync), () => { this.repoPickForSync = !this.repoPickForSync; }))
               .child(actBtn(`fg-${this.provider}-rp-ref`, this.reposLoading ? "…" : "↻", (cx) => this.loadRepos(ctx, cx, { force: true })))
               .child(actBtn(`fg-${this.provider}-rp-close`, "✕", () => { this.pickingRepo = false; })))
-            .child(h_flex().id(`fg-${this.provider}-rp-pin-cur`).flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border).cursor_pointer()
+            .child(h_flex().id(`fg-${this.provider}-rp-pin-cur`).flex_none().h(28).px(12).gap(6).items_center().border_b(1).border_color(t.border).cursor_pointer()
               .when(target.mode === "current", (s) => s.bg(t.selected)).hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => this.selectRepoScope(ctx, "current", "", cx, { explicit: true }))
-              .child(div().flex_none().text_size(10.5).text_color(t.accent).child("★"))
-              .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(
+              .child(div().flex_none().text_size(11).text_color(t.accent).child("★"))
+              .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(
                 (rem?.spec || this.cfg?.repo)
                   ? `当前仓库 · ${shortRepoName(rem?.spec || this.cfg?.repo)}`
                   : `当前仓库 · 未检测到 ${isGl ? "GitLab" : "GitHub"} remote`
               )))
-            .child(h_flex().id(`fg-${this.provider}-rp-pin-all`).flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border).cursor_pointer()
+            .child(h_flex().id(`fg-${this.provider}-rp-pin-all`).flex_none().h(28).px(12).gap(6).items_center().border_b(1).border_color(t.border).cursor_pointer()
               .when(target.mode === "all", (s) => s.bg(t.selected)).hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => this.selectRepoScope(ctx, "all", "", cx))
-              .child(div().flex_none().text_size(10.5).text_color(t.accent).child("🌐"))
-              .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(`全部仓库（跨仓全部 ${kindName}）`)))
+              .child(div().flex_none().text_size(11).text_color(t.accent).child("🌐"))
+              .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(`全部仓库（跨仓全部 ${kindName}）`)))
             .child(filteredRepos.length === 0
-              ? div().flex_1().p(12).text_size(11.5).text_color(t.dim).child(this.reposLoading ? "正在加载我的仓库列表…" : "未找到匹配的仓库")
+              ? div().flex_1().p(12).text_size(12).text_color(t.dim).child(this.reposLoading ? "正在加载我的仓库列表…" : "未找到匹配的仓库")
               : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
                 .child(div().absolute().inset_0()
                   .child(v_virtual_list(`fg-rlist-${this.provider}`, filteredRepos.length, REPO_ROW_H, (i) => filteredRepos[i].key, (range) => {
@@ -1222,17 +1222,17 @@ export class ForgeController {
                     for (let i = range.start; i < Math.min(filteredRepos.length, range.end); i++) {
                       const r = filteredRepos[i];
                       const active = target.repo && r.spec === target.repo;
-                      out.push(v_flex().w_full().min_w(0).h(REPO_ROW_H).flex_none().px(10).py(5).gap(2).border_b(1).border_color(t.border).cursor_pointer()
+                      out.push(v_flex().w_full().min_w(0).h(REPO_ROW_H).flex_none().px(12).py(4).gap(2).border_b(1).border_color(t.border).cursor_pointer()
                         .when(active, (e) => e.bg(t.selected))
                         .when(!active, (e) => e.hover((s) => s.bg(t.hover)))
-                        .child(h_flex().w_full().min_w(0).gap(5).items_center()
-                          .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(r.fullName))
-                          .child(div().flex_none().text_size(9.5).text_color(t.dim).child(formatShortAge(r.updatedAt))))
                         .child(h_flex().w_full().min_w(0).gap(6).items_center()
-                          .child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9).text_color(t.muted).child(r.visibility))
+                          .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(r.fullName))
+                          .child(div().flex_none().text_size(10).text_color(t.dim).child(formatShortAge(r.updatedAt))))
+                        .child(h_flex().w_full().min_w(0).gap(6).items_center()
+                          .child(div().flex_none().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(r.visibility))
                           .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(r.defaultBranch))
-                          .when(r.archived, (e) => e.child(div().flex_none().text_size(9.5).text_color(t.blocked).child("已归档")))
-                          .when(Boolean(this.repoPickForSync), (e) => e.child(div().flex_none().px(5).rounded(4).bg(t.selected).text_size(9.5).text_color(t.accent).child("⬇ 同步")))));
+                          .when(r.archived, (e) => e.child(div().flex_none().text_size(10).text_color(t.blocked).child("已归档")))
+                          .when(Boolean(this.repoPickForSync), (e) => e.child(div().flex_none().px(6).rounded(4).bg(t.selected).text_size(10).text_color(t.accent).child("⬇ 同步")))));
                     }
                     return out;
                   }).track_scroll(this.repoScroll).size_full().on_item_click((key, cx) => {
@@ -1247,10 +1247,10 @@ export class ForgeController {
                     }
                   })))
                 .child(scrollLane(`fg-rlist-${this.provider}`)))
-            .child(h_flex().flex_none().px(8).py(5).gap(4).items_center().border_t(1).border_color(t.border).bg(tint(t.raised, "66"))
-              .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
+            .child(h_flex().flex_none().px(8).py(4).gap(4).items_center().border_t(1).border_color(t.border).bg(tint(t.raised, "66"))
+              .child(h_flex().flex_1().min_w(0).h(24).pl(6).pr(4).gap(4).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
                 .child(Input.new(this.repoInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-                .when(Boolean(this.repoInput.value()), (c) => c.child(div().id(`fg-${this.provider}-ri-clr`).flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空仓库路径")
+                .when(Boolean(this.repoInput.value()), (c) => c.child(div().id(`fg-${this.provider}-ri-clr`).flex_none().px(4).rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空仓库路径")
                   .on_click((_e, cx) => { cx.stop_propagation(); this.repoInput.set_value(""); this.repoInput.focus(); cx.notify(); }).child("✕"))))
               .child(actBtn(`fg-${this.provider}-go`, "加载", (cx) => {
                 const val = this.repoInput.value().trim();
@@ -1258,9 +1258,9 @@ export class ForgeController {
               })));
         })()
         : target.missingCurrent
-        ? v_flex().flex_1().p(14).gap(8)
+        ? v_flex().flex_1().p(16).gap(8)
           .child(div().text_size(12).font_semibold().text_color(t.foreground).child(`当前仓库未关联 ${isGl ? "GitLab" : "GitHub"}`))
-          .child(div().text_size(11.5).text_color(t.muted).child(`当前目录 (${String(ctx?.root ?? "").split("/").filter(Boolean).pop() || "workspace"}) 未检测到 ${isGl ? "GitLab" : "GitHub"} remote，可直接选择仓库、绑定默认仓库，或切回全部仓库。`))
+          .child(div().text_size(12).text_color(t.muted).child(`当前目录 (${String(ctx?.root ?? "").split("/").filter(Boolean).pop() || "workspace"}) 未检测到 ${isGl ? "GitLab" : "GitHub"} remote，可直接选择仓库、绑定默认仓库，或切回全部仓库。`))
           .child(h_flex().gap(6).flex_wrap()
             .child(actBtn(`fg-${this.provider}-miss-pick`, "选择仓库…", (cx) => { this.pickingRepo = true; this.loadRepos(ctx, cx, { force: false }); cx.notify(); }, { accent: true }))
             .child(actBtn(`fg-${this.provider}-miss-all`, "查看全部仓库", (cx) => this.selectRepoScope(ctx, "all", "", cx)))
@@ -1268,12 +1268,12 @@ export class ForgeController {
         : this.error
         ? v_flex().flex_1().p(12).gap(8)
           .child(div().text_size(12).font_semibold().text_color(t.ansi1).child(`${isGl ? "GitLab" : "GitHub"} 连接/读取异常`))
-          .child(div().text_size(11.5).text_color(t.muted).child(this.error.message))
+          .child(div().text_size(12).text_color(t.muted).child(this.error.message))
           .child(h_flex().gap(6)
             .child(actBtn(`fg-${this.provider}-retry`, "↻ 重试", (cx) => this.load(ctx, cx, { force: true }), { accent: true }))
             .child(actBtn(`fg-${this.provider}-err-cfg`, "⚙ 打开配置", (cx) => this.openConfig(ctx, cx))))
         : filtered.length === 0
-          ? div().flex_1().p(14).text_size(12).text_color(t.dim).child(this.loading ? `正在加载 ${kindName} 列表…` : `当前筛选下没有 ${kindName}`)
+          ? div().flex_1().p(16).text_size(12).text_color(t.dim).child(this.loading ? `正在加载 ${kindName} 列表…` : `当前筛选下没有 ${kindName}`)
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
             .child(div().absolute().inset_0()
               .child(v_virtual_list(`fg-vlist-${this.provider}`, filtered.length, ROW_H, (i) => filtered[i].key, (range) => {
@@ -1281,21 +1281,21 @@ export class ForgeController {
                 for (let i = range.start; i < Math.min(filtered.length, range.end); i++) {
                   const it = filtered[i], sel = it.key === this.selectedKey && !this.creating;
                   const repoTag = target.isCrossRepo && it.repo ? shortRepoName(it.repo) : "";
-                  out.push(v_flex().w_full().min_w(0).h(ROW_H).flex_none().px(10).py(7).gap(3).border_b(1).border_color(t.border).cursor_pointer()
+                  out.push(v_flex().w_full().min_w(0).h(ROW_H).flex_none().px(12).py(8).gap(4).border_b(1).border_color(t.border).cursor_pointer()
                     .when(sel, (e) => e.bg(t.selected))
                     .when(!sel, (e) => e.hover((s) => s.bg(t.hover)))
-                    .child(h_flex().w_full().min_w(0).gap(5).items_center()
+                    .child(h_flex().w_full().min_w(0).gap(6).items_center()
                       .when(Boolean(it.ciState), (e) => e.child(ciDot(it.ciState)))
                       .child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(it.refLabel))
-                      .when(it.draft, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child("Draft")))
+                      .when(it.draft, (e) => e.child(div().flex_none().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("Draft")))
                       .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(it.title))
                       .child(div().flex_none().text_size(10).text_color(t.dim).child(formatShortAge(it.updatedAt))))
                     .child(h_flex().w_full().min_w(0).gap(6).items_center()
-                      .when(Boolean(repoTag), (e) => e.child(div().flex_none().max_w(120).truncate().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.muted).child(repoTag)))
-                      .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(`${it.author} · ${it.sourceBranch} → ${it.targetBranch}`))
-                      .when(it.hasConflicts, (e) => e.child(div().flex_none().text_size(9.5).text_color(t.ansi1).child("冲突")))
-                      .when(it.reviewState === "approved", (e) => e.child(div().flex_none().text_size(9.5).text_color(t.ansi2).child("✓ 已批准")))
-                      .when(it.reviewState === "changes_requested", (e) => e.child(div().flex_none().text_size(9.5).text_color(t.ansi1).child("需修改")))
+                      .when(Boolean(repoTag), (e) => e.child(div().flex_none().max_w(120).truncate().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(repoTag)))
+                      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(`${it.author} · ${it.sourceBranch} → ${it.targetBranch}`))
+                      .when(it.hasConflicts, (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi1).child("冲突")))
+                      .when(it.reviewState === "approved", (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi2).child("✓ 已批准")))
+                      .when(it.reviewState === "changes_requested", (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi1).child("需修改")))
                       .when(it.commentsCount > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`💬${it.commentsCount}`)))));
                 }
                 return out;
@@ -1315,9 +1315,9 @@ export class ForgeController {
           .when(Boolean(trailing), (e) => e.child(trailing)));
       const profiles = Array.isArray(this.cfgProfiles) ? this.cfgProfiles : [];
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
-        .child(v_flex().id(`fg-cfg-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
+        .child(v_flex().id(`fg-cfg-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(16).gap(8)
           .child(h_flex().flex_none().gap(8).items_center().flex_wrap()
-            .child(div().font_semibold().text_size(13.5).child(`${isGl ? "GitLab" : "GitHub"} 多账号 Token 与偏好配置`))
+            .child(div().font_semibold().text_size(13).child(`${isGl ? "GitLab" : "GitHub"} 多账号 Token 与偏好配置`))
             .child(div().flex_1())
             .child(div().when(this.importSources && !this.importSources.cli?.available, (e) => e.opacity(0.48))
               .child(actBtn(`fg-cfg-imp-cli-${this.provider}`, `⚡ 从 ${isGl ? "glab" : "gh"} CLI 导入`, (cx) => this.importLocalConfig(cx, "cli"))
@@ -1335,22 +1335,22 @@ export class ForgeController {
             .child(actBtn(`fg-cfg-cancel-${this.provider}`, "取消", () => { this.configuring = false; }))
             .child(actBtn(`fg-cfg-save-${this.provider}`, "保存并激活", (cx) => this.saveConfig(ctx, cx), { accent: true, noNotify: true })))
           // Multi-profile strip
-          .child(v_flex().flex_none().gap(5).p(8).rounded(8).bg(tint(t.raised, "66")).border_1().border_color(t.border)
+          .child(v_flex().flex_none().gap(6).p(8).rounded(8).bg(tint(t.raised, "66")).border_1().border_color(t.border)
             .child(h_flex().gap(6).items_center()
               .child(div().text_size(11).font_medium().text_color(t.foreground).child(`账号配置列表 (${profiles.length})`))
               .child(div().flex_1())
               .child(actBtn(`fg-cfg-add-prof-${this.provider}`, "+ 新增账号/Token", (cx) => this.addNewProfileDraft(cx)))
               .when(profiles.length > 1, (e) => e.child(actBtn(`fg-cfg-del-prof-${this.provider}`, "删除当前", (cx) => this.deleteEditingProfile(ctx, cx), { danger: true }))))
-            .child(h_flex().gap(5).flex_wrap()
+            .child(h_flex().gap(6).flex_wrap()
               .children(profiles.map((p) => {
                 const editing = p.id === this.cfgEditingId;
                 const active = p.id === this.cfg?.activeProfileId;
-                return h_flex().id(`fg-cfg-tab-${p.id}`).h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11)
+                return h_flex().id(`fg-cfg-tab-${p.id}`).h(24).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11)
                   .border_1().border_color(editing ? t.accent : t.border)
                   .bg(editing ? t.selected : t.background)
                   .hover((s) => s.bg(editing ? t.selected : t.hover))
                   .on_click((_e, cx) => this.selectEditingProfile(p.id, cx))
-                  .when(active, (c) => c.child(div().w(6).h(6).rounded(3).bg(t.ansi2)))
+                  .when(active, (c) => c.child(div().w(6).h(6).rounded(4).bg(t.ansi2)))
                   .child(div().font_medium().text_color(t.foreground).child(p.name || p.host || "默认账号"))
                   .when(Boolean(p.host && p.host !== p.name), (c) => c.child(div().text_size(10).text_color(t.dim).child(p.host)));
               }))))
@@ -1359,7 +1359,7 @@ export class ForgeController {
           .child(cfgField(
             isGl ? "个人访问令牌 GITLAB_TOKEN（只存在本机；在 SSH 机器上检出时，会临时交给那台机器用一次）" : "个人访问令牌 GH_TOKEN（只存在本机；在 SSH 机器上检出时，会临时交给那台机器用一次）",
             this.cfgToken,
-            div().id(`fg-cfg-tok-vis-${this.provider}`).flex_none().px(5).py(2).rounded(4).text_size(10.5).text_color(t.muted).cursor_pointer()
+            div().id(`fg-cfg-tok-vis-${this.provider}`).flex_none().px(6).py(2).rounded(4).text_size(11).text_color(t.muted).cursor_pointer()
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .on_click((_e, cx) => {
                 cx.stop_propagation();
@@ -1373,7 +1373,7 @@ export class ForgeController {
           .child(cfgField(
             "默认本地同步根目录（一键同步仓库时的默认父文件夹）",
             this.cfgSyncDir,
-            div().id(`fg-cfg-syncdir-pick-${this.provider}`).flex_none().px(6).py(2).rounded(4).bg(t.background).border_1().border_color(t.border).text_size(10.5).text_color(t.foreground).cursor_pointer()
+            div().id(`fg-cfg-syncdir-pick-${this.provider}`).flex_none().px(6).py(2).rounded(4).bg(t.background).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer()
               .hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => { cx.stop_propagation(); this.pickConfigSyncDir(cx); }).child("📁 浏览…")
           ))
@@ -1391,11 +1391,11 @@ export class ForgeController {
                 .child(pill(`fg-cfg-mm-s`, "Squash", this.cfgMerge === "squash", () => { this.cfgMerge = "squash"; }))
                 .child(pill(`fg-cfg-mm-r`, "Rebase", this.cfgMerge === "rebase", () => { this.cfgMerge = "rebase"; }))))))
         .child(scrollLane(`fg-cfg-${this.provider}`))
-        .when(Boolean(this.testResult), (e) => e.child(h_flex().id(`fg-cfg-tr-${this.provider}`).absolute().bottom(12).left(14).right(14).px(10).py(7).gap(8).items_center().rounded(8).bg(t.popover).border_1()
+        .when(Boolean(this.testResult), (e) => e.child(h_flex().id(`fg-cfg-tr-${this.provider}`).absolute().bottom(12).left(14).right(14).px(12).py(8).gap(8).items_center().rounded(8).bg(t.popover).border_1()
           .border_color(this.testResult.ok === true ? tint(t.ansi2, "66") : this.testResult.ok === false ? tint(t.ansi1, "66") : t.border).shadow_md()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-          .child(div().flex_1().min_w(0).text_size(11.5)
+          .child(div().flex_1().min_w(0).text_size(12)
             .text_color(this.testResult.ok === true ? t.ansi2 : this.testResult.ok === false ? t.ansi1 : t.muted)
             .child(this.testResult.detail))
           .child(div().id(`fg-cfg-tr-x-${this.provider}`).px(4).cursor_pointer().text_size(11).text_color(t.dim)
@@ -1412,31 +1412,31 @@ export class ForgeController {
       ].filter(Boolean))).slice(0, 5);
       const modeCard = (id, modeVal, title, desc) => {
         const on = this.syncMode === modeVal;
-        return v_flex().id(id).flex_1().min_w(160).p(10).gap(3).rounded(8).cursor_pointer()
+        return v_flex().id(id).flex_1().min_w(160).p(12).gap(4).rounded(8).cursor_pointer()
           .border_1().border_color(on ? t.accent : t.border)
           .bg(on ? tint(t.accent, "16") : t.raised)
           .hover((s) => s.bg(on ? tint(t.accent, "20") : t.hover))
           .on_click((_e, cx) => { this.syncMode = modeVal; cx.notify(); })
           .child(h_flex().gap(6).items_center()
-            .child(div().w(10).h(10).rounded(5).border_1().border_color(on ? t.accent : t.dim).when(on, (c) => c.bg(t.accent)))
+            .child(div().w(10).h(10).rounded(6).border_1().border_color(on ? t.accent : t.dim).when(on, (c) => c.bg(t.accent)))
             .child(div().text_size(12).font_semibold().text_color(t.foreground).child(title)))
-          .child(div().text_size(10.5).text_color(t.muted).child(desc));
+          .child(div().text_size(11).text_color(t.muted).child(desc));
       };
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
-        .child(v_flex().id(`fg-sync-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(12)
+        .child(v_flex().id(`fg-sync-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(16).gap(12)
           .child(h_flex().flex_none().gap(8).items_center()
             .child(v_flex().flex_1().min_w(0).gap(2)
-              .child(div().font_semibold().text_size(13.5).text_color(t.foreground).child(`⬇ 一键同步仓库到本地`))
+              .child(div().font_semibold().text_size(13).text_color(t.foreground).child(`⬇ 一键同步仓库到本地`))
               .child(div().truncate().text_size(11).text_color(t.muted).child(`${sr.fullName || sr.spec} · ${cloneUrlPreview}`)))
             .child(actBtn(`fg-sync-close-${this.provider}`, "✕ 返回", () => { this.syncingRepo = null; this.syncResult = null; })))
           // Sync mode cards
-          .child(v_flex().flex_none().gap(5)
+          .child(v_flex().flex_none().gap(6)
             .child(div().text_size(11).font_medium().text_color(t.muted).child("同步模式"))
             .child(h_flex().gap(8).flex_wrap()
               .child(modeCard(`fg-sync-m-def-${this.provider}`, "default", "⚡ 默认同步（当前 / 默认分支）", `仅同步指定分支（默认 ${sr.defaultBranch || "master"}），体积最小、速度最快`))
               .child(modeCard(`fg-sync-m-full-${this.provider}`, "full", "🌿 全量同步（所有远程分支）", "1 个本地仓库，自动为全部远程分支建同名本地分支，同步完直接切分支"))))
           // Branch picker (for default mode) + Protocol
-          .child(h_flex().flex_none().gap(10).flex_wrap().items_end()
+          .child(h_flex().flex_none().gap(8).flex_wrap().items_end()
             .when(this.syncMode === "default", (e) => e.child(v_flex().flex_1().min_w(180).gap(4)
               .child(h_flex().gap(6).items_center()
                 .child(div().text_size(11).text_color(t.muted).child("目标分支"))
@@ -1450,7 +1450,7 @@ export class ForgeController {
                 .child(pill(`fg-sync-p-https`, "HTTPS (Token)", this.syncProtocol === "https", () => { this.syncProtocol = "https"; }))
                 .child(pill(`fg-sync-p-ssh`, "SSH", this.syncProtocol === "ssh", () => { this.syncProtocol = "ssh"; })))))
           // Local parent directory + native folder chooser + history chips
-          .child(v_flex().flex_none().gap(5)
+          .child(v_flex().flex_none().gap(6)
             .child(div().text_size(11).text_color(t.muted).child("本地存放目录（父文件夹）"))
             .child(h_flex().gap(6).items_center()
               .child(h_flex().flex_1().min_w(0).h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
@@ -1468,11 +1468,11 @@ export class ForgeController {
             .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
               .child(Input.new(this.syncFolderInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))))
           // Live target path inspection banner
-          .when(Boolean(insp), (e) => e.child(v_flex().flex_none().p(9).gap(3).rounded(7)
+          .when(Boolean(insp), (e) => e.child(v_flex().flex_none().p(8).gap(4).rounded(8)
             .bg(isConflict ? tint(t.ansi1, "14") : isExistingGit ? tint(t.accent, "12") : tint(t.ansi2, "12"))
             .border_1().border_color(isConflict ? tint(t.ansi1, "55") : isExistingGit ? tint(t.accent, "44") : tint(t.ansi2, "44"))
             .child(div().text_size(11).font_medium().text_color(isConflict ? t.ansi1 : isExistingGit ? t.accent : t.ansi2).child(insp.message || ""))
-            .when(Boolean(insp.targetDir), (c) => c.child(div().truncate().text_size(10.5).text_color(t.muted).child(`目标路径: ${insp.targetDir}`)))))
+            .when(Boolean(insp.targetDir), (c) => c.child(div().truncate().text_size(11).text_color(t.muted).child(`目标路径: ${insp.targetDir}`)))))
           // Action button
           .child(h_flex().flex_none().gap(8).items_center()
             .child(actBtn(
@@ -1488,7 +1488,7 @@ export class ForgeController {
           // Sync result card
           .when(Boolean(this.syncResult), (e) => {
             const res = this.syncResult;
-            return v_flex().flex_none().p(11).gap(8).rounded(8)
+            return v_flex().flex_none().p(12).gap(8).rounded(8)
               .bg(res.ok ? tint(t.ansi2, "12") : tint(t.ansi1, "12"))
               .border_1().border_color(res.ok ? tint(t.ansi2, "55") : tint(t.ansi1, "55"))
               .child(div().text_size(12).font_semibold().text_color(res.ok ? t.ansi2 : t.ansi1)
@@ -1500,9 +1500,9 @@ export class ForgeController {
                 .child(div().text_size(11).text_color(t.foreground).child(
                   `本地路径: ${res.targetDir} · 当前分支: ${res.currentBranch || "-"} · 本地分支数: ${res.localBranchCount ?? 1}`
                 ))
-                .when((res.createdBranches?.length || 0) > 0, (x) => x.child(div().text_size(10.5).text_color(t.muted).child(`新建本地分支 (${res.createdBranches.length}): ${res.createdBranches.slice(0, 8).join(", ")}${res.createdBranches.length > 8 ? " …" : ""}`)))
-                .when((res.updatedBranches?.length || 0) > 0, (x) => x.child(div().text_size(10.5).text_color(t.muted).child(`快进更新 (${res.updatedBranches.length}): ${res.updatedBranches.slice(0, 8).join(", ")}`)))
-                .when((res.skippedBranches?.length || 0) > 0, (x) => x.child(div().text_size(10.5).text_color(t.blocked).child(`安全跳过 (${res.skippedBranches.length}，保护本地未提交/分叉): ${res.skippedBranches.slice(0, 5).map((s) => `${s.branch}(${s.reason})`).join(", ")}`)))
+                .when((res.createdBranches?.length || 0) > 0, (x) => x.child(div().text_size(11).text_color(t.muted).child(`新建本地分支 (${res.createdBranches.length}): ${res.createdBranches.slice(0, 8).join(", ")}${res.createdBranches.length > 8 ? " …" : ""}`)))
+                .when((res.updatedBranches?.length || 0) > 0, (x) => x.child(div().text_size(11).text_color(t.muted).child(`快进更新 (${res.updatedBranches.length}): ${res.updatedBranches.slice(0, 8).join(", ")}`)))
+                .when((res.skippedBranches?.length || 0) > 0, (x) => x.child(div().text_size(11).text_color(t.blocked).child(`安全跳过 (${res.skippedBranches.length}，保护本地未提交/分叉): ${res.skippedBranches.slice(0, 5).map((s) => `${s.branch}(${s.reason})`).join(", ")}`)))
                 .child(h_flex().gap(6).flex_wrap()
                   .child(actBtn(`fg-sync-open-sp-${this.provider}`, "🚀 在 Herdr 打开为 Space", () => {
                     run("space.new", { folder: res.targetDir, focus: true });
@@ -1519,7 +1519,7 @@ export class ForgeController {
     } else if (this.creating) {
       this.form.show(ctx, this.account(ctx)?.defaultBase || "");
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
-        .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14)
+        .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(16)
           .child(this.form.render(t, this, ctx, cx, { pill, actBtn })))
         .child(scrollLane(`fg-create-${this.provider}`))
         .when(Boolean(this.form.step), (e) => e.child(this.form.lastStep(t, this, ctx, { actBtn })));
@@ -1539,9 +1539,9 @@ export class ForgeController {
       const reviewRemote = itemRepo ? resolveVerifiedRemoteEntry(ctx?.remotes, this.provider, itemRepo, { direction: "fetch" }) : null;
       const itemCtx = { provider: this.provider, host: (this.cfg && accountOf(this.cfg, this.provider, itemRepo).host) || (isGl ? "" : "github.com"), repo: itemRepo, webUrl: it.url };
       const bodyScroll = div().flex_1().w_full().min_h(0).relative().overflow_hidden()
-        .child(v_flex().id(`fg-det-${this.provider}`).absolute().inset_0().overflow_y_scroll().track_scroll(this.detailScroll).p(12).gap(10)
+        .child(v_flex().id(`fg-det-${this.provider}`).absolute().inset_0().overflow_y_scroll().track_scroll(this.detailScroll).p(12).gap(8)
           .when(this.subTab === "overview", (e) => e
-            .child(v_flex().flex_none().p(10).gap(6).rounded(7).bg(tint(t.raised, "66")).border_1().border_color(t.border)
+            .child(v_flex().flex_none().p(12).gap(6).rounded(8).bg(tint(t.raised, "66")).border_1().border_color(t.border)
               .child(h_flex().gap(6).items_center()
                 .child(div().flex_1().text_size(11).font_semibold().text_color(t.muted).child("描述"))
                 .child(pill(`fg-pv-md-${it.key}`, "预览", this.previewMode === "preview", () => { this.previewMode = "preview"; }))
@@ -1553,7 +1553,7 @@ export class ForgeController {
                 v_flex().id(`fg-cm-${idx}`).flex_none().p(8).gap(4).rounded(6).bg(t.raised).border_1().border_color(t.border)
                   .child(h_flex().gap(6).items_center()
                     .child(div().text_size(11).font_semibold().text_color(t.foreground).child(`@${cm.author}`))
-                    .when(Boolean(cm.reviewState), (x) => x.child(div().px(4).rounded(3).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child(cm.reviewState)))
+                    .when(Boolean(cm.reviewState), (x) => x.child(div().px(4).rounded(4).bg(tint(t.accent, "22")).text_size(10).text_color(t.accent).child(cm.reviewState)))
                     .child(div().text_size(10).text_color(t.dim).child(formatShortAge(cm.createdAt))))
                   .child(this.renderRichBlock(t, `fg-cm-md-${it.key}-${idx}`, cm.body, itemCtx, ctx, cx))))
               .when((it.discussions?.length ?? 0) > this.commentsLimit, (x) => x.child(actBtn(
@@ -1589,7 +1589,7 @@ export class ForgeController {
                 }, { danger: true }))))))
           .when(this.subTab === "files", (e) => e
             .child(h_flex().flex_none().gap(8).items_center()
-              .child(div().text_size(11.5).text_color(t.muted).child(`变更文件 (${it.files?.length && it.files.length < fileCount ? `已显示 ${it.files.length} / 共 ${fileCount}` : fileCount})`))
+              .child(div().text_size(12).text_color(t.muted).child(`变更文件 (${it.files?.length && it.files.length < fileCount ? `已显示 ${it.files.length} / 共 ${fileCount}` : fileCount})`))
               .child(actBtn(`fg-review-${it.key}`, "逐行评审", () => {
                 const remote = reviewRemote.url, opened = ctx.openDiff?.({ kind: "pr", provider: this.provider, repo: itemRepo, number: it.number, title: it.title, remote });
                 if (!opened) notify({ title: "没有打开", body: "请先点一个终端，差异会开在它旁边", level: "warning" });
@@ -1604,33 +1604,33 @@ export class ForgeController {
             .when(!reviewRemote, (x) => x.child(div().flex_none().text_size(11).text_color(t.muted)
               .child(`当前文件夹不是 ${itemRepo ? shortRepoName(itemRepo) : "这个仓库"} 的克隆，不能逐行评审，只能看 Patch。请打开它的本地仓库，或在列表里同步一份。`)))
             .children((it.files ?? []).map((f, idx) =>
-              h_flex().id(`fg-fl-${idx}`).flex_none().h(24).px(8).gap(8).items_center().rounded(5).bg(tint(t.raised, "44"))
+              h_flex().id(`fg-fl-${idx}`).flex_none().h(24).px(8).gap(8).items_center().rounded(6).bg(tint(t.raised, "44"))
                 .child(div().flex_none().w(14).text_size(11).font_semibold().text_color(f.mark === "A" ? t.ansi2 : f.mark === "D" ? t.ansi1 : t.blocked).child(f.mark))
-                .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(f.path))
-                .when(f.add > 0, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
-                .when(f.del > 0, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)))))
+                .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(f.path))
+                .when(f.add > 0, (x) => x.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.add}`)))
+                .when(f.del > 0, (x) => x.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`-${f.del}`)))))
             .when(Boolean(this.diffPreview), (x) => x
               .when(this.diffPreview.length > DIFF_SHOWN, (y) => y.child(cutNote()))
               .child(div().flex_none().p(8).rounded(6).bg(t.raised).text_size(11).text_color(t.foreground).child(this.diffPreview.slice(0, DIFF_SHOWN)))
               .when(this.diffPreview.length > DIFF_SHOWN, (y) => y.child(cutNote()))))
           .when(this.subTab === "ci", (e) => e
-            .child(h_flex().flex_none().gap(8).items_center().child(div().flex_1().text_size(11.5).text_color(t.muted).child(`CI / Pipeline 检查 (${it.checks?.length ?? 0})`))
+            .child(h_flex().flex_none().gap(8).items_center().child(div().flex_1().text_size(12).text_color(t.muted).child(`CI / Pipeline 检查 (${it.checks?.length ?? 0})`))
               .when(it.ciState === "fail", (x) => x.child(actBtn(`fg-rr-${it.key}`, "重跑失败的检查", (cx) => this.landing.rerun(this, ctx, it, itemRepo, cx)))))
             .children((it.checks ?? []).length === 0
               ? [div().flex_none().text_size(12).text_color(t.dim).child("暂无 CI 检查记录")]
               : (it.checks ?? []).map((c, idx) =>
-                h_flex().id(`fg-ci-${idx}`).flex_none().h(28).px(8).gap(8).items_center().rounded(5).bg(t.raised)
+                h_flex().id(`fg-ci-${idx}`).flex_none().h(28).px(8).gap(8).items_center().rounded(6).bg(t.raised)
                   .child(ciDot(c.state) || div().w(7).h(7).rounded(4).bg(t.dim))
-                  .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(c.name))
-                  .child(div().flex_none().text_size(10.5).text_color(c.state === "fail" ? t.ansi1 : c.state === "pass" ? t.ansi2 : t.muted).child(c.state))
+                  .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(c.name))
+                  .child(div().flex_none().text_size(11).text_color(c.state === "fail" ? t.ansi1 : c.state === "pass" ? t.ansi2 : t.muted).child(c.state))
                   .when(Boolean(c.url), (x) => x.child(actBtn(`fg-ci-open-${idx}`, "打开", (cx2) => cx2.open_url(c.url)))))))
           .when(this.subTab === "commits", (e) => e
             .children((it.commits ?? []).length === 0
               ? [div().flex_none().text_size(12).text_color(t.dim).child("暂无提交记录")]
               : (it.commits ?? []).map((c, idx) =>
-                h_flex().id(`fg-cmt-${idx}`).flex_none().h(26).px(8).gap(8).items_center().rounded(5).bg(tint(t.raised, "44"))
-                  .child(div().flex_none().text_size(10.5).text_color(t.accent).child(String(c.sha).slice(0, 7)))
-                  .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(c.subject))
+                h_flex().id(`fg-cmt-${idx}`).flex_none().h(28).px(8).gap(8).items_center().rounded(6).bg(tint(t.raised, "44"))
+                  .child(div().flex_none().text_size(11).text_color(t.accent).child(String(c.sha).slice(0, 7)))
+                  .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(c.subject))
                   .child(div().flex_none().text_size(10).text_color(t.dim).child(c.author))))))
         .child(scrollLane(`fg-det-${this.provider}`));
 
@@ -1641,8 +1641,8 @@ export class ForgeController {
             .when(!isWide, (e) => e.child(actBtn(`fg-back-${it.key}`, "← 列表", () => { this.selectedKey = null; })))
             .child(div().flex_none().font_semibold().text_size(13).text_color(t.accent).child(it.refLabel))
             .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(13).child(it.title))
-            .when(Boolean(itemRepo), (e) => e.child(div().flex_none().max_w(180).truncate().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(shortRepoName(itemRepo))))
-            .when(this.detailLoading, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("同步中…"))))
+            .when(Boolean(itemRepo), (e) => e.child(div().flex_none().max_w(180).truncate().px(6).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(shortRepoName(itemRepo))))
+            .when(this.detailLoading, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("同步中…"))))
           .child(div().text_size(11).text_color(t.muted).child(`${it.author} · ${it.sourceBranch} → ${it.targetBranch} · 状态: ${it.state}${it.draft ? " (Draft)" : ""}${it.hasConflicts ? " · 存在冲突" : ""}`))
           .children([this.landing.line(t, this, ctx, it, itemRepo, { actBtn })].filter(Boolean))
           // Action toolbar
@@ -1700,7 +1700,7 @@ export class ForgeController {
             .when(it.ciState === "fail", (e) => e.child(actBtn(`fg-ag-ci-${it.key}`, "🤖 交 Agent 修 CI", (cx) => this.sendToAgent(ctx, it, itemRepo, "fix-ci", cx), { danger: true, noNotify: true }))))
           .child(prWatch(this, ctx, it, itemRepo, t, cx)))
         // Sub-tabs bar
-        .child(h_flex().flex_none().px(10).py(5).gap(4).border_b(1).border_color(t.border)
+        .child(h_flex().flex_none().px(12).py(4).gap(4).border_b(1).border_color(t.border)
           .child(pill(`fg-sub-ov`, "概览与讨论", this.subTab === "overview", () => { this.subTab = "overview"; this.detailScroll?.scroll_to_item?.(0); }, it.discussions?.length ?? 0))
           .child(pill(`fg-sub-fl`, "变更文件", this.subTab === "files", () => { this.subTab = "files"; this.detailScroll?.scroll_to_item?.(0); }, fileCount))
           .child(pill(`fg-sub-ci`, "CI / Pipelines", this.subTab === "ci", () => { this.subTab = "ci"; this.detailScroll?.scroll_to_item?.(0); }, it.checks?.length ?? 0))
@@ -1708,20 +1708,20 @@ export class ForgeController {
         .child(bodyScroll)
         .when(this.landing.step?.it.key === it.key, (e) => e.child(this.landing.card(t, this, ctx, { pill, actBtn })))
         // Which agent gets it, when several work in this repository
-        .when(this.agentPick?.item.key === it.key, (e) => e.child(div().id(`fg-ap-overlay-${this.provider}`).absolute().inset_0().flex().items_center().justify_center().bg("#00000030")
+        .when(this.agentPick?.item.key === it.key, (e) => e.child(div().id(`fg-ap-overlay-${this.provider}`).absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
           .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.agentPick = null; cx.notify(); })
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-          .child(v_flex().id(`fg-ap-card-${this.provider}`).w(380).max_w("96%").p(14).gap(6).rounded(10).bg(t.popover).border_1().border_color(tint(t.accent, "66")).shadow_md()
+          .child(v_flex().id(`fg-ap-card-${this.provider}`).w(380).max_w("96%").p(16).gap(6).rounded(8).bg(t.popover).border_1().border_color(tint(t.accent, "66")).shadow_md()
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(`把 ${it.refLabel} 发给哪个 Agent？`))
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child(`把 ${it.refLabel} 发给哪个 Agent？`))
             .children(this.agentPick.found.slice(0, 8).map((a, idx) =>
-              h_flex().id(`fg-ap-${idx}`).h(28).px(8).gap(7).items_center().rounded(6).bg(t.raised).cursor_pointer().text_size(11.5).hover((s) => s.bg(t.hover))
+              h_flex().id(`fg-ap-${idx}`).h(28).px(8).gap(8).items_center().rounded(6).bg(t.raised).cursor_pointer().text_size(12).hover((s) => s.bg(t.hover))
                 .on_click((_e, cx) => { cx.stop_propagation(); const { intent } = this.agentPick; this.agentPick = null; this.sendToAgent(ctx, it, itemRepo, intent, cx, a); })
-                .child(div().flex_none().w(6).h(6).rounded(3).bg(a.blocked ? t.ansi1 : a.ready ? t.ansi2 : t.blocked))
+                .child(div().flex_none().w(6).h(6).rounded(4).bg(a.blocked ? t.ansi1 : a.ready ? t.ansi2 : t.blocked))
                 .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(a.title))
-                .child(div().flex_none().max_w(190).truncate().text_size(10.5).text_color(t.muted).child([a.place, pathBase(a.cwd)].filter(Boolean).join(" · ")))
-                .child(div().flex_none().text_size(10.5).text_color(a.blocked ? t.ansi1 : t.dim).child(a.blocked ? "等确认" : a.ready ? "空闲" : "工作中"))))
+                .child(div().flex_none().max_w(190).truncate().text_size(11).text_color(t.muted).child([a.place, pathBase(a.cwd)].filter(Boolean).join(" · ")))
+                .child(div().flex_none().text_size(11).text_color(a.blocked ? t.ansi1 : t.dim).child(a.blocked ? "等确认" : a.ready ? "空闲" : "工作中"))))
             .child(h_flex().justify_end().child(actBtn(`fg-ap-no`, "取消", () => { this.agentPick = null; }))))));
     }
 

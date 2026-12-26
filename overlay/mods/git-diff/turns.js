@@ -130,13 +130,13 @@ export default class Turns {
   // ---- drawing
 
   button(t, id, label, action, { main = false, off = false } = {}) {
-    return div().id(id).flex_none().px(10).py(5).rounded(6).text_size(12).child(label)
+    return div().id(id).flex_none().px(12).py(4).rounded(6).text_size(12).child(label)
       .text_color(off ? t.dim : main ? t.solid_foreground : t.foreground).bg(off ? t.surface : main ? t.solid : t.raised)
       .when(!off, (e) => e.cursor_pointer().hover((s) => (main ? s.opacity(0.88) : s.bg(t.hover))).on_click((_e, cx) => { cx.stop_propagation(); action(cx); cx.notify(); }));
   }
 
   counts(t, { add, del, binary }) {
-    return h_flex().flex_none().gap(5).text_size(11.5)
+    return h_flex().flex_none().gap(6).text_size(12)
       .when(Boolean(binary), (e) => e.child(div().text_color(t.dim).child("二进制")))
       .when(add > 0, (e) => e.child(div().text_color(t.ansi2).child(`+${add}`)))
       .when(del > 0, (e) => e.child(div().text_color(t.ansi1).child(`−${del}`)));
@@ -144,18 +144,18 @@ export default class Turns {
 
   row(t, turn) {
     const back = turn.kind === "back", verb = verbOf(turn), broken = turn.kind === "damaged";
-    if (broken) return div().id(`turn-${turn.id}`).flex_none().px(10).py(7).text_size(12).text_color(t.muted).child(`${when(turn.at)} 的记录坏了，读不出来，可能是断过电。别的记录不受影响`);
+    if (broken) return div().id(`turn-${turn.id}`).flex_none().px(12).py(8).text_size(12).text_color(t.muted).child(`${when(turn.at)} 的记录坏了，读不出来，可能是断过电。别的记录不受影响`);
     const state = turn.begun ? "正在进行" : turn.stuck ? "没有整理好" : turn.undone ? `已${verb}${turn.news ? "，之后又有新内容" : ""}` : turn.part ? `${verb}了一部分` : back && turn.late ? "收起后又有新内容" : null;
     const left = turn.stuck ? `${turn.stuck} · ` : turn.partly ? `${turn.partlyAll ?? turn.partly.length} 个没有做成：${some(turn.partly.map((l) => `${l.path}（${l.why}）`), 2, turn.partlyAll)} · ` : "";
-    return h_flex().id(`turn-${turn.id}`).flex_none().px(10).py(7).gap(10).items_center().rounded(7).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("在差异面板里查看")
+    return h_flex().id(`turn-${turn.id}`).flex_none().px(12).py(8).gap(8).items_center().rounded(8).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("在差异面板里查看")
       .on_click((_e, cx) => { this.show(turn); cx.notify(); })
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(h_flex().gap(8).items_center()
           .child(div().flex_none().font_medium().child(titleOf(turn)))
-          .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`${turn.files} 个文件`))
+          .child(div().flex_none().text_size(12).text_color(t.muted).child(`${turn.files} 个文件`))
           .when(!turn.stuck, (e) => e.child(this.counts(t, turn)))
-          .when(Boolean(state), (e) => e.child(div().flex_none().px(5).rounded(4).bg(t.raised).text_size(11).text_color(t.muted).child(state))))
-        .child(div().truncate().text_size(11.5).text_color(t.dim).child((back ? `${when(turn.at)} · ` : "") + left + about(turn))))
+          .when(Boolean(state), (e) => e.child(div().flex_none().px(6).rounded(4).bg(t.raised).text_size(11).text_color(t.muted).child(state))))
+        .child(div().truncate().text_size(12).text_color(t.dim).child((back ? `${when(turn.at)} · ` : "") + left + about(turn))))
       .when(!turn.begun && (!turn.undone || turn.news), (e) => e.child(this.button(t, `back-${turn.id}`, `${verb}…`, (cx) => cx.spawn(async (cx) => { await cx.sleep(0); await this.look(turn.id, cx); }))));
   }
 
@@ -167,10 +167,10 @@ export default class Turns {
     return [
       trouble && div().flex_none().text_size(12).text_color(t.blocked).child(`${when(trouble.at)} 有一轮没有记录下来：${trouble.error}${trouble.slow ? "。十分钟内不再尝试" : ""}`),
       all.length ? div().flex_1().min_h(0).relative()
-        .child(v_flex().id("turn-list").absolute().inset_0().overflow_y_scroll().pr(10).gap(2).children(all.map((turn) => this.row(t, turn))))
+        .child(v_flex().id("turn-list").absolute().inset_0().overflow_y_scroll().pr(12).gap(2).children(all.map((turn) => this.row(t, turn))))
         .child(scrollLane("turn-list"))
         : div().flex_1().text_color(t.dim).child(empty),
-      h_flex().flex_none().gap(10).items_center()
+      h_flex().flex_none().gap(8).items_center()
         .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child((off && all.length ? "已停止记录，新的轮次不会出现。" : "") + "只列出改了文件的轮次，保留 7 天、最近 50 轮，过期后一两天内从磁盘上删掉。没有提交、也没有被忽略的文件（例如 .env）也会存一份，放在这个仓库的 .git 里，不会被推送。仓库改名或搬走后，要等 agent 在那里再工作才会清理。"))
         .child(this.button(t, "turns-switch", off ? "开始记录" : "停止记录", () => setShared(TURNS_OFF, !off))),
     ];
@@ -195,10 +195,10 @@ export default class Turns {
     ].filter(Boolean);
     const line = (id, mark, color, path, more) => h_flex().id(id).flex_none().gap(8).py(2).items_center().child(div().flex_none().w(30).text_size(11).text_color(color).child(mark)).child(div().flex_1().min_w(0).truncate().child(path)).child(more);
     return [
-      v_flex().flex_none().gap(3).text_size(no ? 13 : 12).text_color(no ? t.blocked : t.muted).children(says.map((text) => div().child(text))),
+      v_flex().flex_none().gap(4).text_size(no ? 13 : 12).text_color(no ? t.blocked : t.muted).children(says.map((text) => div().child(text))),
       div().flex_1().min_h(0).relative()
-        .child(v_flex().id("turn-files").absolute().inset_0().overflow_y_scroll().pr(10).children(no && blocked.length && !refused
-          ? blocked.map((b, i) => line(`turn-blocked-${i}`, "不能", t.blocked, b.path, div().flex_none().text_size(11.5).text_color(t.dim).child(b.why)))
+        .child(v_flex().id("turn-files").absolute().inset_0().overflow_y_scroll().pr(12).children(no && blocked.length && !refused
+          ? blocked.map((b, i) => line(`turn-blocked-${i}`, "不能", t.blocked, b.path, div().flex_none().text_size(12).text_color(t.dim).child(b.why)))
           : files.map((f, i) => line(`turn-file-${i}`, { A: "找回", D: "删除", M: "修改" }[f.mark], f.mark === "D" ? t.ansi1 : f.mark === "A" ? t.ansi2 : t.muted, f.path, this.counts(t, f)))))
         .child(scrollLane("turn-files")),
       h_flex().flex_none().gap(8).justify_end()
@@ -209,10 +209,10 @@ export default class Turns {
 
   render() {
     const t = theme(), turn = this.page?.plan?.turn, back = turn?.kind === "back";
-    return v_flex().id("git-diff-turns").track_focus(this.handle).size_full().min_h(0).p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
+    return v_flex().id("git-diff-turns").track_focus(this.handle).size_full().min_h(0).p(16).gap(8).bg(t.popover).text_color(t.foreground).text_size(13)
       .child(h_flex().flex_none().gap(8).items_center()
         .child(div().flex_none().text_size(15).font_semibold().child(!this.page ? "每轮改动" : !back ? "撤回这一轮" : turn.undo ? "撤回这次恢复" : "恢复撤回的改动"))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(turn ? `${titleOf(turn)} · ${turn.agent}（${turn.terminal}）` : this.list?.root ?? this.target.root)))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(turn ? `${titleOf(turn)} · ${turn.agent}（${turn.terminal}）` : this.list?.root ?? this.target.root)))
       .when(Boolean(this.said), (e) => e.child(div().id("turn-said").flex_none().text_size(12).text_color(this.said.ok ? t.ansi2 : t.blocked).child(this.said.text)))
       .children((this.page ? this.plan(t) : this.turns(t)).filter(Boolean));
   }

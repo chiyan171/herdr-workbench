@@ -30,7 +30,7 @@ export default class Confirm {
     const discardAll = c.request?.op === "discard-all";
     const blocked = c.untrackedOnly && !this.includeUntracked;
     const button = (id, label, bg, fg, onClick, disabled = false) =>
-      h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1().border_color(id === "no" ? t.input : bg).bg(bg).text_color(fg)
+      h_flex().id(id).h(32).px(12).items_center().rounded(8).border_1().border_color(id === "no" ? t.input : bg).bg(bg).text_color(fg)
         .disabled(disabled).when(disabled, (el) => el.opacity(0.5))
         .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88))).on_click(onClick).child(label);
     return v_flex()
@@ -45,7 +45,7 @@ export default class Confirm {
       })
       .size_full()
       .min_h(0)
-      .p(18)
+      .p(16)
       .gap(12)
       .rounded(8)
       .bg(t.popover)
@@ -55,7 +55,7 @@ export default class Confirm {
       .when(Boolean(c.loss), (el) => el.child(lossList(t, c.loss)))
       .when(discardAll, (el) => el.child(
         Checkbox.new("include-untracked").checked(this.includeUntracked).flex_none()
-          .h(26).px(4).justify_center().rounded(5).text_color(t.foreground)
+          .h(28).px(4).justify_center().rounded(6).text_color(t.foreground)
           .cursor_pointer().hover((s) => s.bg(t.hover))
           .on_change((checked, cx) => { this.includeUntracked = checked; cx.notify(); })
           .child(h_flex().gap(8).items_center()
@@ -71,7 +71,7 @@ export default class Confirm {
           .gap(8)
           .text_size(12)
           .child(button("no", "Cancel", t.raised, t.foreground, () => closeOverlay(p.overlay)))
-          .child(button("yes", c.button ?? "Confirm", c.danger ? t.blocked : t.solid, c.danger ? "#ffffff" : t.solid_foreground, () => this.yes(), Boolean(blocked))),
+          .child(button("yes", c.button ?? "Confirm", c.danger ? t.blocked : t.solid, t.solid_foreground, () => this.yes(), Boolean(blocked))),
       );
   }
 }

@@ -239,7 +239,7 @@ export class CreateForm {
 
   // What the person has to know about the branch before anything is sent.
   state(t, view, ctx, { actBtn }) {
-    const at = this.at, line = (color, text) => div().flex_1().min_w(0).text_size(11.5).text_color(color).child(text);
+    const at = this.at, line = (color, text) => div().flex_1().min_w(0).text_size(12).text_color(color).child(text);
     const row = (...kids) => h_flex().flex_none().gap(8).items_center().children(kids);
     const retry = () => actBtn(`fg-cr-read-${this.provider}`, "再查一次", (cx) => this.refresh(view, ctx, cx));
     if (!at) return row(line(t.dim, this.trouble ? "还不知道这个分支推送了没有" : "正在查这个分支推送了没有…"), ...(this.trouble ? [retry()] : []));
@@ -258,16 +258,16 @@ export class CreateForm {
     const again = (change) => (cx) => { change(); this.save(); this.at = null; this.refresh(view, ctx, cx); };
     const chosen = pick.reviewers, want = this.who.value().trim().toLowerCase();
     const people = (at?.people ?? []).filter((n) => n.toLowerCase().includes(want) && !chosen.some((r) => sameRepo(r, n)));
-    return v_flex().flex_none().gap(10)
+    return v_flex().flex_none().gap(8)
       .child(h_flex().flex_none().gap(8).items_center()
-        .child(div().flex_none().font_semibold().text_size(13.5).child(`新建 ${p === "gitlab" ? "GitLab MR" : "GitHub PR"}`))
+        .child(div().flex_none().font_semibold().text_size(13).child(`新建 ${p === "gitlab" ? "GitLab MR" : "GitHub PR"}`))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(ctx.branch ? `源分支: ${ctx.branch}` : ""))
         .child(actBtn(`fg-cr-cancel-${p}`, "取消", () => { view.creating = false; }))
         .child(actBtn(`fg-cr-submit-${p}`, view.busy || `提交 ${this.kind}…`, (cx) => this.ask(view, ctx, cx), { accent: true })))
       .child(this.state(t, view, ctx, { actBtn }))
-      .when(Boolean(this.trouble), (e) => e.child(div().id(`fg-cr-why-${p}`).flex_none().p(8).rounded(6).bg(t.raised).text_size(11.5).text_color(t.ansi1).child(this.trouble)))
+      .when(Boolean(this.trouble), (e) => e.child(div().id(`fg-cr-why-${p}`).flex_none().p(8).rounded(6).bg(t.raised).text_size(12).text_color(t.ansi1).child(this.trouble)))
       .when(Boolean(at?.existing), (e) => e.child(h_flex().flex_none().gap(8).items_center().p(8).rounded(6).bg(t.raised)
-        .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.blocked).child(`${at.branch} → ${at.base} 已经有 ${sign}${at.existing.number}「${at.existing.title}」，不会再建一个`))
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked).child(`${at.branch} → ${at.base} 已经有 ${sign}${at.existing.number}「${at.existing.title}」，不会再建一个`))
         .child(actBtn(`fg-cr-there-${p}`, "打开它", (cx) => view.showMade(ctx, at.existing, cx)))))
       .when((at?.remotes.length ?? 0) > 1, (e) => e.child(h_flex().flex_none().gap(4).items_center().flex_wrap().child(label("推送到"))
         .children(at.remotes.map((r) => pill(`fg-cr-rm-${r.remote}`, `${r.remote} · ${shortRepoName(r.spec)}`, r.remote === at.remote, again(() => { pick.remote = r.remote; }))))))
@@ -281,7 +281,7 @@ export class CreateForm {
       .when(Boolean(offer), (e) => e.child(v_flex().flex_none().p(8).gap(6).rounded(6).bg(t.raised).border_1().border_color(t.accent)
         .child(div().text_size(11).text_color(t.muted).child("AI 写好了。要用它换掉现在的标题和描述吗？"))
         .child(div().text_size(12).font_medium().text_color(t.foreground).child(offer.title))
-        .child(div().text_size(11.5).text_color(t.foreground).child(offer.body.length > 1200 ? `${offer.body.slice(0, 1200)}…` : offer.body))
+        .child(div().text_size(12).text_color(t.foreground).child(offer.body.length > 1200 ? `${offer.body.slice(0, 1200)}…` : offer.body))
         .child(h_flex().gap(6).child(actBtn(`fg-cr-use-${p}`, "换成 AI 写的", () => this.fill(offer), { accent: true })).child(actBtn(`fg-cr-keep-${p}`, "保留我写的", () => { this.offers.delete(this.key); })))))
       .child(label("描述 (Markdown)"))
       .child(Textarea.new(this.body).w_full().h(160).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))
@@ -294,8 +294,8 @@ export class CreateForm {
       .child(h_flex().flex_none().gap(4).flex_wrap()
         .children(chosen.map((n) => pill(`fg-cr-out-${n}`, `@${n} ✕`, true, () => this.toggle(n))))
         .children(people.slice(0, PEOPLE).map((n) => pill(`fg-cr-in-${n}`, `@${n}`, false, () => this.toggle(n))))
-        .when(people.length > PEOPLE, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(`还有 ${people.length - PEOPLE} 人，输入名字来筛选`)))
-        .when(Boolean(at) && !at.people, (e) => e.child(div().text_size(10.5).text_color(t.dim).child("读不到成员列表，可以输入用户名后回车"))));
+        .when(people.length > PEOPLE, (e) => e.child(div().text_size(11).text_color(t.dim).child(`还有 ${people.length - PEOPLE} 人，输入名字来筛选`)))
+        .when(Boolean(at) && !at.people, (e) => e.child(div().text_size(11).text_color(t.dim).child("读不到成员列表，可以输入用户名后回车"))));
   }
 
   // Drawn over the form.
@@ -308,7 +308,7 @@ export class CreateForm {
     ].filter(Boolean);
     const close = () => { this.step = null; };
     return card(t, `fg-cr-last-${this.provider}`, close).over((body) => body
-      .child(div().text_size(12.5).font_semibold().child(`最后一步：${sent.title}`))
+      .child(div().text_size(13).font_semibold().child(`最后一步：${sent.title}`))
       .children(steps.map((s, i) => line(steps.length > 1 ? `${i + 1}. ${s}` : s)))
       .child(h_flex().gap(8).justify_end()
         .child(actBtn(`fg-cr-no-${this.provider}`, "取消", close))

@@ -99,7 +99,7 @@ export class Landing {
 
   // Drawn over the pull request.
   card(t, view, ctx, tools) {
-    const { it, repo, what } = this.step, title = div().text_size(12.5).font_semibold().child(`${what === "merge" ? "合并" : "撤回"} ${it.refLabel}：${it.title}`);
+    const { it, repo, what } = this.step, title = div().text_size(13).font_semibold().child(`${what === "merge" ? "合并" : "撤回"} ${it.refLabel}：${it.title}`);
     return card(t, `fg-mg-card-${this.provider}`, () => this.close()).over((body) => (what === "merge" ? this.mergeCard : this.revertCard).call(this, body.child(title), t, view, ctx, tools, shortRepoName(repo)));
   }
 

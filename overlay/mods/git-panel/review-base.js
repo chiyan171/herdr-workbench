@@ -25,7 +25,7 @@ export function missingUpstreamBadge(t, branch, { strong = false } = {}) {
   const tip = branch.upstream
     ? `远端分支 ${branch.upstream} 已删除，仅本地保留；右键可取消跟踪或删除本地分支`
     : "追踪的远端分支已删除，仅本地保留；右键可取消跟踪或删除本地分支";
-  return div().flex_none().px(5).h(16).flex().items_center().rounded(4).text_size(9.5)
+  return div().flex_none().px(6).h(16).flex().items_center().rounded(4).text_size(10)
     .when(strong, (e) => e.bg(tint(t.blocked, "22")).text_color(t.blocked))
     .when(!strong, (e) => e.bg(t.raised).text_color(t.dim))
     .tooltip(tip)
@@ -85,8 +85,8 @@ export default class BranchPicker {
     const state = row.current ? "Current" : row.checkedOut ? "In a worktree" : row.remote ? "Remote" : "";
     return h_flex().w_full().h(ROW).px(8).gap(8).items_center().rounded(6).cursor_pointer().bg(selected ? t.selected : t.popover)
       .child(svg(CHROME(row.current ? "check" : "git-branch")).size(13).flex_none().text_color(selected ? t.accent : t.dim))
-      .child(v_flex().flex_1().min_w(0).gap(1)
-        .child(div().truncate().text_size(12.5).text_color(t.foreground).child(row.name))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(div().truncate().text_size(13).text_color(t.foreground).child(row.name))
         .when(Boolean(row.subject), (e) => e.child(div().truncate().text_size(11).text_color(t.muted).child(row.subject))))
       .child(h_flex().flex_none().gap(6).items_center().text_size(11)
         .when(Boolean(row.gone), (e) => e.child(missingUpstreamBadge(t, row)))
@@ -100,12 +100,12 @@ export default class BranchPicker {
     const t = theme(), rows = this.matches, selected = this.at;
     const active = rows[selected];
     const action = this.review ? "compare" : active?.checkedOut && !active.current ? "go to checkout" : "switch";
-    return v_flex().id("git-branch-picker").key_context("GitBranchPicker").size_full().min_h(0).items_stretch().p(14).gap(8).bg(t.popover).text_color(t.foreground)
+    return v_flex().id("git-branch-picker").key_context("GitBranchPicker").size_full().min_h(0).items_stretch().p(16).gap(8).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(this.id); cx.stop_propagation(); } })
       .child(div().truncate().font_semibold().child(this.review ? "Review " + label(this.target.branch) : "Switch branch"))
       .child(h_flex().w_full().h(32).pl(8).pr(4).gap(4).items_center().rounded(6).border_1().border_color(t.input).bg(t.background)
         .child(Input.new(this.input).flex_1().min_w(0).text_color(t.foreground))
-        .when(Boolean(this.input.value()), (e) => e.child(div().id("git-bp-clear").flex_none().px(5).py(1).rounded(4).cursor_pointer().text_size(11.5).text_color(t.dim)
+        .when(Boolean(this.input.value()), (e) => e.child(div().id("git-bp-clear").flex_none().px(6).py(2).rounded(4).cursor_pointer().text_size(12).text_color(t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空分支筛选")
           .on_click((_e, cx) => { cx.stop_propagation(); this.input.set_value(""); this.match(""); this.input.focus(); cx.notify(); }).child("✕"))))
       .child(div().flex_1().min_h(0).relative()

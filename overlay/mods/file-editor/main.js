@@ -588,7 +588,7 @@ export default class FileEditor extends View {
       : frameW
         ? div().w_full().flex().justify_center().child(div().w_full().max_w(frameW).child(content))
         : div().w_full().child(content);
-    return v_flex().relative().flex_1().min_h(0).child(v_flex().id(id).flex_1().min_h(0).overflow_y_scroll().px(frameW ? 24 : 20).py(22)
+    return v_flex().relative().flex_1().min_h(0).child(v_flex().id(id).flex_1().min_h(0).overflow_y_scroll().px(frameW ? 24 : 20).py(20)
       .on_size_change((size, cx) => {
         if (!side) return;
         const w = Math.floor(size.width / (settings().zoom || 1));
@@ -3261,7 +3261,7 @@ export default class FileEditor extends View {
       closeOverlay(props().overlay);
       setShared(TAB_ACTION, { editor, tab, name });
     };
-    return v_flex().id("fe-tab-menu").w_full().p(5).bg(t.popover).text_size(12.5).track_focus(this.handle)
+    return v_flex().id("fe-tab-menu").w_full().p(6).bg(t.popover).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "enter") choose(items[this.menuAt][0]);
         else if (e.key === "escape") closeOverlay(props().overlay);
@@ -3275,7 +3275,7 @@ export default class FileEditor extends View {
         } else return;
         cx.stop_propagation();
       })
-      .children(items.map(([name, label], i) => h_flex().id(`fe-menu-${name}`).h(28).px(9).items_center().rounded(5)
+      .children(items.map(([name, label], i) => h_flex().id(`fe-menu-${name}`).h(28).px(8).items_center().rounded(6)
         .text_color(available(name) ? t.foreground : t.dim)
         .when(i === this.menuAt, el => el.bg(t.selected))
         .when(available(name), el => el.cursor_pointer().hover(s => s.bg(t.hover)).on_click(() => choose(name)))
@@ -3283,7 +3283,7 @@ export default class FileEditor extends View {
   }
 
   button(t, id, label, tip, action, o = {}) {
-    return h_flex().id(id).h(24).min_w(24).px(7).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
+    return h_flex().id(id).h(24).min_w(24).px(8).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
       .text_size(12).text_color(o.on ? t.foreground : t.muted)
       .when(Boolean(o.on), el => el.bg(t.selected))
       .when(Boolean(o.bold), el => el.font_semibold())
@@ -3335,11 +3335,11 @@ export default class FileEditor extends View {
       closeOverlay(props().overlay);
       setShared(TAB_ACTION, { editor, tab, name });
     };
-    const footerBtn = (id, label, on, fn) => h_flex().id(id).h(22).px(7).flex_none().items_center().rounded(5)
+    const footerBtn = (id, label, on, fn) => h_flex().id(id).h(24).px(8).flex_none().items_center().rounded(6)
       .text_size(11).text_color(on ? t.muted : t.dim).opacity(on ? 1 : 0.45)
       .when(on, el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(() => fn()))
       .child(label);
-    return v_flex().id("fe-tab-list").size_full().p(6).gap(4).bg(t.popover).text_size(12.5).track_focus(this.handle)
+    return v_flex().id("fe-tab-list").size_full().p(6).gap(4).bg(t.popover).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") closeOverlay(props().overlay);
         else if (e.key === "enter" && items[this.tabListAt]) send("select", items[this.tabListAt].tab);
@@ -3354,16 +3354,16 @@ export default class FileEditor extends View {
         .child(`全部打开标签 (${items.length})`)
         .child("↑↓ 选择 · Enter 跳转"))
       .child(div().relative().flex_1().min_h(0).w_full()
-        .child(v_flex().id("fe-tablist-scroll").size_full().gap(1).pr(6).overflow_y_scroll().track_scroll(this.tabListScroll)
-          .children(items.map((item, i) => h_flex().id(`fe-tl-${item.tab}`).h(28).px(8).gap(6).flex_none().items_center().rounded(5).cursor_pointer()
+        .child(v_flex().id("fe-tablist-scroll").size_full().gap(2).pr(6).overflow_y_scroll().track_scroll(this.tabListScroll)
+          .children(items.map((item, i) => h_flex().id(`fe-tl-${item.tab}`).h(28).px(8).gap(6).flex_none().items_center().rounded(6).cursor_pointer()
             .text_color(item.active ? t.foreground : item.hibernated ? t.dim : t.muted)
             .when(i === this.tabListAt || item.active, el => el.bg(i === this.tabListAt ? t.selected : t.hover))
             .hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip(item.path)
             .on_click(() => send("select", item.tab))
             .when(item.pinned, el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.accent)))
-            .when(Boolean(item.badge), el => el.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3)
-              .bg(tint(item.badge === "WEB" ? t.ansi4 : t.accent, "1c")).text_size(8.5).font_semibold()
+            .when(Boolean(item.badge), el => el.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4)
+              .bg(tint(item.badge === "WEB" ? t.ansi4 : t.accent, "1c")).text_size(10).font_semibold()
               .text_color(item.badge === "WEB" ? t.ansi4 : t.accent).child(item.badge)))
             .child(div().flex_1().min_w(0).truncate().child(item.label))
             .when(item.hibernated, el => el.child(div().flex_none().text_size(10).text_color(t.dim).child("休眠")))
@@ -3394,8 +3394,8 @@ export default class FileEditor extends View {
     const dirtyCloseTip = hint("Unsaved · close", "close");
     const maxTabW = tabChipMaxWidth(mine.length);
     const tabsId = `fe-tabs-${k}`;
-    const navBtn = (id, label, tip, fn) => h_flex().id(id).h(24).min_w(22).px(5).flex_none().items_center().justify_center()
-      .rounded(5).cursor_pointer().text_size(12).text_color(t.muted)
+    const navBtn = (id, label, tip, fn) => h_flex().id(id).h(24).min_w(22).px(6).flex_none().items_center().justify_center()
+      .rounded(6).cursor_pointer().text_size(12).text_color(t.muted)
       .hover(s => s.bg(t.hover).text_color(t.foreground))
       .tooltip(tip)
       .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); })
@@ -3416,8 +3416,8 @@ export default class FileEditor extends View {
             const dirty = o.dirty || o.csvEdit?.changed;
             const src = o.of ?? o, label = labels.get(src.id) ?? src.name, where = o.on ? `${o.on}: ${o.path}` : o.path;
             const badge = o.workspaceKind === "docview" ? "DOC" : o.workspaceKind === "native-html" ? "WEB" : null;
-            return h_flex().id(`fe-tab-${o.n}`).h(26).flex_none().max_w(maxTabW).pl(8).pr(4).gap(5).items_center().rounded(7).cursor_pointer()
-              .text_size(12.5).text_color(on && here ? t.foreground : (o.hibernated ? t.dim : t.muted))
+            return h_flex().id(`fe-tab-${o.n}`).h(28).flex_none().max_w(maxTabW).pl(8).pr(4).gap(6).items_center().rounded(8).cursor_pointer()
+              .text_size(13).text_color(on && here ? t.foreground : (o.hibernated ? t.dim : t.muted))
               .when(on, el => el.bg(here ? t.selected : t.hover))
               .when(!on, el => el.hover(s => s.bg(t.hover)))
               .when(Boolean(this.drag?.moving && this.drag.doc === o), el => el.opacity(0.45))
@@ -3427,9 +3427,9 @@ export default class FileEditor extends View {
               .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openTabMenu(o); })
               .when(o.pinned, el => el.child(svg("mods/workspace-chrome/pin.svg").size(12).flex_none().text_color(t.accent)))
               .when(Boolean(o.of), el => el.child(div().flex_none().text_color(t.dim).child("Preview")))
-              .when(Boolean(badge && !o.of), el => el.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(badge === "WEB" ? t.ansi4 : t.accent, "1c")).text_size(8.5).font_semibold().text_color(badge === "WEB" ? t.ansi4 : t.accent).child(badge)))
+              .when(Boolean(badge && !o.of), el => el.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(tint(badge === "WEB" ? t.ansi4 : t.accent, "1c")).text_size(10).font_semibold().text_color(badge === "WEB" ? t.ansi4 : t.accent).child(badge)))
               .child(div().min_w(0).truncate().when(o.temporary, el => el.font_family("Geist Mono").italic()).child(label))
-              .child(h_flex().id(`fe-shut-${o.n}`).size(18).flex_none().items_center().justify_center().rounded(5)
+              .child(h_flex().id(`fe-shut-${o.n}`).size(18).flex_none().items_center().justify_center().rounded(6)
                 .text_size(dirty ? 9 : 13).text_color(dirty ? t.foreground : t.dim)
                 .hover(s => s.bg(t.raised).text_color(t.foreground))
                 .tooltip(dirty ? dirtyCloseTip : closeTip)
@@ -3504,13 +3504,13 @@ export default class FileEditor extends View {
   // Markdown's own row: what the shortcuts do, as buttons.
   tools(t, side) {
     const b = (name, label, tip, o) => this.button(t, `fe-md-${name}-${side.k}`, label, hint(tip, name), cx => { this.enter(side); this.command(name, cx); this.focus(); }, o);
-    return h_flex().id(`fe-tools-${side.k}`).h(32).flex_none().px(6).gap(1).items_center().border_b(1).border_color(t.border).overflow_hidden()
+    return h_flex().id(`fe-tools-${side.k}`).h(32).flex_none().px(6).gap(2).items_center().border_b(1).border_color(t.border).overflow_hidden()
       .child(b("bold", "B", "Bold", { bold: true }))
       .child(b("italic", "I", "Italic", { italic: true }))
       .child(b("strike", "S", "Strikethrough"))
       .child(b("code", "</>", "Code"))
       .child(b("link", "Link", "Link"))
-      .child(div().w(1).h(14).mx(5).flex_none().bg(t.border))
+      .child(div().w(1).h(16).mx(5).flex_none().bg(t.border))
       .child(b("bullets", "• List", "Bulleted list"))
       .child(b("numbers", "1. List", "Numbered list"))
       .child(b("tasks", "☐ Tasks", "Task list: again ticks them"));
@@ -3519,8 +3519,8 @@ export default class FileEditor extends View {
   finder(t, side, d) {
     const f = side.find, k = side.k, n = f.matches.length, has = Boolean(side.query.value());
     const count = f.error ? "Not a pattern" : !has ? "" : !n ? "No results" : f.at >= 0 ? `${f.at + 1} of ${n}` : `${n} found`;
-    const field = (state, name) => Input.new(state).h(26).flex_1().min_w(60).px(8).rounded(6).border_1()
-      .border_color(name === "query" && (f.error || (has && !n)) ? t.blocked : f.focused === name ? t.accent : t.input).bg(t.background).text_size(12.5).text_color(t.foreground);
+    const field = (state, name) => Input.new(state).h(28).flex_1().min_w(60).px(8).rounded(6).border_1()
+      .border_color(name === "query" && (f.error || (has && !n)) ? t.blocked : f.focused === name ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground);
     const can = !d.readonly && !d.preview;
     // Where the match is: the text shows a selection only while it has the keyboard, and here
     // the field has it. So the bar says the line, and shows the match in it.
@@ -3537,22 +3537,22 @@ export default class FileEditor extends View {
         .child(this.button(t, `fe-find-more-${k}`, f.replacing ? "▾" : "▸", hint("Replace", "replace"), () => { f.replacing = !f.replacing; }, { off: !can }))
         .child(field(side.query, "query"))
         .when(has, el => el.child(this.button(t, `fe-find-clear-${k}`, "×", "Clear search", () => { side.query.set_value(""); this.search(true, side); })))
-        .child(div().w(74).flex_none().text_right().text_size(11.5).text_color(f.error || (has && !n) ? t.blocked : t.dim).child(count))
+        .child(div().w(74).flex_none().text_right().text_size(12).text_color(f.error || (has && !n) ? t.blocked : t.dim).child(count))
         .child(this.button(t, `fe-find-cs-${k}`, "Aa", "Match case", () => { f.cs = !f.cs; this.search(true, side); }, { on: f.cs }))
         .child(this.button(t, `fe-find-re-${k}`, ".*", "Regular expression", () => { f.regex = !f.regex; this.search(true, side); }, { on: f.regex }))
         .child(this.button(t, `fe-find-prev-${k}`, "↑", hint("Previous match", "find-prev"), () => this.step(-1, side), { off: !n }))
         .child(this.button(t, `fe-find-next-${k}`, "↓", hint("Next match", "find-next"), () => this.step(1, side), { off: !n }))
         .child(this.button(t, `fe-find-shut-${k}`, "×", hint("Close", "escape"), () => this.closeFind(side))))
-      .when(Boolean(part), el => el.child(h_flex().id(`fe-find-line-${k}`).ml(26).pl(4).pr(4).h(22).gap(10).items_center().rounded(5).cursor_pointer().text_size(11.5)
+      .when(Boolean(part), el => el.child(h_flex().id(`fe-find-line-${k}`).ml(26).pl(4).pr(4).h(24).gap(8).items_center().rounded(6).cursor_pointer().text_size(12)
         .hover(s => s.bg(t.hover))
         .tooltip(`${d.preview ? "Go to this line in the text, with the keyboard there" : "Go to this line, with the keyboard in the text"} (${keyLabel("secondary-enter")})`)
         .on_click((_e, cx) => { this.goTo(cx, side); cx.notify(); })
         .child(div().flex_none().text_color(t.accent).child(`Go to line ${at.line}`))
         .child(h_flex().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_color(t.muted)
           .child(div().flex_none().child(part.before))
-          .child(div().flex_none().px(1).rounded(3).bg(t.selection).text_color(t.foreground).child(part.hit))
+          .child(div().flex_none().px(2).rounded(4).bg(t.selection).text_color(t.foreground).child(part.hit))
           .child(div().flex_1().min_w(0).truncate().child(part.after)))))
-      .when(f.replacing && can, el => el.child(h_flex().gap(4).items_center().pl(28)
+      .when(f.replacing && can, el => el.child(h_flex().gap(4).items_center().pl(24)
         .child(field(side.to, "to"))
         .when(Boolean(side.to.value()), el => el.child(this.button(t, `fe-find-to-clear-${k}`, "×", "Clear replace", () => { side.to.set_value(""); })))
         .child(this.button(t, `fe-find-one-${k}`, "Replace", `Replace this match, and go to the next (${keyLabel("enter")})`, () => this.replaceOne(side), { off: !n }))
@@ -3578,7 +3578,7 @@ export default class FileEditor extends View {
             .h(`${(m.count / lines) * 100}%`)
             .tooltip(diff.say(m))
             .on_click((_e, cx) => { this.change(0, m, cx, d); cx.notify(); })
-            .child(div().ml(2).w(4).h_full().min_h(MARK).rounded(1).bg(color[m.kind]));
+            .child(div().ml(2).w(4).h_full().min_h(MARK).rounded(4).bg(color[m.kind]));
         })));
   }
 
@@ -3606,8 +3606,8 @@ export default class FileEditor extends View {
       this.mermaidLightbox = { docId: d.id, title: d.name, code: block.code, media: state, mode: "fit", customScale: null, dark, box: null };
       cx.notify();
     };
-    const header = h_flex().h(30).px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
-      .child(div().px(6).py(1).rounded(4).bg(tint(t.accent, "1c")).text_size(10.5).font_semibold().text_color(t.accent).child("Mermaid"))
+    const header = h_flex().h(32).px(12).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
+      .child(div().px(6).py(2).rounded(4).bg(tint(t.accent, "1c")).text_size(11).font_semibold().text_color(t.accent).child("Mermaid"))
       .child(div().text_size(11).text_color(isErr ? t.ansi1 : t.dim).child(statusText))
       .child(div().flex_1())
       .child(this.button(t, `fe-mmd-src-${tab.n}-${block.start}`, showSource ? "图表" : "源码",
@@ -3678,15 +3678,15 @@ export default class FileEditor extends View {
     return v_flex().id("fe-mmd-lightbox").absolute().inset_0().bg(tint(t.background, "f2"))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-      .child(h_flex().h(38).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
-        .child(div().px(6).py(1).rounded(4).bg(tint(t.accent, "1c")).text_size(11).font_semibold().text_color(t.accent).child("Mermaid"))
+      .child(h_flex().h(36).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
+        .child(div().px(6).py(2).rounded(4).bg(tint(t.accent, "1c")).text_size(11).font_semibold().text_color(t.accent).child("Mermaid"))
         .child(div().text_size(12).font_medium().text_color(t.foreground).child(lb.title || "图表预览"))
         .child(div().text_size(11).text_color(t.dim).child(`${lb.media.displayWidth} × ${lb.media.displayHeight}`))
         .child(div().flex_1())
         .child(this.button(t, "fe-mmd-lb-fit", "适配", "自适应窗口大小", (cx) => setMode("fit", null, cx), { on: lb.mode === "fit" }))
         .child(this.button(t, "fe-mmd-lb-100", "100%", "100% 原始清晰度", (cx) => setMode("actual", null, cx), { on: lb.mode === "actual" }))
         .child(this.button(t, "fe-mmd-lb-zo", "−", "缩小", (cx) => setMode("custom", stepZoomPreset(layout.scale, -1, IMAGE_ZOOM_STEPS), cx)))
-        .child(div().px(4).text_size(11.5).text_color(t.muted).child(`${Math.round(layout.scale * 100)}%`))
+        .child(div().px(4).text_size(12).text_color(t.muted).child(`${Math.round(layout.scale * 100)}%`))
         .child(this.button(t, "fe-mmd-lb-zi", "+", "放大", (cx) => setMode("custom", stepZoomPreset(layout.scale, 1, IMAGE_ZOOM_STEPS), cx)))
         .child(this.button(t, "fe-mmd-lb-copy", "复制源码", "复制 Mermaid 源码", (cx) => {
           cx.write_to_clipboard(lb.code);
@@ -3721,7 +3721,7 @@ export default class FileEditor extends View {
     const wrapDiagram = (el) => (frameW ? div().w_full().flex().justify_center().child(div().w_full().max_w(diagramMaxW).child(el)) : div().w_full().child(el));
     if (!blocks) return wrapProse(this.markdownText(t, d, tab, links, { text: source, start: 0, end: source.length }));
     const dark = isDarkTheme(t);
-    return v_flex().id(`fe-md-page-${tab.n}`).w_full().min_w(0).gap(10)
+    return v_flex().id(`fe-md-page-${tab.n}`).w_full().min_w(0).gap(8)
       .on_size_change((size, cx) => {
         const width = Math.floor(size.width / (settings().zoom || 1));
         if (width > 0 && width !== tab.markdownWidth) { tab.markdownWidth = width; cx.notify(); }
@@ -3794,7 +3794,7 @@ export default class FileEditor extends View {
       .children(widths.map((width, i) => {
         const value = record.cells[i];
         if (editing?.rowIndex === index && editing.column === firstCol + i) {
-          return cell(width).px(3).child(Textarea.new(editing.state).w_full().h(CSV_EDIT_ROW - 8).p(4).rounded(4)
+          return cell(width).px(4).child(Textarea.new(editing.state).w_full().h(CSV_EDIT_ROW - 8).p(4).rounded(4)
             .bg(t.background).border(1).border_color(t.accent).text_size(12));
         }
         return cell(width).child(value?.link ? label(value?.label ?? "", t.accent).underline() : label(value?.label ?? "", t.foreground));
@@ -3859,7 +3859,7 @@ export default class FileEditor extends View {
       })
       .child(this.pager(t, d, `Rows ${first + 1}–${first + result.rows.length} of ${result.rowCount}`,
         first > 0, first + result.rows.length < result.rowCount))
-      .when(result.columns > previews.CSV_COLS, el => el.child(h_flex().h(30).flex_none().gap(6).items_center().justify_center()
+      .when(result.columns > previews.CSV_COLS, el => el.child(h_flex().h(32).flex_none().gap(6).items_center().justify_center()
         .text_size(11).text_color(t.muted).border_b(1).border_color(t.border)
         .child(this.button(t, `fe-prev-col-${d.n}`, "‹", "Previous columns", cx => this.csvColumns(d, -1, cx), { off: !firstCol }))
         .child(`Columns ${firstCol + 1}–${firstCol + cols} of ${result.columns}`)
@@ -3877,7 +3877,7 @@ export default class FileEditor extends View {
                 .track_scroll(d.side.csvScroll).flex_1().min_h(0)))))
         .child(scrollLane(`fe-csv-scroll-${d.side?.k ?? "a"}`, "horizontal", { bottom: 4 }))
         .child(scrollLane(id, "vertical", { top: CSV_ROW, bottom: 12 })))
-      .child(h_flex().h(29).flex_none().items_center().px(8).gap(6).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
+      .child(h_flex().h(28).flex_none().items_center().px(8).gap(6).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
         .child(div().flex_1().min_w(0).truncate().child(editing ? "Editing cell · changes are saved with the file" : d.readonly ? "Read-only large CSV preview · drag a column edge to resize" : "Double-click a cell to edit · drag a column edge to resize"))
         .when(Boolean(editing), el => el
           .child(this.button(t, `fe-csv-cancel-${d.n}`, "Cancel", "Discard typing in this cell", cx => this.finishCsv(d, cx, true)))
@@ -3925,18 +3925,18 @@ export default class FileEditor extends View {
     return v_flex().flex_1().min_h(0)
       .when(d.kind === "pdf", el => el.child(this.pager(t, d, `Page ${media.page} of ${media.pages}`,
         !d.previewJob && media.page > 1, !d.previewJob && media.page < media.pages)))
-      .when(!isHtml && d.kind !== "pdf", el => el.child(h_flex().h(30).flex_none().px(10).gap(4).items_center().border_b(1).border_color(t.border).bg(t.surface)
+      .when(!isHtml && d.kind !== "pdf", el => el.child(h_flex().h(32).flex_none().px(12).gap(4).items_center().border_b(1).border_color(t.border).bg(t.surface)
         .child(this.button(t, `fe-img-fit-${d.n}`, "自适应", "大图自适应画布，小图按 100% 原尺寸不拉糊", (cx) => setImgMode("fit-auto", null, cx), { on: imgMode === "fit-auto" }))
         .child(this.button(t, `fe-img-100-${d.n}`, "100%", "100% 原始尺寸", (cx) => setImgMode("actual", null, cx), { on: imgMode === "actual" }))
         .child(div().flex_1())
         .child(this.button(t, `fe-img-zo-${d.n}`, "−", "缩小", (cx) => setImgMode("custom", stepZoomPreset(imgLayout.scale, -1, IMAGE_ZOOM_STEPS), cx)))
-        .child(div().px(4).text_size(11.5).text_color(t.muted).child(`${Math.round(imgLayout.scale * 100)}%`))
+        .child(div().px(4).text_size(12).text_color(t.muted).child(`${Math.round(imgLayout.scale * 100)}%`))
         .child(this.button(t, `fe-img-zi-${d.n}`, "+", "放大", (cx) => setImgMode("custom", stepZoomPreset(imgLayout.scale, 1, IMAGE_ZOOM_STEPS), cx)))))
       .when(d.kind === "html", el => el.child(h_flex().h(32).flex_none().px(8).items_center()
         .border_b(1).border_color(t.border).bg(t.surface)
         .child(this.button(t, `fe-refresh-${d.n}`, d.previewJob ? "Rendering…" : "Refresh", "Refresh this HTML snapshot",
           cx => this.refreshPreview(d, cx, true), { off: Boolean(d.previewJob) }))))
-      .when(Boolean(d.sourceLinks?.length), el => el.child(h_flex().id(`fe-source-links-${d.side?.k ?? "a"}`).h(30).flex_none().min_w(0).gap(8).px(8)
+      .when(Boolean(d.sourceLinks?.length), el => el.child(h_flex().id(`fe-source-links-${d.side?.k ?? "a"}`).h(32).flex_none().min_w(0).gap(8).px(8)
         .items_center().overflow_x_scroll().border_b(1).border_color(t.border).text_size(11)
         .child(div().flex_none().text_color(t.muted).child("Source links"))
         .children(d.sourceLinks.map((url, i) => div().id(`fe-source-link-${d.side?.k ?? "a"}-${i}`).max_w(240).flex_none().truncate()
@@ -3967,14 +3967,14 @@ export default class FileEditor extends View {
     const mem = summarizeWorkspaceMemory(this.docs);
     const activeCount = this.sides.filter(s => Boolean(this.doc(s))).length;
     const canSweep = mem.active > activeCount;
-    return h_flex().id(`fe-status-${sideKey}`).h(24).flex_none().min_w(0).px(10).gap(12).items_center().overflow_x_scroll()
+    return h_flex().id(`fe-status-${sideKey}`).h(24).flex_none().min_w(0).px(12).gap(12).items_center().overflow_x_scroll()
       .border_t(1).border_color(t.border).bg(t.surface).text_color(t.muted).text_size(11)
       .children(items.map(([label, description], i) => div().id(`fe-stat-${sideKey}-${i}`).flex_none().whitespace_nowrap()
         .when(Boolean(description), el => el.tooltip(description)).child(label)))
       .child(div().flex_1().min_w(0))
-      .child(div().flex_none().whitespace_nowrap().text_size(10.5).text_color(t.dim)
+      .child(div().flex_none().whitespace_nowrap().text_size(11).text_color(t.dim)
         .child(`${mem.total} 标签 · ${mem.active} 活跃${mem.hibernated > 0 ? ` · ${mem.hibernated} 已休眠` : ""}`))
-      .when(canSweep, el => el.child(div().id(`fe-sweep-${sideKey}`).flex_none().px(6).h(17).flex().items_center().rounded(4).cursor_pointer()
+      .when(canSweep, el => el.child(div().id(`fe-sweep-${sideKey}`).flex_none().px(6).h(16).flex().items_center().rounded(4).cursor_pointer()
         .bg(t.raised).text_size(10).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
         .tooltip("释放所有非当前且已保存的后台标签内存（标签不关闭，点击瞬间恢复）")
         .on_click((_e, cx) => { cx.stop_propagation(); this.hibernateAllBackground(cx); })
@@ -3983,11 +3983,11 @@ export default class FileEditor extends View {
 
   // A line that asks about a disk change or a pending close.
   notice(t, d, closing = false) {
-    const act = (id, label, action, primary) => h_flex().id(id).h(24).px(10).flex_none().items_center().rounded(6).cursor_pointer()
+    const act = (id, label, action, primary) => h_flex().id(id).h(24).px(12).flex_none().items_center().rounded(6).cursor_pointer()
       .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
       .text_size(12).hover(s => s.opacity(0.88)).on_click((_e, cx) => { action(cx); cx.notify(); }).child(label);
     const row = (text, ...actions) => h_flex().id(closing ? `fe-close-notice-${d.n}` : `fe-notice-${d.n}`).flex_none().min_h(38).px(12).py(6).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
-      .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(text)).children(actions);
+      .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(text)).children(actions);
     if (closing) {
       const cancel = act(`fe-n-cancel-${d.n}`, "Cancel", () => this.cancelClose());
       if (d.saving) return row(`Saving “${d.name}”…`, cancel);
@@ -4105,7 +4105,7 @@ export default class FileEditor extends View {
     const pfx = String(d.n);
     const sk = String(side.k);
     const dvBtn = (id, label, fn, strong = false, tip = null) =>
-      div().id(id).px(8).h(24).flex().items_center().rounded(5).text_size(12).cursor_pointer().flex_none()
+      div().id(id).px(8).h(24).flex().items_center().rounded(6).text_size(12).cursor_pointer().flex_none()
         .when(strong, (el) => el.bg(t.accent).text_color(t.background))
         .when(!strong, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover)))
         .when(Boolean(tip), (el) => el.tooltip(tip))
@@ -4117,8 +4117,8 @@ export default class FileEditor extends View {
         .child(dv.viewer.render(false));
     }
     if (p.state === "error") {
-      return v_flex().flex_1().min_h(0).items_center().justify_center().gap(10).p(24)
-        .child(div().text_size(12.5).text_color(t.ansi1).child(p.message || "文档预览失败"))
+      return v_flex().flex_1().min_h(0).items_center().justify_center().gap(8).p(24)
+        .child(div().text_size(13).text_color(t.ansi1).child(p.message || "文档预览失败"))
         .child(h_flex().gap(8)
           .child(this.button(t, `fe-dv-retry-${pfx}`, "重试", "重新渲染文档", (cx) => this.loadEmbeddedDocView(d, cx, { fresh: true })))
           .child(this.button(t, `fe-dv-ext-${pfx}`, "外部打开", "用系统默认软件打开", (cx) => this.openExternalFile(d, cx))));
@@ -4134,7 +4134,7 @@ export default class FileEditor extends View {
           TextView.markdown(`fe-dv-md-${pfx}`, dv.mdNorm)
             .selectable(true)
             .on_link_click((url, cx) => this.openLinkTarget(url, d, cx)), side))
-        .when(Boolean(p.fast || dv.exactBackup), (el) => el.child(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
+        .when(Boolean(p.fast || dv.exactBackup), (el) => el.child(h_flex().h(32).flex_none().px(12).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
           .child(div().flex_1().text_color(t.dim).child(p.upgrading && dv.upgradingInFlight ? "Instant Preview · Rendering exact pages…" : "Fast Text Preview"))
           .when(Boolean(dv.exactBackup), (b) => b.child(dvBtn(`fe-dv-exact-${pfx}`, "Exact Pages", (cx) => this.docViewAct(d, "exact", cx), true)))
           .when(!dv.exactBackup && !dv.upgradingInFlight, (b) => b.child(dvBtn(`fe-dv-retry-ex-${pfx}`, "加载精确排版", (cx) => this.loadEmbeddedDocView(d, cx, { fresh: false }), true)))
@@ -4144,25 +4144,25 @@ export default class FileEditor extends View {
     if (p.kind === "sheet") {
       const sh = p.loaded?.[p.sheet], at = dv.sheet.sel, cell = at && sh ? sh.rows[at.row]?.[at.col] : null;
       const multi = (p.sheets?.length ?? 0) > 1;
-      const stepBtn = (id, lbl, on, idx) => div().id(id).w(24).h(22).flex_none().flex().items_center().justify_center().rounded(4).text_size(14)
+      const stepBtn = (id, lbl, on, idx) => div().id(id).w(24).h(24).flex_none().flex().items_center().justify_center().rounded(4).text_size(15)
         .text_color(on ? t.foreground : t.dim).opacity(on ? 1 : 0.35)
         .when(on, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.selectDocViewSheet(d, idx, cx))).child(lbl);
       const tabsId = `fe-dv-sh-tabs-${sk}`;
       return v_flex().flex_1().min_h(0).overflow_hidden()
-        .child(sh ? dv.sheet.render(sh, t) : div().flex_1().p(14).text_color(t.dim).child("Loading sheet…"))
+        .child(sh ? dv.sheet.render(sh, t) : div().flex_1().p(16).text_color(t.dim).child("Loading sheet…"))
         .child(h_flex().id(`fe-dv-sh-bar-${sk}`).h(32).flex_none().w_full().min_w(0).px(6).gap(4).items_center().border_t(1).border_color(t.border).bg(t.surface ?? t.background).text_size(12)
           .when(multi, (el) => el
             .child(stepBtn(`fe-dv-sh-prev-${pfx}`, "‹", p.sheet > 0, p.sheet - 1))
             .child(stepBtn(`fe-dv-sh-next-${pfx}`, "›", p.sheet < p.sheets.length - 1, p.sheet + 1))
             .child(div().flex_none().px(4).text_size(11).text_color(t.dim).whitespace_nowrap().child(`${p.sheet + 1} / ${p.sheets.length}`)))
           .child(div().relative().flex_1().min_w(0).h_full()
-            .child(h_flex().id(tabsId).h_full().items_center().justify_start().gap(3).px(4).overflow_x_scroll().track_scroll(side.dvSheetTabsScroll)
-              .children((p.sheets ?? []).map((s, i) => div().id(`fe-dv-sh-tab-${pfx}-${i}`).flex_none().whitespace_nowrap().px(10).h(22).flex().items_center().rounded(5).cursor_pointer()
+            .child(h_flex().id(tabsId).h_full().items_center().justify_start().gap(4).px(4).overflow_x_scroll().track_scroll(side.dvSheetTabsScroll)
+              .children((p.sheets ?? []).map((s, i) => div().id(`fe-dv-sh-tab-${pfx}-${i}`).flex_none().whitespace_nowrap().px(12).h(24).flex().items_center().rounded(6).cursor_pointer()
                 .when(i === p.sheet, (x) => x.bg(t.selected).text_color(t.foreground).font_medium())
                 .when(i !== p.sheet, (x) => x.text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground)))
                 .on_click((_e, cx) => this.selectDocViewSheet(d, i, cx)).child(s.name))))
             .when(multi, (el) => el.child(scrollLane(tabsId, "horizontal", { bottom: 0 })))))
-        .child(h_flex().h(32).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
+        .child(h_flex().h(32).flex_none().px(12).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
           .child(div().flex_none().font_semibold().child(at ? dvAddress(at.row, at.col) : `${sh?.rows.length ?? 0} rows`))
           .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(cell ? (cell.formula ? `${cell.text}   ${cell.formula}` : cell.text) : ""))
           .when(Boolean(dv.status), (el) => el.child(div().flex_none().text_color(t.dim).child(dv.status)))
@@ -4180,7 +4180,7 @@ export default class FileEditor extends View {
     const thumb = paged && dv.strip.key === p.key ? dv.strip.thumbs?.[target - 1] : null;
     const where = paged ? dvStripPlacement(dv.strip.box, p) : null;
     const scale = dv.viewer.scale();
-    const stepBtn = (id, lbl, on, pg) => div().id(id).w(26).h(22).flex().items_center().justify_center().rounded(4).text_size(14)
+    const stepBtn = (id, lbl, on, pg) => div().id(id).w(26).h(24).flex().items_center().justify_center().rounded(4).text_size(15)
       .text_color(on ? t.foreground : t.dim).opacity(on ? 1 : 0.4)
       .when(on, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.goDocViewPage(d, pg, cx))).child(lbl);
     const stage = !paged ? dv.viewer.render(true)
@@ -4204,7 +4204,7 @@ export default class FileEditor extends View {
       dv.viewer.setMode(mode, cx);
       this.setViewPref(prefKey, mode, cx);
     };
-    const modeChip = (id, lbl, mode, tip) => div().id(id).px(6).h(22).flex().items_center().rounded(4).cursor_pointer().flex_none()
+    const modeChip = (id, lbl, mode, tip) => div().id(id).px(6).h(24).flex().items_center().rounded(4).cursor_pointer().flex_none()
       .text_size(11).text_color(activeFitMode === mode ? t.foreground : t.muted)
       .when(activeFitMode === mode, (el) => el.bg(t.selected))
       .when(activeFitMode !== mode, (el) => el.hover((s) => s.bg(t.hover)))
@@ -4215,22 +4215,22 @@ export default class FileEditor extends View {
     return v_flex().flex_1().min_h(0).overflow_hidden()
       .on_mouse_down("left", () => this.handle.focus())
       .child(stage)
-      .child(h_flex().h(32).flex_none().px(10).gap(6).items_center().border_t(1).border_color(t.border).bg(t.surface ?? t.background).text_size(12)
+      .child(h_flex().h(32).flex_none().px(12).gap(6).items_center().border_t(1).border_color(t.border).bg(t.surface ?? t.background).text_size(12)
         .when(p.kind === "pages", (el) => el
           .child(stepBtn(`fe-dv-prev-${pfx}`, "‹", target > 1, target - 1).tooltip("上一页 (←/↑)"))
           .child(div().text_color(t.muted).child(`${thumb?.rel ? target : p.page} / ${p.pages}`))
           .child(stepBtn(`fe-dv-next-${pfx}`, "›", target < p.pages, target + 1).tooltip("下一页 (→/↓/Space)")))
         .when(!pending, (el) => el
-          .child(div().w(1).h(14).mx(2).bg(t.border))
+          .child(div().w(1).h(16).mx(2).bg(t.border))
           .child(modeChip(`fe-dv-m-page-${pfx}`, "适应页面", "fit-page", "整页居中完整显示（适合 PPT / 概览）"))
           .child(modeChip(`fe-dv-m-width-${pfx}`, "适应宽度", "fit-width", "居中铺宽阅读（适合 A4 PDF / Word）"))
           .child(modeChip(`fe-dv-m-100-${pfx}`, "100%", "actual", "原始 100% 大小"))
-          .child(div().id(`fe-dv-zout-${pfx}`).w(22).h(22).flex().items_center().justify_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+          .child(div().id(`fe-dv-zout-${pfx}`).w(22).h(24).flex().items_center().justify_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
             .tooltip("缩小 (-)").on_click((_e, cx) => dv.viewer.stepZoom(-1, cx)).child("−"))
-          .child(div().id(`fe-dv-zoom-${pfx}`).px(4).h(22).flex().items_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+          .child(div().id(`fe-dv-zoom-${pfx}`).px(4).h(24).flex().items_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
             .tooltip("切换适应页面 / 适应宽度 (0 重置)").on_click((_e, cx) => dv.viewer.toggleFit(null, cx))
             .child(scale ? `${Math.round(scale * 100)}%` : ""))
-          .child(div().id(`fe-dv-zin-${pfx}`).w(22).h(22).flex().items_center().justify_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+          .child(div().id(`fe-dv-zin-${pfx}`).w(22).h(24).flex().items_center().justify_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
             .tooltip("放大 (+)").on_click((_e, cx) => dv.viewer.stepZoom(1, cx)).child("+")))
         .child(div().flex_1())
         .child(div().flex_none().text_size(11).text_color(t.dim).child(dvBytes(p.size)))
@@ -4402,7 +4402,7 @@ export default class FileEditor extends View {
         : { left: [0, 0, 0.5, 1], right: [0.5, 0, 0.5, 1], up: [0, 0, 1, 0.5], down: [0, 0.5, 1, 0.5] }[z.edge];
       out.push(div().absolute().left(pct(box[0])).top(pct(box[1])).w(pct(box[2])).h(pct(box[3])).p(4)
         .child(h_flex().size_full().items_center().justify_center().rounded(8).border(2).border_color(t.accent).bg(tint(t.accent, "26"))
-          .child(div().px(10).py(5).rounded(6).bg(t.popover).border(1).border_color(t.border).text_size(12).text_color(t.foreground)
+          .child(div().px(12).py(4).rounded(6).bg(t.popover).border(1).border_color(t.border).text_size(12).text_color(t.foreground)
             .child(z.side ? "Move here" : SPLIT_SAYS[z.edge]))));
     }
     out.push(h_flex().absolute().left(g.at.x + 12).top(g.at.y + 14).h(24).px(8).gap(6).items_center().rounded(6)
@@ -4456,7 +4456,7 @@ export default class FileEditor extends View {
       .on_mouse_down("back", (_e, cx) => { this.cycle(-1, cx, side); cx.notify(); })
       .on_mouse_down("forward", (_e, cx) => { this.cycle(1, cx, side); cx.notify(); })
       .child(this.strip(t, side))
-      .when(acts.length > 0, el => el.child(h_flex().id(`fe-acts-${k}`).w_full().min_w(0).h(30).flex_none().px(8).gap(2).items_center().justify_end()
+      .when(acts.length > 0, el => el.child(h_flex().id(`fe-acts-${k}`).w_full().min_w(0).h(32).flex_none().px(8).gap(2).items_center().justify_end()
         .border_b(1).border_color(t.border).bg(t.surface).overflow_x_scroll().children(acts)))
       .when(Boolean(d?.state && d.markdown && !d.preview && !d.readonly), el => el.child(this.tools(t, side)))
       .child(v_flex().relative().flex_1().min_w(0).min_h(0).overflow_hidden()
@@ -4490,7 +4490,7 @@ export default class FileEditor extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
           .child(this.notice(t, d, true))))
-        .when(Boolean(d?.state && d.readonly && !(d.preview && d.kind === "html")), el => el.child(div().absolute().top(6).right(12).px(10).py(4).rounded(6).bg(t.popover).border_1().border_color(t.border).shadow_xs().text_size(11).text_color(t.dim)
+        .when(Boolean(d?.state && d.readonly && !(d.preview && d.kind === "html")), el => el.child(div().absolute().top(6).right(12).px(12).py(4).rounded(6).bg(t.popover).border_1().border_color(t.border).shadow_xs().text_size(11).text_color(t.dim)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(d.readonly))))
       .when(Boolean(d), el => el.child(this.statusBar(t, d.of ?? d, side.k)))

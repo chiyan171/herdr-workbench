@@ -1922,7 +1922,7 @@ export default class Files extends View {
   renderTreeRow(t, r, highlight) {
     const { path, entry, depth, open, ignored, icon, mark } = r;
     const isSel = path === highlight;
-    return h_flex().w_full().min_w(0).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer()
+    return h_flex().w_full().min_w(0).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(8).items_center().rounded(8).cursor_pointer()
       .drag_paths([r.absolute], { on: this.on })
       .when(isSel, el => el.bg(t.selected))
       .when(!isSel, el => el.hover(st => st.bg(t.hover)))
@@ -1934,7 +1934,7 @@ export default class Files extends View {
       // 进入 on the selected folder, at the row's end. No handler can live in a virtual list's
       // row: the list's on_item_click takes it, by where the press was (treePress()).
       .when(entry.dir && isSel, el => el.child(h_flex().w(ENTER_W).h(20).flex_none().items_center().justify_center().rounded(4)
-        .bg(t.raised).text_size(10.5).text_color(t.muted).hover(st => st.bg(t.hover).text_color(t.foreground))
+        .bg(t.raised).text_size(11).text_color(t.muted).hover(st => st.bg(t.hover).text_color(t.foreground))
         .child("进入 ›")));
   }
 
@@ -2009,7 +2009,7 @@ export default class Files extends View {
     const d = this.doc, idx = d.index;
     const { counts, plan, favSet } = this.getDocView();
     const codes = plan.codes, rootName = this.root?.split(/[\\/]/).pop() ?? "", now = Date.now();
-    const pill = (id, text, on, onClick) => h_flex().id(id).h(22).px(7).items_center().rounded(6).border_1().cursor_pointer().text_size(11)
+    const pill = (id, text, on, onClick) => h_flex().id(id).h(24).px(8).items_center().rounded(6).border_1().cursor_pointer().text_size(11)
       .when(on, el => el.bg(t.selected).border_color(t.accent).text_color(t.foreground).font_medium())
       .when(!on, el => el.bg(t.raised).border_color(t.border).text_color(t.muted).hover(st => st.bg(t.hover)))
       .on_click(onClick).child(text);
@@ -2032,34 +2032,34 @@ export default class Files extends View {
         const collapsed = d.query.trim() ? false : d.collapsed.has(m.id);
         return h_flex().h(DOC_ROW_H).w_full().px(8).pt(4).gap(6).items_center().rounded(6).cursor_pointer().hover(st => st.bg(t.hover))
           .child(svg(`mods/file-explorer/chevron-${collapsed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
-          .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.muted).child(m.label))
-          .child(div().px(6).py(1).rounded(10).bg(t.raised).text_size(10.5).text_color(t.dim).flex_none().child(String(plan.groupCounts[m.ci] ?? 0)));
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.muted).child(m.label))
+          .child(div().px(6).py(2).rounded(8).bg(t.raised).text_size(11).text_color(t.dim).flex_none().child(String(plan.groupCounts[m.ci] ?? 0)));
       }
       const abs = this.root ? ops.under(this.root, m.path) : m.path;
       const mark = this.git.marks[abs]?.mark ?? null, ignored = this.inIgnored || this.git.ignored.has(abs);
       const icon = fileIcon(m.name, m.dir ? m.dir.slice(m.dir.lastIndexOf("/") + 1) : rootName, dark);
       const meta = [m.dir || ".", docs.formatRelativeTime(m.mtime, now), m.size > 0 ? docs.formatSize(m.size) : ""].filter(Boolean).join(" · ");
-      return h_flex().h(DOC_ROW_H).w_full().px(8).gap(7).items_center().rounded(6).cursor_pointer()
+      return h_flex().h(DOC_ROW_H).w_full().px(8).gap(8).items_center().rounded(6).cursor_pointer()
         .when(m.path === active, el => el.bg(t.selected)).when(m.path !== active, el => el.hover(st => st.bg(t.hover)))
         .child(image(icon).size(16).flex_none().when(ignored, el => el.opacity(0.45)))
         .child(v_flex().flex_1().min_w(0).justify_center()
-          .child(div().truncate().text_size(12.5).text_color(ignored ? t.dim : t.foreground).child(m.name))
-          .child(div().truncate().text_size(10.5).text_color(t.dim).child(meta)))
+          .child(div().truncate().text_size(13).text_color(ignored ? t.dim : t.foreground).child(m.name))
+          .child(div().truncate().text_size(11).text_color(t.dim).child(meta)))
         .when(favSet.has(m.path), el => el.child(div().flex_none().text_size(11).text_color(t.accent).child("★")))
         .when(Boolean(mark), el => el.child(div().flex_none().text_size(11).text_color(markColor(t, mark)).child(mark)));
     };
     const emptyText = d.error || (d.syncing && !idx.items.length ? "正在后台索引项目文档…" : d.cat === "fav" && !d.query.trim() ? "暂无收藏文档（右键文档可收藏）" : d.query.trim() ? "未找到匹配的文档" : this.root ? "当前目录未发现文档" : "No folder");
     const statusText = d.syncing && idx.items.length ? "同步中…" : d.cat === "recent" && plan.recentFallback ? "按最近修改" : `${counts.all} 份`;
     return v_flex().id("files-docs").flex_1().min_h(0).overflow_hidden()
-      .child(h_flex().px(8).pt(7).pb(5).gap(5).items_center().flex_none()
-        .child(h_flex().h(26).flex_1().min_w(0).pl(8).pr(4).gap(3).items_center().rounded(6).border_1().border_color(d.focused ? t.accent : t.border).bg(t.background)
+      .child(h_flex().px(8).pt(8).pb(4).gap(6).items_center().flex_none()
+        .child(h_flex().h(28).flex_1().min_w(0).pl(8).pr(4).gap(4).items_center().rounded(6).border_1().border_color(d.focused ? t.accent : t.border).bg(t.background)
           .child(Input.new(d.input).flex_1().min_w(0).text_size(12).text_color(t.foreground))
-          .when(Boolean(d.rawQuery || d.input.value()), el => el.child(div().id("docs-clear").flex_none().px(4).py(1).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover(st => st.bg(t.hover).text_color(t.foreground)).tooltip("清空筛选")
+          .when(Boolean(d.rawQuery || d.input.value()), el => el.child(div().id("docs-clear").flex_none().px(4).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover(st => st.bg(t.hover).text_color(t.foreground)).tooltip("清空筛选")
             .on_click((_e, cx) => { cx.stop_propagation(); d.qTurn++; d.input.set_value(""); d.rawQuery = d.query = ""; d.scroll.scroll_to_item(0); d.input.focus(); cx.notify(); }).child("✕"))))
-        .child(h_flex().id("docs-fulltext").h(26).px(7).flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border).cursor_pointer().text_size(11).text_color(t.muted).hover(st => st.bg(t.hover)).tooltip("在 Search 面板中全文搜索当前关键词").on_click(() => this.openFullTextSearch()).child("全文"))
+        .child(h_flex().id("docs-fulltext").h(28).px(8).flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border).cursor_pointer().text_size(11).text_color(t.muted).hover(st => st.bg(t.hover)).tooltip("在 Search 面板中全文搜索当前关键词").on_click(() => this.openFullTextSearch()).child("全文"))
         .child(h_flex().id("docs-refresh").size(26).flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border).cursor_pointer().text_size(12).text_color(t.muted).hover(st => st.bg(t.hover)).tooltip("重新扫描项目文档").on_click((_e, cx) => this.ensureDocs(cx, { force: true })).child("↻")))
-      .child(h_flex().px(8).pb(5).gap(4).items_center().flex_none().children(sorts)
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(10.5).text_color(t.dim).child(statusText)))
+      .child(h_flex().px(8).pb(4).gap(4).items_center().flex_none().children(sorts)
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(11).text_color(t.dim).child(statusText)))
       .child(h_flex().px(8).pb(6).gap(4).flex_wrap().flex_none().border_b(1).border_color(t.border).children(chips))
       .child(codes.length > 0
         ? div().relative().flex_1().w_full().min_h(0).overflow_hidden()
@@ -2070,7 +2070,7 @@ export default class Files extends View {
               .on_item_secondary_click((k) => { if (!k.startsWith("f:") || !this.root) return; const path = k.slice(2), ch = this.git.marks[ops.under(this.root, path)]; this.menu({ path, dir: false, diff: ch ? { root: this.git.checkout, path: ch.path, group: ch.group } : null }); })))
           .child(scrollLane("files-docs-list"))
         : v_flex().flex_1().min_h(0).p(12).child(div().text_size(12).text_color(t.dim).child(emptyText)))
-      .when(idx.truncated, el => el.child(div().px(10).py(4).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim).child(`最多展示 ${docs.MAX_DOCS.toLocaleString()} 个文档`)));
+      .when(idx.truncated, el => el.child(div().px(12).py(4).border_t(1).border_color(t.border).text_size(11).text_color(t.dim).child(`最多展示 ${docs.MAX_DOCS.toLocaleString()} 个文档`)));
   }
 
   render(cx) {
@@ -2141,8 +2141,13 @@ export default class Files extends View {
     // Bare in the sheet, as Herdr's own Files: no frame of its own, a 32 px header with no line.
     // A window (`props().overlay`) is never in the sheet; `props().bare` says so outright.
     const p = props(), bare = this.bare = p?.bare === true || (!p?.overlay && inSheet());
-    return v_flex().id("files").track_focus(this.handle).on_key_down((e, cx) => this.treeKey(e, cx)).size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
-      .when(!bare, el => el.rounded(10).border_1().border_color(t.border))
+    const narrow = Boolean(this._narrow);
+    return v_flex().id("files").track_focus(this.handle).on_key_down((e, cx) => this.treeKey(e, cx)).size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+      .on_size_change(({ width }, cx) => {
+        const next = width > 0 && width < 290;
+        if (this._narrow !== next) { this._narrow = next; cx.notify(); }
+      })
+      .when(!bare, el => el.rounded(8).border_1().border_color(t.border))
       // Only while an entry is pressed: every move in the window is a call into the script.
       .when(Boolean(this.drag), el => el
         .on_window_mouse_move((e, cx) => this.follow(e, cx))
@@ -2154,24 +2159,24 @@ export default class Files extends View {
       // Space), so this stays beside follow()'s.
       .on_mouse_down("left", (e, cx) => { const d = this.drag; if (d && (d.x !== e.position.x || d.y !== e.position.y)) this.still(cx); })
       .on_mouse_down_out((_e, cx) => this.still(cx))
-      .child(h_flex().id("files-head").h(bare ? BARE_HEAD : 42).flex_none().px(10).gap(6).items_center()
-        .when(bare, el => el.text_size(12.5))
+      .child(h_flex().id("files-head").h(bare ? BARE_HEAD : 36).flex_none().px(narrow ? 8 : 12).gap(narrow ? 4 : 6).items_center()
+        .when(bare, el => el.text_size(13))
         .when(!bare, el => el.border_b(1).border_color(t.border))
         .on_mouse_down("right", () => this.menu())
-        .child(h_flex().p(2).rounded(7).bg(t.raised).gap(2).flex_none()
-          .child(h_flex().id("files-mode-tree").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+        .child(h_flex().p(2).rounded(8).bg(t.raised).gap(2).flex_none()
+          .child(h_flex().id("files-mode-tree").h(24).px(narrow ? 6 : 8).items_center().rounded(6).cursor_pointer().text_size(12)
             .when(!isDocs, el => el.bg(t.selected).text_color(t.foreground).font_semibold())
             .when(isDocs, el => el.text_color(t.muted).hover(st => st.bg(t.hover)))
             .tooltip("文件树视图")
             .on_click((_e, cx) => this.setViewMode("tree", cx))
             .child("Files"))
-          .child(h_flex().id("files-mode-docs").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+          .child(h_flex().id("files-mode-docs").h(24).px(narrow ? 6 : 8).items_center().rounded(6).cursor_pointer().text_size(12)
             .when(isDocs, el => el.bg(t.selected).text_color(t.foreground).font_semibold())
             .when(!isDocs, el => el.text_color(t.muted).hover(st => st.bg(t.hover)))
             .tooltip("文档归类与搜索")
             .on_click((_e, cx) => this.setViewMode("docs", cx))
             .child("Docs"))
-          .child(h_flex().id("files-mode-search").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+          .child(h_flex().id("files-mode-search").h(24).px(narrow ? 6 : 8).items_center().rounded(6).cursor_pointer().text_size(12)
             .text_color(t.muted).hover(st => st.bg(t.hover))
             .tooltip(keyOf(`${SEARCH}.open`) ? `项目全文搜索与替换 (${keyOf(`${SEARCH}.open`)})` : "项目全文搜索与替换")
             .on_click(() => {
@@ -2184,45 +2189,45 @@ export default class Files extends View {
           const ready = !mInfo || mInfo.layout === "ready";
           // The SSH host chip shared with Agents and Git (hostTint): server icon, one color per host, grey offline.
           const ink = ready ? (t[hostTint(this.on)] ?? t.accent) : t.dim;
-          return el.child(h_flex().id("fe-remote-badge").h(18).px(5).gap(3).flex_none().items_center().rounded(5).bg(tint(ink, "1F")).text_size(10.5).font_medium().text_color(ink)
+          return el.child(h_flex().id("fe-remote-badge").h(20).px(6).gap(4).flex_none().items_center().rounded(6).bg(tint(ink, "1F")).text_size(11).font_medium().text_color(ink)
             .tooltip(ready ? `SSH 远程机 ${this.on} · 已连接` : `SSH 远程机 ${this.on} · 未连接 (${mInfo.layout})`)
             .child(svg("mods/workspace-chrome/server.svg").size(10).flex_none())
-            .child(this.on));
+            .when(!narrow, (b) => b.child(this.on)));
         })
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11).text_color(t.dim).child(narrow ? "" : (this.root?.split(/[\\/]/).pop() ?? "")))
         .when(!this.on && !isDocs && Boolean(this.root), el => el.child(this.refreshButton(t, "files-refresh")))
         .when(Boolean(active), el => el.child(h_flex().id("files-reveal").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
           .hover(st => st.bg(t.hover)).tooltip("Reveal active file in Files").on_click((_e, cx) => this.reveal(cx))
           .child(svg("mods/file-explorer/reveal.svg").size(15).text_color(t.muted))))
-        .child(h_flex().id("files-open-tab").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
+        .child(h_flex().id("files-open-tab").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
           .hover(st => st.bg(t.hover).text_color(t.foreground))
           .tooltip(this.wideDock ? "收起宽屏左侧目录并停靠回右侧 Files 边栏（保留全部已开文档标签）" : "在宽屏 Files 工作台打开（左侧可调宽目录 + 右侧多文档标签）")
           .on_click(() => run(this.wideDock ? "tabs-names.dock-files" : "tabs-names.open-files-wide"))
-          .child(this.wideDock ? "↙ 侧边栏" : "↗ 宽屏")))
+          .child(this.wideDock ? (narrow ? "↙" : "↙ 侧边栏") : (narrow ? "↗" : "↗ 宽屏"))))
       .when(this.pathBarShown(), el => el.child(h_flex().id("fe-remote-path-bar").flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.background)
-        .child(h_flex().id("fe-remote-up").h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).bg(t.raised).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .child(h_flex().id("fe-remote-up").h(20).px(6).flex_none().items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted).bg(t.raised).hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("返回上一级目录")
           .on_click((_e, cx) => this.upDir(cx)).child("↑"))
-        .child(div().flex_1().min_w(0).child(Input.new(this.remotePathInput).h(21).text_size(11)))
-        .child(h_flex().id("fe-remote-go").h(20).px(6).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).bg(t.raised).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .child(div().flex_1().min_w(0).child(Input.new(this.remotePathInput).h(20).text_size(11)))
+        .child(h_flex().id("fe-remote-go").h(20).px(6).flex_none().items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted).bg(t.raised).hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => {
             const nextDir = this.remotePathInput.value().trim();
             if (nextDir) this.setSpaceDir(this.context?.space, nextDir, cx);
           }).child("跳转"))
         // Locally the header has ↻ already.
         .when(Boolean(this.on), x => x.child(this.refreshButton(t, "fe-remote-refresh")))
-        .when(Boolean(this.context?.space && this.spacePathOverrides[this.context.space]), x => x.child(h_flex().id("fe-remote-reset").h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .when(Boolean(this.context?.space && this.spacePathOverrides[this.context.space]), x => x.child(h_flex().id("fe-remote-reset").h(20).px(6).flex_none().items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("回到当前 Space 默认目录")
           .on_click((_e, cx) => this.resetSpaceDir(this.context?.space, cx)).child("重置")))))
       .child(isDocs
         ? this.renderDocs(t, active, dark, cx)
-        : v_flex().id("files-tree").flex_1().min_h(0).overflow_hidden().border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR).rounded_b(10)
+        : v_flex().id("files-tree").flex_1().min_h(0).overflow_hidden().border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR).rounded_b(8)
           .on_mouse_down("left", (e) => this.treePress(e))
           .on_mouse_up("left", (_e, cx) => this.still(cx))
           .on_drop((e, cx) => this.dropped(e.paths, "", cx))
           .child(treeRows.length > 0
             ? div().flex_1().w_full().min_h(0).relative().overflow_hidden()
-              .child(div().absolute().inset_0().p(5)
+              .child(div().absolute().inset_0().p(6)
                 .child(v_virtual_list("files-tree-vlist", treeRows.length, 28, (i) => treeRows[i].path, (range) => {
                   const out = [];
                   for (let i = range.start; i < Math.min(treeRows.length, range.end); i++) {

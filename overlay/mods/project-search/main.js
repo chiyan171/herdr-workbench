@@ -848,15 +848,15 @@ export default class ProjectSearch extends View {
 
   form(t) {
     const o = this.opt, bad = Boolean(this.error?.pattern);
-    const field = (state, name, clearId, clearTip, onClear) => h_flex().h(26).flex_1().min_w(60).pl(8).pr(4).gap(3).items_center().rounded(6).border_1()
+    const field = (state, name, clearId, clearTip, onClear) => h_flex().h(28).flex_1().min_w(60).pl(8).pr(4).gap(4).items_center().rounded(6).border_1()
       .border_color(name === "query" && bad ? t.blocked : this.field === name ? t.accent : t.input).bg(t.background)
-      .child(Input.new(state).flex_1().min_w(0).text_size(12.5).text_color(t.foreground))
-      .when(Boolean(state.value()), (el) => el.child(div().id(clearId).flex_none().px(4).py(1).rounded(4).cursor_pointer().text_size(11).text_color(t.dim)
+      .child(Input.new(state).flex_1().min_w(0).text_size(13).text_color(t.foreground))
+      .when(Boolean(state.value()), (el) => el.child(div().id(clearId).flex_none().px(4).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(clearTip)
         .on_click((_e, cx) => { cx.stop_propagation(); onClear(cx); state.focus(); cx.notify(); }).child("✕")));
     const can = this.canReplace() && this.result.count > 0;
     return v_flex().id("ps-form").flex_none().px(8).pt(8).pb(6).gap(6)
-      .child(h_flex().gap(3).items_center()
+      .child(h_flex().gap(4).items_center()
         .child(this.icon(t, "ps-replacing", o.replacing ? ICON.down : ICON.right, o.replacing ? "Hide the replace row" : "Replace", (cx) => {
           o.replacing = !o.replacing;
           this.keep();
@@ -867,13 +867,13 @@ export default class ProjectSearch extends View {
         .child(this.button(t, "ps-cs", "Aa", "Match case", (cx) => this.flip("cs", cx), { on: o.cs }))
         .child(this.button(t, "ps-word", "ab", "Match whole words", (cx) => this.flip("word", cx), { on: o.word }))
         .child(this.button(t, "ps-regex", ".*", "Regular expression", (cx) => this.flip("regex", cx), { on: o.regex })))
-      .when(o.replacing, (el) => el.child(h_flex().gap(3).items_center().pl(25)
+      .when(o.replacing, (el) => el.child(h_flex().gap(4).items_center().pl(24)
         .child(field(this.to, "to", "ps-to-clear", "清空替换内容", () => { this.to.set_value(""); this.keep(); }))
         .child(this.icon(t, "ps-all", ICON.all, can ? "Replace all" : "Replace all: when the search is done", () => this.askAll(), { off: !can }))))
-      .when(o.details, (el) => el.child(v_flex().gap(6).pl(25)
+      .when(o.details, (el) => el.child(v_flex().gap(6).pl(24)
         .child(field(this.include, "include", "ps-inc-clear", "清空包含路径过滤", (cx) => { this.include.set_value(""); this.keep(); this.go(cx); }))
         .child(field(this.exclude, "exclude", "ps-exc-clear", "清空排除路径过滤", (cx) => { this.exclude.set_value(""); this.keep(); this.go(cx); }))
-        .child(h_flex().id("ps-ignored").h(22).gap(7).items_center().cursor_pointer().text_size(12).text_color(o.ignored ? t.foreground : t.muted)
+        .child(h_flex().id("ps-ignored").h(24).gap(8).items_center().cursor_pointer().text_size(12).text_color(o.ignored ? t.foreground : t.muted)
           .tooltip("Also search what git ignores: node_modules, build output")
           .on_click((_e, cx) => { this.flip("ignored", cx); cx.notify(); })
           .child(h_flex().size(14).flex_none().items_center().justify_center().rounded(4).border_1().border_color(o.ignored ? t.accent : t.input).bg(o.ignored ? t.accent : t.background)
@@ -897,8 +897,8 @@ export default class ProjectSearch extends View {
       if (r.capped) text += " · there are more";
       if (waiting) text += " · searching…"; else if (!this.fresh()) text += " · ↩ to search again";
     }
-    return h_flex().id("ps-status").h(26).flex_none().pl(12).pr(8).gap(4).items_center().border_b(1).border_color(t.border)
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(color).tooltip(text).child(text))
+    return h_flex().id("ps-status").h(28).flex_none().pl(12).pr(8).gap(4).items_center().border_b(1).border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(color).tooltip(text).child(text))
       .when(Boolean(undo) && !this.busy, (el) => el.child(this.button(t, "ps-undo", "Undo replace", `Put back the ${count(undo.count, "match", "matches")} last replaced`, (cx) => this.unreplace(cx))))
       .child(this.icon(t, "ps-details", ICON.more, o.details ? "Hide the filters" : "Filter the files searched", (cx) => {
         o.details = !o.details;
@@ -911,7 +911,7 @@ export default class ProjectSearch extends View {
   // Virtualized row (26px fixed height, zero .id() on virtual root/inner nodes per GPUI-6).
   row(t, row, s) {
     const { f, m, key } = row, on = this.cursor === key;
-    const base = (el) => el.w_full().h(26).flex_none().items_center().cursor_pointer()
+    const base = (el) => el.w_full().h(28).flex_none().items_center().cursor_pointer()
       .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((st) => st.bg(t.hover)))
       .drag_paths([ops.under(s.root, f.path)], { on: s.on });
@@ -920,26 +920,26 @@ export default class ProjectSearch extends View {
       return base(h_flex().pl(6).pr(6).gap(6).rounded(6))
         .child(svg(folded ? ICON.right : ICON.down).size(12).flex_none().text_color(t.dim))
         .child(div().min_w(0).truncate().text_color(t.foreground).child(ops.base(f.path)))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(dir))
-        .child(div().flex_none().h(17).min_w(17).px(5).rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).text_center().child(num(f.matches.length)));
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(dir))
+        .child(div().flex_none().h(16).min_w(17).px(6).rounded(8).bg(t.raised).text_size(11).text_color(t.muted).text_center().child(num(f.matches.length)));
     }
     const becomes = s.replace && m.start >= 0 && typeof m.to === "string", p = search.pieces(m);
-    return base(h_flex().pl(24).pr(6).gap(6).rounded(5))
+    return base(h_flex().pl(24).pr(6).gap(6).rounded(6))
       .child(h_flex().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().font_family(s.mono).text_size(12).text_color(t.muted)
         .child(div().flex_none().child(p.before))
-        .child(div().flex_none().px(1).rounded(3).text_color(t.foreground)
+        .child(div().flex_none().px(2).rounded(4).text_color(t.foreground)
           .when(becomes, (el) => el.bg(tint(t.ansi1, "40")).line_through())
           .when(!becomes, (el) => el.bg(t.selection))
           .child(p.shown))
-        .when(becomes && m.to !== "", (el) => el.child(div().flex_none().px(1).rounded(3).bg(tint(t.ansi2, "40")).text_color(t.foreground).child(clip(m.to.replace(/[\t\r\n]/g, " "), 120))))
+        .when(becomes && m.to !== "", (el) => el.child(div().flex_none().px(2).rounded(4).bg(tint(t.ansi2, "40")).text_color(t.foreground).child(clip(m.to.replace(/[\t\r\n]/g, " "), 120))))
         .child(div().flex_1().min_w(0).truncate().child(p.after)))
-      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(m.line)));
+      .child(div().flex_none().text_size(11).text_color(t.dim).child(String(m.line)));
   }
 
   list(t) {
     const r = this.result, rows = this.rows();
     const s = { root: r?.root, on: r?.on ?? null, replace: this.canReplace(), mono: settings().font_family };
-    const say = (text) => div().p(10).text_size(12).text_color(t.dim).child(text);
+    const say = (text) => div().p(12).text_size(12).text_color(t.dim).child(text);
     if (!rows.length) {
       const qVal = this.query.value();
       const emptyMsg = !this.ctx ? (this.placed ? "No folder to search." : "")
@@ -947,11 +947,11 @@ export default class ProjectSearch extends View {
         : this.running ? "Searching…"
         : !qVal ? (this.ctx?.auto ? "Type to search every file of the project. What git ignores is left out." : "Type, then press ↩ to search this folder: it is not in a repository.")
         : r ? "No matching results found." : "Press ↩ to search.";
-      return v_flex().id("ps-list-empty").flex_1().min_h(0).p(5)
+      return v_flex().id("ps-list-empty").flex_1().min_h(0).p(6)
         .when(Boolean(emptyMsg), (el) => el.child(say(emptyMsg)));
     }
     return div().relative().flex_1().min_h(0).w_full().overflow_hidden()
-      .child(div().absolute().inset_0().px(5).py(4)
+      .child(div().absolute().inset_0().px(6).py(4)
         .child(v_virtual_list("ps-results-vlist", rows.length, 26, (i) => rows[i].key, (range) => {
           const out = [];
           for (let i = range.start; i < Math.min(rows.length, range.end); i++) {
@@ -995,15 +995,20 @@ export default class ProjectSearch extends View {
     // with no line. A window (`props().overlay`, a pinned folder) is never in the sheet;
     // `props().bare` says so outright.
     const bare = p?.bare === true || (!p?.overlay && !this.fixed && inSheet());
-    return v_flex().id("project-search").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
-      .when(!bare, (el) => el.rounded(10).border_1().border_color(t.border))
+    const narrow = Boolean(this._narrow);
+    return v_flex().id("project-search").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+      .on_size_change(({ width }, cx) => {
+        const next = width > 0 && width < 290;
+        if (this._narrow !== next) { this._narrow = next; cx.notify(); }
+      })
+      .when(!bare, (el) => el.rounded(8).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
-      .child(h_flex().id("ps-head").h(bare ? 32 : 42).flex_none().px(10).gap(4).items_center()
-        .when(bare, (el) => el.text_size(12.5))
+      .child(h_flex().id("ps-head").h(bare ? 32 : 36).flex_none().px(narrow ? 8 : 12).gap(4).items_center()
+        .when(bare, (el) => el.text_size(13))
         .when(!bare, (el) => el.border_b(1).border_color(t.border))
-        .child(h_flex().p(2).rounded(7).bg(t.raised).gap(2).flex_none()
-          .child(h_flex().id("ps-mode-tree").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+        .child(h_flex().p(2).rounded(8).bg(t.raised).gap(2).flex_none()
+          .child(h_flex().id("ps-mode-tree").h(24).px(narrow ? 6 : 8).items_center().rounded(6).cursor_pointer().text_size(12)
             .text_color(t.muted).hover((st) => st.bg(t.hover))
             .tooltip("文件树视图")
             .on_click(() => {
@@ -1011,7 +1016,7 @@ export default class ProjectSearch extends View {
               this.showFiles(this.back);
             })
             .child("Files"))
-          .child(h_flex().id("ps-mode-docs").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+          .child(h_flex().id("ps-mode-docs").h(24).px(narrow ? 6 : 8).items_center().rounded(6).cursor_pointer().text_size(12)
             .text_color(t.muted).hover((st) => st.bg(t.hover))
             .tooltip("文档归类与搜索")
             .on_click(() => {
@@ -1019,21 +1024,21 @@ export default class ProjectSearch extends View {
               this.showFiles(this.back);
             })
             .child("Docs"))
-          .child(h_flex().id("ps-mode-search").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+          .child(h_flex().id("ps-mode-search").h(24).px(narrow ? 6 : 8).items_center().rounded(6).cursor_pointer().text_size(12)
             .bg(t.selected).text_color(t.foreground).font_semibold()
             .tooltip("项目全文搜索与替换")
             .child("Search")))
-        .child(div().flex_1().min_w(0).truncate().text_right().pr(4).text_size(bare ? 12 : 11.5).text_color(t.dim).child(c ? `${c.on ? `${c.on}: ` : ""}${c.name}` : ""))
+        .child(div().flex_1().min_w(0).truncate().text_right().pr(4).text_size(bare ? 12 : 11).text_color(t.dim).child(narrow ? "" : (c ? `${c.on ? `${c.on}: ` : ""}${c.name}` : "")))
         .child(this.icon(t, "ps-refresh", ICON.refresh, "Search again", (cx) => this.go(cx), { off: !this.query.value() || !c }))
         .child(this.icon(t, "ps-fold", all ? ICON.expand : ICON.collapse, all ? "Expand all" : "Collapse all", () => {
           this.folded = all ? new Set() : new Set(r.files.map((f) => f.path));
           this.foldedRev++;
         }, { off: !r?.files.length }))
         .child(this.icon(t, "ps-clear", ICON.x, "Clear the search", (cx) => { this.query.set_value(""); this.query.focus(); this.keep(); this.go(cx); }, { off: !this.query.value() }))
-        .when(wideDock, (el) => el.child(h_flex().id("ps-dock-files").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
+        .when(wideDock, (el) => el.child(h_flex().id("ps-dock-files").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
           .hover((st) => st.bg(t.hover).text_color(t.foreground))
           .tooltip("收起宽屏左侧目录并停靠回右侧 Files 边栏（保留全部已开文档标签）")
-          .on_click(() => run("tabs-names.dock-files")).child("↙ 侧边栏"))))
+          .on_click(() => run("tabs-names.dock-files")).child(narrow ? "↙" : "↙ 侧边栏"))))
       .child(this.form(t))
       .child(this.status(t))
       .child(this.list(t));

@@ -70,15 +70,15 @@ export function bindEscape(mod, keys, cx) {
 /** The question, over the whole panel. */
 export function leaveQuestion(view, t, words = ZH) {
   const hold = (el) => el.on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_mouse_up("left", (_e, cx) => cx.stop_propagation());
-  const button = (id, bg, fg, act) => hold(h_flex().id(`leave-${id}`)).h(26).px(11).flex_none().items_center().rounded(6).cursor_pointer()
-    .bg(bg).text_size(11.5).font_medium().text_color(fg).hover((s) => s.opacity(0.88))
+  const button = (id, bg, fg, act) => hold(h_flex().id(`leave-${id}`)).h(28).px(12).flex_none().items_center().rounded(6).cursor_pointer()
+    .bg(bg).text_size(12).font_medium().text_color(fg).hover((s) => s.opacity(0.88))
     .on_click((_e, cx) => { cx.stop_propagation(); act(cx); cx.notify(); }).child(words[id]);
   return hold(div().id("leave-form")).absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
-    .child(hold(v_flex().id("leave-card")).w(340).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+    .child(hold(v_flex().id("leave-card")).w(340).p(16).gap(8).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
       .child(h_flex().gap(8).items_center()
         .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(words.title))
-        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(words.keys)))
-      .child(div().text_size(11.5).text_color(t.muted).child(words.detail))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(words.keys)))
+      .child(div().text_size(12).text_color(t.muted).child(words.detail))
       .child(h_flex().pt(4).gap(8).justify_end()
         .child(button("drop", t.raised, t.ansi1, (cx) => { const go = view.leaving; view.leaving = null; view.endForm(); go?.(cx); }))
         // A save that was refused leaves the form open; one that takes a while (`saving`) goes on by itself.

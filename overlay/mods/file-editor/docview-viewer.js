@@ -39,12 +39,12 @@ export function renderStrip(p, strip, where, idPrefix = "0", scrollHandle = null
   const items = [];
   for (let n = 1; n <= p.pages; n++) {
     const th = strip.thumbs?.[n - 1], active = n === p.page;
-    items.push(v_flex().id(`fe-dv-thumb-${idPrefix}-${n}`).flex_none().w(THUMB_W).items_center().gap(2).p(3).rounded(6).cursor_pointer()
+    items.push(v_flex().id(`fe-dv-thumb-${idPrefix}-${n}`).flex_none().w(THUMB_W).items_center().gap(2).p(4).rounded(6).cursor_pointer()
       .border_1().border_color(active ? t.accent : "#00000000")
       .when(active, (el) => el.bg(t.selected))
       .when(!active, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click((_e, cx) => strip.go(n, cx))
-      .child(div().w(THUMB_W - 8).h(THUMB_H - 18).flex().items_center().justify_center().bg(t.hover).rounded(3).overflow_hidden()
+      .child(div().w(THUMB_W - 8).h(THUMB_H - 18).flex().items_center().justify_center().bg(t.hover).rounded(4).overflow_hidden()
         .when(Boolean(th?.rel), (el) => el.child(image(th.rel).w(THUMB_W - 8).h(THUMB_H - 18))))
       .child(div().text_size(10).text_color(active ? t.foreground : t.dim).child(String(n))));
   }

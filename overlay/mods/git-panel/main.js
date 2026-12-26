@@ -1225,7 +1225,7 @@ export default class GitPanel extends View {
     const tip = note === "error" ? `刷新失败：${this.refreshNote.error}`
       : running ? "正在刷新…"
       : this.on ? `刷新：重新读取 SSH 远程机 ${this.on} 上的 Git 状态（不联网）` : "刷新：重新读取本地 Git 状态（不联网）";
-    return h_flex().id("git-refresh").flex_none().h(24).px(note === "done" || note === "error" ? 6 : 5).gap(3).items_center().rounded(6).text_size(11)
+    return h_flex().id("git-refresh").flex_none().h(24).px(note === "done" || note === "error" ? 6 : 5).gap(4).items_center().rounded(6).text_size(11)
       .text_color(ink).tooltip(tip).cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(note ? ink : t.foreground))
       .on_click((_e, cx) => { cx.stop_propagation(); this.manualRefresh(cx); cx.notify(); })
@@ -1776,7 +1776,7 @@ export default class GitPanel extends View {
     const palette = [t.ansi4, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi1, t.ansi12, t.ansi10, t.ansi13, t.ansi11, t.ansi14, t.ansi9];
     const color = palette[Math.abs(git.hash(name)) % palette.length];
     return div().flex_none().w(AVATAR).h(AVATAR).rounded(AVATAR / 2).bg(tint(color, "30")).flex().items_center().justify_center()
-      .text_size(8.5).font_semibold().text_color(color).child(git.initials(name));
+      .text_size(10).font_semibold().text_color(color).child(git.initials(name));
   }
 
   // One line of the graph, as a shape. The same few shapes make every row, so each is made
@@ -1808,14 +1808,14 @@ export default class GitPanel extends View {
     }
     const work = commit.sha === WORK, merge = commit.parents.length > 1;
     // HEAD is a ring; what is not committed, and a merge, are hollow; the rest are dots.
-    if (head) el.child(div().absolute().left(cx - 5).top(ROW / 2 - 5).w(10).h(10).rounded(5).bg(t.background).border(2).border_color(color));
+    if (head) el.child(div().absolute().left(cx - 5).top(ROW / 2 - 5).w(10).h(10).rounded(6).bg(t.background).border(2).border_color(color));
     else if (work || merge) el.child(div().absolute().left(cx - 4).top(ROW / 2 - 4).w(8).h(8).rounded(4).bg(t.background).border(1.5).border_color(color));
-    else el.child(div().absolute().left(cx - 3.5).top(ROW / 2 - 3.5).w(7).h(7).rounded(3.5).bg(color));
+    else el.child(div().absolute().left(cx - 3.5).top(ROW / 2 - 3.5).w(7).h(7).rounded(4).bg(color));
     return el;
   }
 
   pill(p, t, color) {
-    const el = h_flex().flex_shrink(1).min_w(28).max_w(104).h(17).px(5).gap(3).items_center().rounded(4).text_size(10.5);
+    const el = h_flex().flex_shrink(1).min_w(28).max_w(104).h(16).px(6).gap(4).items_center().rounded(4).text_size(11);
     if (p.kind === "tag") el.border_1().border_color(t.border).text_color(t.muted);
     else if (p.current) el.bg(color).text_color(t.background).font_semibold();
     else if (p.kind === "head") el.border_1().border_color(color).text_color(t.foreground);
@@ -1836,14 +1836,14 @@ export default class GitPanel extends View {
     // subject and ref labels can shrink around the lanes and trailing marks.
     const zoom = Number(settings()?.zoom) || 1;
     const wide = this.scroll?.viewport_size?.().width || widthHint || (this.size?.width ?? 0) / zoom;
-    const el = h_flex().w(wide > 0 ? wide : "auto").max_w_full().min_w(0).overflow_hidden().h(ROW).flex_none().pr(14).gap(6).items_center().cursor_pointer()
+    const el = h_flex().w(wide > 0 ? wide : "auto").max_w_full().min_w(0).overflow_hidden().h(ROW).flex_none().pr(12).gap(6).items_center().cursor_pointer()
       .when(selected, (e) => e.bg(t.selected))
       .when(!selected, (e) => e.hover((s) => s.bg(t.hover)))
       .child(this.cell(row, c, t, c.sha === this.status.oid));
     // Limit the ref labels to about half the row and let them shrink further on crowded rows.
     if (pills.length) el.child(h_flex().flex_shrink(1).min_w(0).max_w("52%").gap(4).items_center().overflow_hidden()
       .children(pills.slice(0, 2).map((p) => this.pill(p, t, this.color(t, row.color))))
-      .when(pills.length > 2, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${pills.length - 2}`))));
+      .when(pills.length > 2, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(`+${pills.length - 2}`))));
     if (work) {
       const n = this.status.staged.length + this.status.unstaged.length;
       el.child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`Uncommitted changes (${n})`));
@@ -1851,11 +1851,11 @@ export default class GitPanel extends View {
       el.child(div().flex_1().min_w(0).truncate().text_color(c.parents.length > 1 ? t.muted : t.foreground).child(c.subject));
       // Which end of a comparison the row is: both are selected and look the same.
       if (end) el.child(div().flex_none().text_size(10).text_color(t.accent).child(end));
-      if (runState) el.child(div().flex_none().w(6).h(6).rounded(3).bg(checkColor(t, runState)));
+      if (runState) el.child(div().flex_none().w(6).h(6).rounded(4).bg(checkColor(t, runState)));
       // The author, then the date in a column of its own width: the circles line up down
       // the list, whatever the dates are.
       el.child(this.author(c.author, t));
-      el.child(div().flex_none().min_w(AGO).flex().justify_end().text_size(10.5).text_color(t.dim).child(git.ago(c.time)));
+      el.child(div().flex_none().min_w(AGO).flex().justify_end().text_size(11).text_color(t.dim).child(git.ago(c.time)));
     }
     return el;
   }
@@ -1863,17 +1863,17 @@ export default class GitPanel extends View {
   graphToolbar(t) {
     const bf = this.graphBranchFilter, cur = this.current();
     const curFiltered = Boolean(bf && cur && bf.sha === cur.sha && bf.label === cur.name);
-    const pill = (id, label, active, tip, fn) => h_flex().id(id).h(20).px(7).flex_none().items_center().rounded(5).cursor_pointer().text_size(11).tooltip(tip)
+    const pill = (id, label, active, tip, fn) => h_flex().id(id).h(20).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).tooltip(tip)
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { fn(cx); cx.notify(); }).child(label);
-    return h_flex().flex_none().h(30).px(8).gap(6).items_center().border_b(1).border_color(t.border)
-      .child(h_flex().flex_1().min_w(0).h(22).pl(7).pr(3).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-        .child(Input.new(this.graphInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))
-        .when(Boolean(this.graphQuery || this.graphInput.value()), (e) => e.child(div().id("git-graph-q-clear").flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空提交搜索")
+    return h_flex().flex_none().h(32).px(8).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_1().min_w(0).h(24).pl(8).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+        .child(Input.new(this.graphInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))
+        .when(Boolean(this.graphQuery || this.graphInput.value()), (e) => e.child(div().id("git-graph-q-clear").flex_none().px(4).rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空提交搜索")
           .on_click((_e, cx) => { cx.stop_propagation(); this.graphInput.set_value(""); this.graphQuery = ""; this.graphFilterCache = null; this.searchHits = null; this.historySearchResults = null; this.graphInput.focus(); cx.notify(); }).child("✕"))))
       .when(Boolean(this.graphQuery.trim()) && this.more, (e) => e.child(pill("git-search-all", this.historySearching ? "搜索中…" : "搜全仓", false, "用 git log --grep 搜索全仓所有历史提交（支持十万级 commit）", (cx) => this.searchFullHistory(cx))))
-      .when(Boolean(bf), (e) => e.child(h_flex().id("git-bf-chip").flex_none().h(20).px(7).gap(4).items_center().rounded(5).bg(tint(t.accent, "22")).text_size(11).text_color(t.foreground).cursor_pointer().tooltip("点击清除分支过滤")
+      .when(Boolean(bf), (e) => e.child(h_flex().id("git-bf-chip").flex_none().h(20).px(8).gap(4).items_center().rounded(6).bg(tint(t.accent, "22")).text_size(11).text_color(t.foreground).cursor_pointer().tooltip("点击清除分支过滤")
         .on_click((_e, cx) => { this.setGraphBranchFilter(null); cx.notify(); })
         .child(div().max_w(130).truncate().child(`分支: ${bf.label}`)).child(div().text_color(t.dim).child("✕"))))
       .when(Boolean(cur), (e) => e.child(pill("git-bf-cur", curFiltered ? "当前分支 ✓" : "当前分支", curFiltered, "只看当前分支提交历史", () => this.setGraphBranchFilter(curFiltered ? null : { label: cur.name, sha: cur.sha }))))
@@ -1896,10 +1896,10 @@ export default class GitPanel extends View {
     const filtered = useHits ? null : this.getGraphIndices();
     const n = filtered ? filtered.length : commits.length;
     const pair = this.pair(), end = (sha) => (!pair ? null : sha === pair.from.sha ? "from" : sha === pair.to.sha ? "to" : null);
-    if (!this.commits.length) return div().flex_1().h_full().min_h(0).p(14).text_color(t.dim).child(this.error ?? (this.loading ? "Reading the repository…" : "No commits yet"));
+    if (!this.commits.length) return div().flex_1().h_full().min_h(0).p(16).text_color(t.dim).child(this.error ?? (this.loading ? "Reading the repository…" : "No commits yet"));
     return v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
       .child(this.graphToolbar(t))
-      .when(n === 0, (e) => e.child(div().flex_1().p(14).text_size(12).text_color(t.dim).child("没有匹配的提交记录")))
+      .when(n === 0, (e) => e.child(div().flex_1().p(16).text_size(12).text_color(t.dim).child("没有匹配的提交记录")))
       .when(n > 0, (e) => e.child(div().flex_1().w_full().min_h(0).relative().overflow_hidden()
         .on_scroll_wheel((_e, cx) => { if (!useHits && !filtered && this.nearEnd()) this.loadMore(cx); })
         .on_mouse_down("left", (e) => { this.adding = this.adds(e.modifiers); })
@@ -1934,7 +1934,7 @@ export default class GitPanel extends View {
               }
             })))
         .child(scrollLane("git-panel"))))
-      .when(this.more && !filtered && !useHits, (el) => el.child(h_flex().id("git-more").flex_none().h(26).px(12).items_center().border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted).cursor_pointer()
+      .when(this.more && !filtered && !useHits, (el) => el.child(h_flex().id("git-more").flex_none().h(28).px(12).items_center().border_t(1).border_color(t.border).text_size(12).text_color(t.muted).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.loadMore(cx))
         .child(!this.loadingMore ? `${commits.length} commits shown · Load more` : `${commits.length} commits shown · Loading more…`)));
   }
@@ -1942,7 +1942,7 @@ export default class GitPanel extends View {
   // A small button with an icon: `o.label` beside it, `o.spin` while it runs.
   button(t, id, icon, tip, act, o = {}) {
     const off = Boolean(o.off || this.busy);
-    return h_flex().id(id).flex_none().h(24).px(o.label ? 6 : 5).gap(3).items_center().rounded(6).text_size(11).text_color(off ? t.dim : t.muted).tooltip(tip)
+    return h_flex().id(id).flex_none().h(24).px(o.label ? 6 : 5).gap(4).items_center().rounded(6).text_size(11).text_color(off ? t.dim : t.muted).tooltip(tip)
       .when(!off, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
       // A button in a row: the click is not the row's too.
       .on_click((_e, cx) => { cx.stop_propagation(); if (off) return; act(cx); if (!o.noNotify) cx.notify(); })
@@ -1955,7 +1955,7 @@ export default class GitPanel extends View {
     const showWorkColumn = Boolean(lay?.showWorkColumn);
     const hdr = computeGitHeaderState({ isStandalone: this.isStandaloneNow(), showWorkColumn, wide });
     const compactHeader = hdr.compactHeader;
-    const wideTabBtn = (compact = false) => h_flex().id("git-open-tab").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
+    const wideTabBtn = (compact = false) => h_flex().id("git-open-tab").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .tooltip("在宽屏独立标签页打开三栏 Git 工作台 (Ctrl+Cmd+G)")
       .on_click(() => run("tabs-names.open-git-tab")).child(compact ? "↗" : "↗ 宽屏");
@@ -1972,16 +1972,16 @@ export default class GitPanel extends View {
     const survey = this.surveys.get(this.folder()), repos = survey?.repos ?? [], many = Boolean(this.root) && repos.length > 1;
     const states = many ? this.states(survey) : {}, strip = many && repos.length <= STRIP_MOST;
     const branch = st.branch ?? (st.oid ? `detached at ${short(st.oid)}` : this.root ? "no commits yet" : "");
-    const tab = (view, label) => div().id(`git-view-${view}`).px(9).h(22).flex().items_center().rounded(6).text_size(11.5).cursor_pointer()
+    const tab = (view, label) => div().id(`git-view-${view}`).px(8).h(24).flex().items_center().rounded(6).text_size(12).cursor_pointer()
       .when(this.view === view, (e) => e.bg(t.selected).text_color(t.foreground)).when(this.view !== view, (e) => e.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
       .on_click((_e, cx) => { if (this.setView(view)) cx.notify(); }).child(label);
     const bare = this.bare;
-    const mainTabBtn = (id, label, count = null) => h_flex().id(`git-mtab-${id}`).h(22).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5)
+    const mainTabBtn = (id, label, count = null) => h_flex().id(`git-mtab-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(12)
       .when(this.mainTab === id, (e) => e.bg(t.selected).text_color(t.foreground).font_semibold())
       .when(this.mainTab !== id, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { if (this.mainTab === id) return; this.mainTab = id; this.remember("mainTab", id); cx.notify(); })
       .child(label)
-      .when(count !== null && count > 0, (e) => e.child(div().px(4).h(15).flex().items_center().rounded(7).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child(String(count))));
+      .when(count !== null && count > 0, (e) => e.child(div().px(4).h(16).flex().items_center().rounded(8).bg(tint(t.accent, "22")).text_size(10).text_color(t.accent).child(String(count))));
     const ghCount = this.ghForge?.items?.length || this.hub?.prs?.length || 0;
     const glCount = this.glForge?.items?.length || 0;
     const workCount = st.staged.length + st.unstaged.length;
@@ -1991,7 +1991,7 @@ export default class GitPanel extends View {
     const mReady = mInfo?.layout === "ready";
     const remoteBadge = activeOn
       // The SSH host chip shared with Agents and Files (hostTint): server icon, one color per host, grey offline.
-      ? h_flex().id("git-remote-badge").h(18).px(5).gap(3).flex_none().items_center().rounded(5).bg(tint(mReady ? (t[hostTint(activeOn)] ?? t.accent) : t.dim, "1F")).text_size(10.5).font_medium()
+      ? h_flex().id("git-remote-badge").h(20).px(6).gap(4).flex_none().items_center().rounded(6).bg(tint(mReady ? (t[hostTint(activeOn)] ?? t.accent) : t.dim, "1F")).text_size(11).font_medium()
         .text_color(mReady ? (t[hostTint(activeOn)] ?? t.accent) : t.dim)
         .tooltip(mReady ? `SSH 远程机 ${activeOn} · 已连接` : `SSH 远程机 ${activeOn} · 未连接（${mInfo?.layout || "离线"}）`)
         .child(svg("mods/workspace-chrome/server.svg").size(10).flex_none())
@@ -2002,20 +2002,20 @@ export default class GitPanel extends View {
     if (!showWorkColumn) {
       const sbTab = (id, label, count = null) => {
         const on = this.sidebarTab === id;
-        return h_flex().id(`git-sbtab-${id}`).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+        return h_flex().id(`git-sbtab-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
           .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_semibold())
           .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
           .on_click((_e, cx) => { if (this.setSidebarTab(id)) cx.notify(); })
           .child(label)
-          .when(count !== null && count > 0, (e) => e.child(div().px(4).h(14).flex().items_center().rounded(7).bg(on ? tint(t.accent, "24") : t.raised).text_size(9.5).text_color(on ? t.accent : t.dim).child(String(count))));
+          .when(count !== null && count > 0, (e) => e.child(div().px(4).h(16).flex().items_center().rounded(8).bg(on ? tint(t.accent, "24") : t.raised).text_size(10).text_color(on ? t.accent : t.dim).child(String(count))));
       };
       return v_flex().flex_none().border_b(1).border_color(t.border)
-        .child(h_flex().id("git-head").w_full().min_w(0).overflow_hidden().h(36).px(10).gap(5).items_center()
+        .child(h_flex().id("git-head").w_full().min_w(0).overflow_hidden().h(36).px(12).gap(6).items_center()
           .on_mouse_down("right", () => this.menu({ kind: "repo", name }))
           .child(svg("mods/changes/changes.svg").size(13).flex_none().text_color(t.accent))
-          .child(div().flex_none().font_semibold().text_size(12.5).child("Git"))
+          .child(div().flex_none().font_semibold().text_size(13).child("Git"))
           .when(Boolean(remoteBadge), (e) => e.child(remoteBadge))
-          .when(Boolean(this.root), (e) => e.child(h_flex().id("git-branch-picker-button").flex_1().min_w(0).overflow_hidden().h(22).px(5).gap(3).items_center().rounded(6)
+          .when(Boolean(this.root), (e) => e.child(h_flex().id("git-branch-picker-button").flex_1().min_w(0).overflow_hidden().h(24).px(6).gap(4).items_center().rounded(6)
             .bg(t.raised).text_size(11).text_color(t.foreground).tooltip(`切换分支 (${name} · ${branch})`).cursor_pointer()
             .hover((s) => s.bg(t.hover)).on_click(() => this.branches())
             .child(svg(CHROME("git-branch")).size(11).flex_none().text_color(t.accent))
@@ -2030,32 +2030,32 @@ export default class GitPanel extends View {
             .child(this.button(t, "git-push", ICON("up"), to ? `Push to ${to.label}` : "No remote to push to", (cx) => this.push(cx),
               { off: !to, label: st.ahead ? String(st.ahead) : null, spin: this.busy === "push" })))
           .when(!this.isStandaloneNow(), (e) => e.child(wideTabBtn(compactHeader)))
-          .when(this.isStandaloneNow(), (e) => e.child(h_flex().id("gp-dock-sidebar-narrow").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .when(this.isStandaloneNow(), (e) => e.child(h_flex().id("gp-dock-sidebar-narrow").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
             .tooltip("关闭宽屏标签并回落到右侧边栏")
             .on_click(() => run("tabs-names.dock-git")).child(compactHeader ? "↙" : "↙ 侧边栏"))))
-        .when(Boolean(repoId), (e) => e.child(v_flex().id("git-sb-repo-info").flex_none().px(10).py(5).gap(2).bg(t.raised).border_t(1).border_color(t.border)
-          .child(h_flex().w_full().min_w(0).gap(5).items_center()
+        .when(Boolean(repoId), (e) => e.child(v_flex().id("git-sb-repo-info").flex_none().px(12).py(4).gap(2).bg(t.raised).border_t(1).border_color(t.border)
+          .child(h_flex().w_full().min_w(0).gap(6).items_center()
             .child(svg(CHROME("folder")).size(12).flex_none().text_color(t.accent))
             .child(many
-              ? h_flex().id("git-sb-repo-switch").flex_shrink(1).min_w(0).gap(3).items_center().rounded(4).px(3).py(1).cursor_pointer()
+              ? h_flex().id("git-sb-repo-switch").flex_shrink(1).min_w(0).gap(4).items_center().rounded(4).px(4).py(2).cursor_pointer()
                 .tooltip(`${repos.length} 个仓库：点击切换`).hover((s) => s.bg(t.hover))
                 .on_click(() => this.menu({ kind: "repos", repos, base: survey.base, states }))
                 .child(div().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(repoId.name))
                 .child(svg(CHROME("chevron-down")).size(10).flex_none().text_color(t.muted))
               : div().flex_shrink(1).min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(repoId.name))
-            .when(Boolean(repoId.machine), (x) => x.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "20")).text_size(10).text_color(t.accent).child(repoId.machine)))
+            .when(Boolean(repoId.machine), (x) => x.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "20")).text_size(10).text_color(t.accent).child(repoId.machine)))
             .child(div().flex_1())
-            .child(h_flex().id("git-sb-copy-path").flex_none().h(19).px(5).items_center().rounded(4).cursor_pointer().text_size(10).text_color(t.muted)
+            .child(h_flex().id("git-sb-copy-path").flex_none().h(20).px(6).items_center().rounded(4).cursor_pointer().text_size(10).text_color(t.muted)
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .tooltip(`复制仓库完整绝对路径：${repoId.fullPath}`)
               .on_click(copyRepoPath).child("复制路径")))
-          .child(div().id("git-sb-repo-path").w_full().min_w(0).text_size(10.5).text_color(t.muted).cursor_pointer()
+          .child(div().id("git-sb-repo-path").w_full().min_w(0).text_size(11).text_color(t.muted).cursor_pointer()
             .hover((s) => s.text_color(t.foreground))
             .tooltip(`点击复制完整路径：${repoId.fullPath}`)
             .on_click(copyRepoPath)
             .child(repoId.fullPath))))
-        .when(strip, (e) => e.child(h_flex().flex_wrap().px(10).pb(5).gap(4).children(repos.map((r, i) => this.chip(t, r, i, states[r.root])))))
-        .when(Boolean(this.root), (e) => e.child(h_flex().flex_none().h(30).px(8).gap(2).items_center().border_t(1).border_color(t.border)
+        .when(strip, (e) => e.child(h_flex().flex_wrap().px(12).pb(4).gap(4).children(repos.map((r, i) => this.chip(t, r, i, states[r.root])))))
+        .when(Boolean(this.root), (e) => e.child(h_flex().flex_none().h(32).px(8).gap(2).items_center().border_t(1).border_color(t.border)
           .child(sbTab("work", "更改", workCount))
           .child(sbTab("graph", "泳道"))
           .child(sbTab("branches", "分支", this.heads.length))
@@ -2069,12 +2069,12 @@ export default class GitPanel extends View {
         .child((bare ? div().font_medium() : div().font_semibold()).flex_none().child("Git Panel"))
         .when(Boolean(remoteBadge), (e) => e.child(remoteBadge))
         .child(many
-          ? h_flex().id("git-repo").flex_shrink(1).min_w(0).h(24).px(6).gap(3).items_center().rounded(6).text_size(11.5).text_color(t.muted).cursor_pointer().tooltip(`${repos.length} repositories here: choose which one to show`)
+          ? h_flex().id("git-repo").flex_shrink(1).min_w(0).h(24).px(6).gap(4).items_center().rounded(6).text_size(12).text_color(t.muted).cursor_pointer().tooltip(`${repos.length} repositories here: choose which one to show`)
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
             .on_click(() => this.menu({ kind: "repos", repos, base: survey.base, states }))
             .child(div().min_w(0).truncate().child(name)).child(svg(CHROME("chevron-down")).size(11).flex_none())
-          : div().flex_shrink(1).min_w(0).truncate().text_size(11.5).text_color(t.dim).child(name))
-        .when(Boolean(this.root), (e) => e.child(h_flex().flex_none().p(2).gap(2).rounded(7).bg(t.raised)
+          : div().flex_shrink(1).min_w(0).truncate().text_size(12).text_color(t.dim).child(name))
+        .when(Boolean(this.root), (e) => e.child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.raised)
           .child(mainTabBtn("git", "Git"))
           .child(mainTabBtn("github", "GitHub PR", ghCount))
           .child(mainTabBtn("gitlab", "GitLab MR", glCount))))
@@ -2099,31 +2099,31 @@ export default class GitPanel extends View {
           .child(this.button(t, "git-push", ICON("up"), to ? `Push to ${to.label}` : "No remote to push to", (cx) => this.push(cx),
             { off: !to, label: st.ahead ? String(st.ahead) : null, spin: this.busy === "push" })))
         .when(!this.isStandaloneNow(), (e) => e.child(wideTabBtn(false)))
-        .when(this.isStandaloneNow(), (e) => e.child(h_flex().id("gp-dock-sidebar").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .when(this.isStandaloneNow(), (e) => e.child(h_flex().id("gp-dock-sidebar").h(24).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("关闭宽屏标签并回落到右侧边栏")
           .on_click(() => run("tabs-names.dock-git")).child("↙ 侧边栏"))))
       .when(Boolean(repoId), (e) => e.child(h_flex().id("git-wide-repo-path").flex_none().px(12).pb(4).gap(6).items_center()
         .child(svg(CHROME("folder")).size(11).flex_none().text_color(t.dim))
-        .when(Boolean(repoId.machine), (x) => x.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "20")).text_size(10).text_color(t.accent).child(repoId.machine)))
+        .when(Boolean(repoId.machine), (x) => x.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "20")).text_size(10).text_color(t.accent).child(repoId.machine)))
         .child(div().id("git-wide-path-text").flex_1().min_w(0).text_size(11).text_color(t.muted).cursor_pointer()
           .hover((s) => s.text_color(t.foreground))
           .tooltip(`点击复制完整路径：${repoId.fullPath}`)
           .on_click(copyRepoPath)
           .child(repoId.fullPath))
-        .child(h_flex().id("git-wide-copy-path").flex_none().h(19).px(6).items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted)
+        .child(h_flex().id("git-wide-copy-path").flex_none().h(20).px(6).items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip(`复制仓库完整绝对路径：${repoId.fullPath}`)
           .on_click(copyRepoPath).child("复制路径"))))
       .when(strip, (e) => e.child(h_flex().flex_wrap().px(12).pb(6).gap(4).children(repos.map((r, i) => this.chip(t, r, i, states[r.root])))))
       .when(Boolean(this.root) && this.mainTab === "git", (e) => e.child(h_flex().h(32).px(12).pb(6).gap(8).items_center()
-        .child(h_flex().id("git-branch-picker-button").flex_1().min_w(0).h(24).px(4).gap(5).items_center().rounded(6)
+        .child(h_flex().id("git-branch-picker-button").flex_1().min_w(0).h(24).px(4).gap(6).items_center().rounded(6)
           .text_size(12).text_color(t.muted).tooltip("Switch branch…").cursor_pointer()
           .hover((e) => e.bg(t.hover)).on_click(() => this.branches())
           .child(svg(CHROME("git-branch")).size(12).flex_none())
           .child(div().min_w(0).truncate().text_color(t.foreground).child(branch))
           .child(svg(CHROME("chevron-down")).size(10).flex_none())
           .when(Boolean(h?.gone), (x) => x.child(missingUpstreamBadge(t, h, { strong: true }))))
-        .when(isWide3, (x) => x.child(h_flex().id("git-toggle-ref-sidebar").flex_none().h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11.5)
+        .when(isWide3, (x) => x.child(h_flex().id("git-toggle-ref-sidebar").flex_none().h(24).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(12)
           .tooltip("显示/隐藏左侧分支·标签·贮藏树")
           .when(this.refSidebar, (s) => s.bg(t.selected).text_color(t.foreground))
           .when(!this.refSidebar, (s) => s.bg(t.raised).text_color(t.muted).hover((h2) => h2.bg(t.hover).text_color(t.foreground)))
@@ -2138,14 +2138,14 @@ export default class GitPanel extends View {
   chip(t, r, i, st) {
     const shown = r.root === this.root;
     const tip = [r.root, st?.branch ? `on ${st.branch}` : null, st ? (st.changes ? `${st.changes} changed` : "nothing to commit") : null].filter(Boolean).join(" · ");
-    return h_flex().id(`git-chip-${i}`).flex_none().max_w(170).h(22).px(7).gap(4).items_center().rounded(6).text_size(11.5).cursor_pointer().tooltip(tip)
+    return h_flex().id(`git-chip-${i}`).flex_none().max_w(170).h(24).px(8).gap(4).items_center().rounded(6).text_size(12).cursor_pointer().tooltip(tip)
       .when(shown, (e) => e.bg(t.selected).text_color(t.foreground))
       .when(!shown, (e) => e.text_color(t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { if (!shown) { this.choose(r.root); this.refresh(cx); } cx.notify(); })
       .child(div().min_w(0).truncate().child(base(r.root)))
-      .when(Boolean(st?.changes), (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.blocked)))
-      .when(Boolean(st?.ahead), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`↑${st.ahead}`)))
-      .when(Boolean(st?.behind), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`↓${st.behind}`)));
+      .when(Boolean(st?.changes), (e) => e.child(div().flex_none().w(6).h(6).rounded(4).bg(t.blocked)))
+      .when(Boolean(st?.ahead), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(`↑${st.ahead}`)))
+      .when(Boolean(st?.behind), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(`↓${st.behind}`)));
   }
 
   openNaming(n) {
@@ -2160,22 +2160,22 @@ export default class GitPanel extends View {
 
   // Virtualized JetBrains-style Refs tree row renderer (fixed REF_ROW = 28px, .flex_none(), zero squishing!).
   refRow(t, row, rowW = 0) {
-    const small = (text, color) => div().flex_none().text_size(10.5).text_color(color ?? t.dim).child(text);
+    const small = (text, color) => div().flex_none().text_size(11).text_color(color ?? t.dim).child(text);
     const selectedCommit = (sha) => this.sel?.kind === "commit" && (this.sel.sha === sha || this.sel.other === sha);
     const rowBox = (el) => el.w(rowW > 0 ? rowW : "auto").max_w_full().min_w(0).overflow_hidden().h(REF_ROW).flex_none();
 
     if (row.type === "section") {
-      return rowBox(h_flex()).pl(8).pr(14).gap(5).items_center().rounded(6).cursor_pointer()
+      return rowBox(h_flex()).pl(8).pr(12).gap(6).items_center().rounded(6).cursor_pointer()
         .text_size(11).font_semibold().text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .child(svg(CHROME(row.collapsed ? "chevron-right" : "chevron-down")).size(11).flex_none())
         .child(div().min_w(0).truncate().child(row.label.toUpperCase()))
-        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10).text_color(t.muted).child(String(row.count)))
+        .child(div().flex_none().px(6).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10).text_color(t.muted).child(String(row.count)))
         .child(div().flex_1());
     }
 
     if (row.type === "dir") {
       const padL = 8 + row.depth * 14;
-      return rowBox(h_flex()).pl(padL).pr(14).gap(5).items_center().rounded(6).cursor_pointer()
+      return rowBox(h_flex()).pl(padL).pr(12).gap(6).items_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .child(svg(CHROME(row.collapsed ? "chevron-right" : "chevron-down")).size(11).flex_none().text_color(t.dim))
         .child(svg(CHROME("folder")).size(12).flex_none().text_color(t.muted))
@@ -2225,10 +2225,10 @@ export default class GitPanel extends View {
       if (wt.branch && wt.name && wt.name !== wt.branch) after.push(small(wt.name, t.dim));
     }
 
-    return rowBox(h_flex()).pl(padL).pr(14).gap(6).items_center().rounded(6).cursor_pointer()
+    return rowBox(h_flex()).pl(padL).pr(12).gap(6).items_center().rounded(6).cursor_pointer()
       .when(isSel || isFiltered, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .child(svg(icon).size(12).flex_none().text_color(color))
-      .when(row.type === "stash", (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(`#${row.item.index}`)))
+      .when(row.type === "stash", (e) => e.child(div().flex_none().px(4).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child(`#${row.item.index}`)))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(strong ? t.foreground : t.muted).when(strong, (e) => e.font_medium()).child(row.label))
       .children(after);
   }
@@ -2239,13 +2239,13 @@ export default class GitPanel extends View {
     const rowW = panelWidth > 0 ? Math.max(180, panelWidth - 4) : Math.max(200, (this.size?.width ?? 0) / zoom - 4);
     const scopeBtn = (id, label, count) => {
       const on = this.refScope === id;
-      return h_flex().id(`git-rscope-${id}`).h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10.5)
+      return h_flex().id(`git-rscope-${id}`).h(20).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
         .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
         .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .on_click((_e, cx) => { this.refScope = id; this.refPlanCache = null; this.refScroll.scroll_to_item(0); cx.notify(); })
-        .child(label).when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
+        .child(label).when(count !== null, (e) => e.child(div().text_size(10).text_color(t.dim).child(String(count))));
     };
-    const miniBtn = (id, label, tip, active, fn) => h_flex().id(id).h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).tooltip(tip)
+    const miniBtn = (id, label, tip, active, fn) => h_flex().id(id).h(20).px(6).flex_none().items_center().rounded(4).cursor_pointer().text_size(11).tooltip(tip)
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground))
       .when(!active, (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { fn(cx); cx.notify(); }).child(label);
@@ -2253,10 +2253,10 @@ export default class GitPanel extends View {
     return v_flex().id("git-refs-view").size_full().min_w(0).min_h(0)
       .on_mouse_down("back", (_e, cx) => { this.setView("graph"); cx.notify(); })
       // Search + Group/Expand controls
-      .child(h_flex().flex_none().h(30).px(6).gap(4).items_center().border_b(1).border_color(t.border)
-        .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-          .child(Input.new(this.refInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))
-          .when(Boolean(this.refQuery || this.refInput.value()), (e) => e.child(div().id("git-ref-q-clear").flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空分支/标签筛选")
+      .child(h_flex().flex_none().h(32).px(6).gap(4).items_center().border_b(1).border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(24).pl(6).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+          .child(Input.new(this.refInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))
+          .when(Boolean(this.refQuery || this.refInput.value()), (e) => e.child(div().id("git-ref-q-clear").flex_none().px(4).rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空分支/标签筛选")
             .on_click((_e, cx) => { cx.stop_propagation(); this.refInput.set_value(""); this.refQuery = ""; this.refPlanCache = null; this.refInput.focus(); cx.notify(); }).child("✕"))))
         .child(miniBtn("git-ref-group", this.refGrouped ? "树" : "平", "切换按斜杠前缀分组（JetBrains 风格）", this.refGrouped, () => this.toggleRefGrouped()))
         .when(this.refGrouped && folderKeys.length > 0, (e) => e
@@ -2326,20 +2326,20 @@ export default class GitPanel extends View {
   fileViewToggle(t, idPrefix, dirKeys = []) {
     const pill = (mode, label) => {
       const on = this.fileView === mode;
-      return h_flex().id(`${idPrefix}-${mode}`).h(18).px(6).items_center().rounded(4).cursor_pointer().text_size(10.5)
+      return h_flex().id(`${idPrefix}-${mode}`).h(20).px(6).items_center().rounded(4).cursor_pointer().text_size(11)
         .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
         .when(!on, (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .on_click((_e, cx) => { this.setFileView(mode); cx.notify(); })
         .child(label);
     };
-    const treeBtn = (id, label, tip, fn) => h_flex().id(id).h(18).px(5).items_center().rounded(4).cursor_pointer().text_size(10.5)
+    const treeBtn = (id, label, tip, fn) => h_flex().id(id).h(20).px(6).items_center().rounded(4).cursor_pointer().text_size(11)
       .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_click((_e, cx) => { fn(); this.treeFoldRev++; this.relist(); cx.notify(); }).child(label);
     return h_flex().gap(4).items_center().flex_none()
       .when(this.fileView === "tree" && dirKeys.length > 0, (e) => e
         .child(treeBtn(`${idPrefix}-expand`, "展开", "一键展开全部文件夹", () => { for (const k of dirKeys) this.treeFolded.delete(k); }))
         .child(treeBtn(`${idPrefix}-collapse`, "收起", "一键收缩全部文件夹", () => { for (const k of dirKeys) this.treeFolded.add(k); })))
-      .child(h_flex().p(1).rounded(5).bg(t.raised).gap(1).flex_none().tooltip("切换树状目录 / 平铺视图")
+      .child(h_flex().p(2).rounded(6).bg(t.raised).gap(2).flex_none().tooltip("切换树状目录 / 平铺视图")
         .child(pill("tree", "树状"))
         .child(pill("flat", "平铺")));
   }
@@ -2450,14 +2450,14 @@ export default class GitPanel extends View {
     if (row.type === "dir") {
       const padL = 8 + row.depth * 14;
       const canStage = workMode && (row.stageableCount ?? row.fileCount) > 0;
-      return h_flex().w_full().min_w(0).h(FILE_ROW).flex_none().pl(padL).pr(8).gap(5).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+      return h_flex().w_full().min_w(0).h(FILE_ROW).flex_none().pl(padL).pr(8).gap(6).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
         .child(svg(CHROME(row.collapsed ? "chevron-right" : "chevron-down")).size(11).flex_none().text_color(t.dim))
         .child(svg(CHROME("folder")).size(13).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(row.name))
-        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(row.fileCount)))
-        .when(row.add > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${row.add}`)))
-        .when(row.del > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${row.del}`)))
-        .when(canStage, (e) => e.child(div().flex_none().w(18).h(18).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted)
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(String(row.fileCount)))
+        .when(row.add > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${row.add}`)))
+        .when(row.del > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${row.del}`)))
+        .when(canStage, (e) => e.child(div().flex_none().w(18).h(20).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted)
           .hover((s) => s.bg(t.selected).text_color(t.foreground))
           .child(row.group === "staged" ? "−" : "+")));
     }
@@ -2469,9 +2469,9 @@ export default class GitPanel extends View {
       .child(div().w(10).flex_none().text_size(11).text_color(markColor(t, f.mark)).child(f.mark))
       .child(isTree ? div().flex_1().min_w(0).truncate().text_size(12).child(base(f.path)) : div().flex_none().max_w(180).truncate().text_size(12).child(base(f.path)))
       .when(!isTree, (e) => e.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir)))
-      .when(f.add > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
-      .when(f.del > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)))
-      .when(workMode, (e) => e.child(div().flex_none().w(18).h(18).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted)
+      .when(f.add > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.add}`)))
+      .when(f.del > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.del}`)))
+      .when(workMode, (e) => e.child(div().flex_none().w(18).h(20).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted)
         .hover((s) => s.bg(t.selected).text_color(t.foreground))
         .child(row.group === "staged" ? "−" : "+")));
   }
@@ -2533,9 +2533,9 @@ export default class GitPanel extends View {
     const rows = plan.rows;
     return v_flex().size_full().min_h(0).overflow_hidden()
       .when(total > 0, (e) => e.child(h_flex().flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border)
-        .child(h_flex().flex_1().min_w(0).h(20).pl(6).pr(2).gap(2).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(20).pl(6).pr(2).gap(2).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.workFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-          .when(Boolean(this.workFileQuery || this.workFilterInput.value()), (x) => x.child(div().id("git-wf-clear").flex_none().px(3).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空变更文件过滤")
+          .when(Boolean(this.workFileQuery || this.workFilterInput.value()), (x) => x.child(div().id("git-wf-clear").flex_none().px(4).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空变更文件过滤")
             .on_click((_e, cx) => { cx.stop_propagation(); this.workFilterInput.set_value(""); this.workFileQuery = ""; this.relist(); this.workFilterInput.focus(); cx.notify(); }).child("✕"))))
         .child(this.fileViewToggle(t, "git-w-view", plan.dirKeys))
         .when(st.staged.length > 0, (x) => x.child(this.button(t, "git-unstage-all", CHROME("minus"), "Unstage all", (cx) => this.ask({ op: "unstage", expect: here }, cx))))
@@ -2543,9 +2543,9 @@ export default class GitPanel extends View {
           .child(this.button(t, "git-stash-all", ICON("stash"), "Stash all", (cx) => this.ask({ op: "stash", expect: here }, cx)))
           .child(this.button(t, "git-stage-all", CHROME("plus"), "Stage all", (cx) => this.ask({ op: "stage", expect: here }, cx))))))
       .child(total === 0
-        ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child("Committed. Nothing else to commit.")
+        ? div().flex_1().px(12).py(12).text_size(12).text_color(t.dim).child("Committed. Nothing else to commit.")
         : rows.length === 0
-          ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child(plan.over ? `超过 ${LIST_MAX} 个文件，无法逐个列出。请用上方的过滤框缩小范围，或直接全部暂存、提交。` : "没有匹配的变更文件")
+          ? div().flex_1().px(12).py(12).text_size(12).text_color(t.dim).child(plan.over ? `超过 ${LIST_MAX} 个文件，无法逐个列出。请用上方的过滤框缩小范围，或直接全部暂存、提交。` : "没有匹配的变更文件")
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
             .on_mouse_down("left", (e) => { this.workHitStage = isStageBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom); })
             .child(div().absolute().inset_0()
@@ -2574,10 +2574,10 @@ export default class GitPanel extends View {
                   }
                 })))
             .child(scrollLane("git-work-vlist")))
-      .child(v_flex().flex_none().p(10).gap(6).border_t(1).border_color(t.border)
+      .child(v_flex().flex_none().p(12).gap(6).border_t(1).border_color(t.border)
         // Explicit AI Commit Writer toolbar: visible model selector + 1-click AI generate (cancelable, non-blocking switch)
         .child(h_flex().w_full().gap(6).items_center()
-          .child(h_flex().id("git-write").flex_none().h(22).px(8).gap(4).items_center().rounded(6).bg(total ? tint(t.accent, "20") : t.raised).text_size(11).font_medium().text_color(writingJob ? t.accent : total ? t.accent : t.dim)
+          .child(h_flex().id("git-write").flex_none().h(24).px(8).gap(4).items_center().rounded(6).bg(total ? tint(t.accent, "20") : t.raised).text_size(11).font_medium().text_color(writingJob ? t.accent : total ? t.accent : t.dim)
             .tooltip(writingJob ? `点击取消当前生成（${writingJob.who?.label ?? selectedWho.label} 生成中…）` : `使用 ${selectedWho.label} 自动生成提交信息`)
             .when(Boolean(total), (e) => e.cursor_pointer().hover((s) => s.bg(tint(t.accent, "32"))))
             .on_click((_e, cx) => {
@@ -2588,7 +2588,7 @@ export default class GitPanel extends View {
             })
             .child(writingJob ? svg(CHROME("spinner")).size(12).spin(900) : svg(ICON("write")).size(12))
             .child(writingJob ? "AI 生成中…" : "✨ AI 生成提交"))
-          .child(h_flex().id("git-choose-writer").flex_1().min_w(0).h(22).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer()
+          .child(h_flex().id("git-choose-writer").flex_1().min_w(0).h(24).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer()
             .tooltip(`点击切换用于自动生成 Commit 信息的 AI 模型（当前：${selectedWho.label}；生成中也可随时切换）`)
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); chooseWriter(); cx.notify(); })
@@ -2598,12 +2598,12 @@ export default class GitPanel extends View {
           .child(div().id("git-generated").flex_1().min_w(0).truncate().text_size(11).text_color(t.foreground).tooltip(suggestion).child(`AI 建议：${suggestion.split("\n")[0]}`))
           .child(this.button(t, "git-use-generated", ICON("write"), "用 AI 建议替换输入框内容，撤销可恢复原文", () => this.useGenerated(), { label: "采用建议" }))))
         .child(h_flex().w_full().gap(8).items_end()
-          .child(h_flex().id("git-message").flex_1().min_w(0).min_h(32).px(10).py(3).items_start().rounded(8).border_1().border_color(this.commitTyping ? t.accent : t.border).cursor_text()
+          .child(h_flex().id("git-message").flex_1().min_w(0).min_h(32).px(12).py(2).items_start().rounded(8).border_1().border_color(this.commitTyping ? t.accent : t.border).cursor_text()
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_key_down((e, cx) => { if (e.key === "enter" && e.modifiers?.platform) { this.commit(cx); cx.stop_propagation(); } })
-            .child(div().flex_1().min_w(0).py(3).child(Textarea.new(this.input).w_full().text_size(12).text_color(t.foreground))))
+            .child(div().flex_1().min_w(0).py(2).child(Textarea.new(this.input).w_full().text_size(12).text_color(t.foreground))))
           .child(offering
-            ? h_flex().id("git-offer-push").h(32).px(12).gap(5).flex_none().items_center().rounded(8).bg(pushable ? t.solid : t.raised).text_color(pushable ? t.solid_foreground : t.dim).text_size(12)
+            ? h_flex().id("git-offer-push").h(32).px(12).gap(6).flex_none().items_center().rounded(8).bg(pushable ? t.solid : t.raised).text_color(pushable ? t.solid_foreground : t.dim).text_size(12)
               .tooltip(`Push to ${to.label}`)
               .when(pushable, (e) => e.cursor_pointer().on_click((_e, cx) => { this.push(cx); }))
               .child(this.busy === "push" ? "Pushing…" : st.ahead ? `Push ↑${st.ahead}` : "Push")
@@ -2622,16 +2622,16 @@ export default class GitPanel extends View {
     const plan = this.getWorkFilePlan();
     const rows = plan.rows;
     return v_flex().size_full().min_h(0).overflow_hidden()
-      .child(h_flex().flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_none().h(28).px(12).gap(6).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
           .child(`已暂存 ${st.staged.length} · 未暂存 ${st.unstaged.length}`))
         .when(total > 0, (e) => e.child(this.fileViewToggle(t, "git-c-view", plan.dirKeys)))
         .when(st.staged.length > 0, (x) => x.child(this.button(t, "git-wd-unstage-all", CHROME("minus"), "Unstage all", (cx) => this.ask({ op: "unstage", expect: here }, cx))))
         .when(st.unstaged.length > 0, (x) => x.child(this.button(t, "git-wd-stage-all", CHROME("plus"), "Stage all", (cx) => this.ask({ op: "stage", expect: here }, cx)))))
       .child(total === 0
-        ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child("工作区干净，没有未提交更改。")
+        ? div().flex_1().px(12).py(12).text_size(12).text_color(t.dim).child("工作区干净，没有未提交更改。")
         : rows.length === 0
-          ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child(plan.over ? `超过 ${LIST_MAX} 个文件，无法逐个列出。请用上方的过滤框缩小范围，或直接全部暂存、提交。` : "没有匹配的变更文件")
+          ? div().flex_1().px(12).py(12).text_size(12).text_color(t.dim).child(plan.over ? `超过 ${LIST_MAX} 个文件，无法逐个列出。请用上方的过滤框缩小范围，或直接全部暂存、提交。` : "没有匹配的变更文件")
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
             .on_mouse_down("left", (e) => { this.workDetailHitStage = isStageBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom); })
             .child(div().absolute().inset_0()
@@ -2679,7 +2679,7 @@ export default class GitPanel extends View {
           div().text_color(t.ansi1).child(del ? `−${del}` : ""),
         ])))
       .child(rows.length === 0
-        ? div().flex_1().px(10).py(8).text_size(12).text_color(t.dim).child(d?.loading || !d ? "" : plan.over ? `超过 ${LIST_MAX} 个文件，无法逐个列出。` : "No files changed")
+        ? div().flex_1().px(12).py(8).text_size(12).text_color(t.dim).child(d?.loading || !d ? "" : plan.over ? `超过 ${LIST_MAX} 个文件，无法逐个列出。` : "No files changed")
         : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
           .child(div().absolute().inset_0()
             .child(v_virtual_list("git-changed-vlist", rows.length, FILE_ROW, (i) => rows[i].key, (range) => {
@@ -2712,7 +2712,7 @@ export default class GitPanel extends View {
 
   detail(t) {
     const s = this.sel;
-    if (!s) return div().p(14).text_size(12).text_color(t.dim).child(this.root ? "Select a commit to see what it changed" : "");
+    if (!s) return div().p(16).text_size(12).text_color(t.dim).child(this.root ? "Select a commit to see what it changed" : "");
     if (s.kind === "work") return this.work(t);
     if (s.kind === "stash") {
       const stash = this.stashes.find((x) => x.sha === s.sha);
@@ -2732,16 +2732,16 @@ export default class GitPanel extends View {
     const runInfo = this.hub?.runs?.[c.sha];
     return this.changed(t, c.sha, (d) => {
       const body = (d?.body ?? c.subject).split("\n"), rest = unwrap(body.slice(1).join("\n").trim());
-      return v_flex().px(8).pt(4).pb(6).gap(5)
+      return v_flex().px(8).pt(4).pb(6).gap(6)
         .child(div().text_color(t.foreground).font_medium().child(body[0] || c.subject))
         .when(Boolean(rest), (e) => e.child(div().text_size(12).text_color(t.muted).child(rest.length > 1200 ? `${rest.slice(0, 1200)}…` : rest)))
         .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim)
           .child(div().flex_1().min_w(0).truncate().child(`${c.author} · ${git.when(c.time)}`))
           .when(Boolean(runInfo), (e) => e.child(h_flex().id("git-run").flex_none().gap(4).items_center().cursor_pointer().hover((x) => x.text_color(t.foreground)).tooltip(`${runInfo?.name} · ${runInfo?.state === "fail" ? "Show failed step" : "Open workflow run"}`)
             .on_click((_e, cx) => this.ask(runInfo.state === "fail" ? { op: "failure", run: runInfo } : { op: "url", url: runInfo.url }, cx))
-            .child(div().w(6).h(6).rounded(3).bg(checkColor(t, runInfo?.state)))
+            .child(div().w(6).h(6).rounded(4).bg(checkColor(t, runInfo?.state)))
             .child(div().child(runInfo?.state === "fail" ? "failed" : runInfo?.state === "running" ? "running" : "passed"))))
-          .child(h_flex().id("git-sha").flex_none().gap(3).items_center().cursor_pointer().hover((x) => x.text_color(t.foreground)).tooltip("Copy the commit ID")
+          .child(h_flex().id("git-sha").flex_none().gap(4).items_center().cursor_pointer().hover((x) => x.text_color(t.foreground)).tooltip("Copy the commit ID")
             .on_click((_e, cx) => this.ask({ op: "copy", text: c.sha }, cx))
             .child(div().font_family(settings().font_family ?? "JetBrains Mono").child(short(c.sha)))
             .child(svg(ICON("copy")).size(10))));
@@ -2752,16 +2752,16 @@ export default class GitPanel extends View {
   // one scrolls the graph to its row. `d`: what was read of them.
   compared(t, pair, d) {
     const mono = settings().font_family ?? "JetBrains Mono";
-    const end = (label, c) => h_flex().id(`git-end-${label}`).h(20).mx(-4).px(4).gap(6).items_center().rounded(5).text_size(11.5).cursor_pointer()
+    const end = (label, c) => h_flex().id(`git-end-${label}`).h(20).mx(-4).px(4).gap(6).items_center().rounded(6).text_size(12).cursor_pointer()
       .hover((s) => s.bg(t.hover)).tooltip("Show in the graph")
       .on_click((_e, cx) => { this.reveal(c.sha); cx.notify(); })
       .child(div().flex_none().w(28).text_size(10).text_color(t.accent).child(label))
       .child(div().flex_none().text_size(11).text_color(t.dim).font_family(mono).child(short(c.sha)))
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(c.subject))
-      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(git.ago(c.time)));
-    return v_flex().px(8).pt(4).pb(6).gap(5)
+      .child(div().flex_none().text_size(11).text_color(t.dim).child(git.ago(c.time)));
+    return v_flex().px(8).pt(4).pb(6).gap(6)
       .child(div().text_color(t.foreground).font_medium().child("Changes between two commits"))
-      .child(v_flex().gap(1).child(end("from", pair.from)).child(end("to", pair.to)))
+      .child(v_flex().gap(2).child(end("from", pair.from)).child(end("to", pair.to)))
       // Not one after the other: the diff is of one commit's files with the other's.
       .when(Boolean(d?.apart), (e) => e.child(div().text_size(11).text_color(t.muted)
         .child("Separate lines of history: what only the first commit has shows as removed.")));
@@ -2927,8 +2927,8 @@ export default class GitPanel extends View {
     // line. A window (`props().overlay`, a pinned folder) is never in the sheet; `props().bare`
     // says so outright.
     const p = props(), bare = this.bare = p?.bare === true || (!p?.overlay && !this.pin && inSheet());
-    const el = v_flex().id("git-panel").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
-      .when(!bare, (e) => e.rounded(10).border_1().border_color(t.border))
+    const el = v_flex().id("git-panel").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+      .when(!bare, (e) => e.rounded(8).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;
@@ -2971,7 +2971,7 @@ export default class GitPanel extends View {
         }
       });
     }
-    if (!this.root) el.child(div().p(14).text_color(t.dim).child(resolveEmptyRepoLabel({ error: this.error, loading: this.loading, stale: this.stale, contextChanged: this.key() !== this.context })));
+    if (!this.root) el.child(div().p(16).text_color(t.dim).child(resolveEmptyRepoLabel({ error: this.error, loading: this.loading, stale: this.stale, contextChanged: this.key() !== this.context })));
     else if (lay.showWorkColumn && (this.mainTab === "github" || this.mainTab === "gitlab")) {
       const ctrl = this.mainTab === "gitlab" ? this.glForge : this.ghForge;
       el.child(ctrl.render(t, this.forgeCtx(), isWide, cx));
@@ -2990,15 +2990,15 @@ export default class GitPanel extends View {
       const centerPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
         .child(lay.mode === "wide3" ? this.graph(t, lay.graphWidth) : (this.view === "refs" ? this.refs(t, lay.graphWidth) : this.graph(t, lay.graphWidth)))
         .when(inspectSel, (x) => x.child(v_flex().flex_none().relative().h(inspectH).border_t(1).border_color(this.dragging ? t.accent : t.border).overflow_hidden()
-          .child(h_flex().flex_none().h(26).px(10).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border)
+          .child(h_flex().flex_none().h(28).px(12).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border)
             .child(div().flex_1().text_size(11).font_semibold().text_color(workFocused ? t.accent : t.muted).child(workFocused ? `未提交更改 (${workTotal})` : this.sel?.kind === "stash" ? "贮藏详情" : this.pair() ? "提交对比" : "提交详情"))
-            .child(h_flex().id("git-close-inspect").h(18).px(6).items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .child(h_flex().id("git-close-inspect").h(20).px(6).items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
               .tooltip("关闭详情").on_click((_e, cx) => { this.detailClosed = true; cx.notify(); }).child("✕")))
           .child(div().flex_1().min_h(0).relative().child(workFocused ? this.workDetail(t) : this.detail(t)))
           .child(this.splitter(t, inspectH))));
       const workCol = v_flex().flex_none().relative().w(lay.workWidth).h_full().min_h(0).overflow_hidden().border_l(1).border_color(this.colDragging?.side === "right" ? t.accent : workFocused ? tint(t.accent, "66") : t.border)
-        .child(h_flex().flex_none().h(30).px(10).gap(6).items_center().border_b(1).border_color(workFocused ? tint(t.accent, "44") : t.border).when(workFocused, (x) => x.bg(tint(t.accent, "14")))
-          .child(div().flex_1().text_size(11.5).font_semibold().text_color(workFocused ? t.accent : t.foreground).child(`工作区更改 & 提交 (${workTotal})`))
+        .child(h_flex().flex_none().h(32).px(12).gap(6).items_center().border_b(1).border_color(workFocused ? tint(t.accent, "44") : t.border).when(workFocused, (x) => x.bg(tint(t.accent, "14")))
+          .child(div().flex_1().text_size(12).font_semibold().text_color(workFocused ? t.accent : t.foreground).child(`工作区更改 & 提交 (${workTotal})`))
           .when(this.status.unstaged.length > 0, (x) => x.child(this.button(t, "git-col-stage-all", CHROME("plus"), "暂存全部更改", (cx) => this.ask({ op: "stage", expect: { branch: this.status.branch } }, cx), { label: "全暂存" }))))
         .child(v_flex().flex_1().w_full().min_h(0).overflow_hidden().child(this.work(t)))
         .child(this.colSplitter(t, "right", lay.workWidth));
@@ -3017,9 +3017,9 @@ export default class GitPanel extends View {
         const showDet = Boolean(this.sel && this.sel.kind !== "work" && !this.detailClosed);
         el.child(this.graph(t, wide))
           .when(showDet, (x) => x.child(v_flex().flex_none().relative().h(lower).border_t(1).border_color(this.dragging ? t.accent : t.border).overflow_hidden()
-            .child(h_flex().flex_none().h(24).px(10).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border)
+            .child(h_flex().flex_none().h(24).px(12).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border)
               .child(div().flex_1().text_size(11).font_semibold().text_color(t.muted).child(this.sel?.kind === "stash" ? "贮藏详情" : this.pair() ? "提交对比" : "提交详情"))
-              .child(div().id("git-sb-close-det").px(5).rounded(4).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
+              .child(div().id("git-sb-close-det").px(6).rounded(4).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
                 .on_click((_e, cx) => { this.detailClosed = true; cx.notify(); }).child("✕")))
             .child(div().flex_1().min_h(0).relative().child(this.detail(t)))
             .child(this.splitter(t, lower))));
@@ -3028,7 +3028,7 @@ export default class GitPanel extends View {
           this.refScope = "branches";
           this.refPlanCache = null;
         }
-        el.child(h_flex().flex_none().h(30).px(8).gap(6).items_center().border_b(1).border_color(t.border)
+        el.child(h_flex().flex_none().h(32).px(8).gap(6).items_center().border_b(1).border_color(t.border)
           .child(this.button(t, "git-sb-new-br", CHROME("git-branch"), "新建并切换分支", () => this.openNaming({ what: "branch", at: st.oid, go: true }), { off: !st.oid, label: "+ 新建分支" }))
           .child(this.button(t, "git-sb-new-wt", CHROME("folder"), "新建 Git Worktree…", () => this.openNaming({ what: "worktree-add", at: st.oid, newBranch: true }), { off: !st.oid, label: "+ Worktree" })))
           .child(v_flex().flex_1().w_full().min_h(0).overflow_hidden().child(this.refs(t, wide)));
@@ -3037,7 +3037,7 @@ export default class GitPanel extends View {
           this.refScope = "tags-stashes";
           this.refPlanCache = null;
         }
-        el.child(h_flex().flex_none().h(30).px(8).gap(6).items_center().border_b(1).border_color(t.border)
+        el.child(h_flex().flex_none().h(32).px(8).gap(6).items_center().border_b(1).border_color(t.border)
           .child(this.button(t, "git-sb-new-tag", ICON("tag"), "在当前提交新建 Tag", () => this.openNaming({ what: "tag", at: st.oid }), { off: !st.oid, label: "+ 新建 Tag" }))
           .child(this.button(t, "git-sb-new-stash", ICON("stash"), "贮藏当前工作区更改…", () => this.openNaming({ what: "stash", branch: st.branch ?? null }), { off: !(st.staged.length + st.unstaged.length), label: "+ 贮藏更改" })))
           .child(v_flex().flex_1().w_full().min_h(0).overflow_hidden().child(this.refs(t, wide)))
@@ -3045,12 +3045,12 @@ export default class GitPanel extends View {
             .child(this.detail(t))));
       } else {
         const ctrl = this.sidebarForgeProvider === "gitlab" ? this.glForge : this.ghForge;
-        el.child(h_flex().flex_none().h(30).px(8).gap(4).items_center().border_b(1).border_color(t.border)
-          .child(h_flex().id("git-sbf-gh").h(21).px(8).items_center().rounded(5).cursor_pointer().text_size(11)
+        el.child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_b(1).border_color(t.border)
+          .child(h_flex().id("git-sbf-gh").h(20).px(8).items_center().rounded(6).cursor_pointer().text_size(11)
             .bg(this.sidebarForgeProvider === "github" ? t.selected : t.raised)
             .text_color(this.sidebarForgeProvider === "github" ? t.foreground : t.muted)
             .on_click((_e, cx) => { if (this.sidebarForgeProvider === "github") return; this.sidebarForgeProvider = "github"; this.remember("sidebarForgeProvider", "github"); cx.notify(); }).child("GitHub PR"))
-          .child(h_flex().id("git-sbf-gl").h(21).px(8).items_center().rounded(5).cursor_pointer().text_size(11)
+          .child(h_flex().id("git-sbf-gl").h(20).px(8).items_center().rounded(6).cursor_pointer().text_size(11)
             .bg(this.sidebarForgeProvider === "gitlab" ? t.selected : t.raised)
             .text_color(this.sidebarForgeProvider === "gitlab" ? t.foreground : t.muted)
             .on_click((_e, cx) => { if (this.sidebarForgeProvider === "gitlab") return; this.sidebarForgeProvider = "gitlab"; this.remember("sidebarForgeProvider", "gitlab"); cx.notify(); }).child("GitLab MR")))
@@ -3060,16 +3060,16 @@ export default class GitPanel extends View {
     // Floating state & note overlays (Zero-CLS + click-through protected)
     if (this.state) {
       el.child(h_flex().id("git-state-bar").absolute().bottom(this.note ? 54 : 12).left(0).right(0).justify_center().px(12)
-        .child(h_flex().max_w(480).px(12).h(34).gap(8).items_center().rounded(9).bg(t.popover).border_1().border_color(tint(t.blocked, "66")).shadow_md().text_size(11.5).text_color(t.foreground)
+        .child(h_flex().max_w(480).px(12).h(36).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(tint(t.blocked, "66")).shadow_md().text_size(12).text_color(t.foreground)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
           .child(div().flex_none().w(7).h(7).rounded(4).bg(t.blocked))
           .child(div().min_w(0).truncate().child(`${this.state} in progress`))
           .when(this.state !== "Bisect", (x) => x
-            .child(h_flex().id("git-state-continue").h(20).px(8).items_center().rounded(5).bg(t.solid).text_color(t.solid_foreground).text_size(11).cursor_pointer().hover((s) => s.opacity(0.88))
+            .child(h_flex().id("git-state-continue").h(20).px(8).items_center().rounded(6).bg(t.solid).text_color(t.solid_foreground).text_size(11).cursor_pointer().hover((s) => s.opacity(0.88))
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => { cx.stop_propagation(); this.ask({ op: "state-continue", state: this.state }, cx); }).child("Continue"))
-            .child(h_flex().id("git-state-abort").h(20).px(8).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border).text_color(t.ansi1).text_size(11).cursor_pointer().hover((s) => s.bg(t.hover))
+            .child(h_flex().id("git-state-abort").h(20).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border).text_color(t.ansi1).text_size(11).cursor_pointer().hover((s) => s.bg(t.hover))
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => {
                 cx.stop_propagation();
@@ -3083,12 +3083,12 @@ export default class GitPanel extends View {
     }
     if (this.note) {
       el.child(h_flex().id("git-note").absolute().bottom(12).left(0).right(0).justify_center().px(12).tooltip(this.note.error ?? this.note.text ?? "")
-        .child(h_flex().max_w(520).px(12).h(34).gap(8).items_center().rounded(9).bg(t.popover).border_1().border_color(this.note?.error ? tint(t.ansi1, "66") : t.border).shadow_md().text_size(11.5)
+        .child(h_flex().max_w(520).px(12).h(36).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(this.note?.error ? tint(t.ansi1, "66") : t.border).shadow_md().text_size(12)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
           .text_color(this.note?.error ? t.ansi1 : t.muted)
           .child(div().min_w(0).truncate().child(this.note?.error ?? this.note?.text ?? ""))
-          .child(div().id("git-note-x").flex_none().px(3).cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))
+          .child(div().id("git-note-x").flex_none().px(4).cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => { cx.stop_propagation(); this.note = null; cx.notify(); }).child("✕"))));
     }

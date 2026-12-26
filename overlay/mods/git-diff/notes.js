@@ -24,7 +24,7 @@ const ASK_LEAVE = { title: "还没有发送", detail: "现在离开，刚才输�
 
 const read = (key) => shared(key) ?? {};
 const notesOf = (key) => read(key).notes ?? [];
-const button = (id, label, t, action, enabled = true, accent = false) => div().id(id).flex_none().px(9).py(5).rounded(6).text_size(12)
+const button = (id, label, t, action, enabled = true, accent = false) => div().id(id).flex_none().px(8).py(4).rounded(6).text_size(12)
   .text_color(!enabled ? t.dim : accent ? t.solid_foreground : t.foreground)
   .when(enabled && accent, (e) => e.bg(t.solid).font_medium().cursor_pointer().on_click(action))
   .when(enabled && !accent, (e) => e.bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action))
@@ -324,17 +324,17 @@ export default class ReviewNotes {
   }
 
   targetBar(t, targets, active) {
-    return h_flex().flex_none().gap(5).items_center().flex_wrap()
+    return h_flex().flex_none().gap(6).items_center().flex_wrap()
       .child(div().text_size(11).text_color(t.dim).child("目标 Agent:"))
       .when(!targets.length, (e) => e.child(div().text_size(11).text_color(t.muted).child(this.info.ask ? "没有正在运行的 Agent，请先打开一个" : "无运行中 Agent（仅可复制）")))
       .children(targets.slice(0, 5).map((tg) => {
         const on = active?.address === tg.address;
         const dotColor = tg.blocked ? t.ansi1 : tg.ready ? t.ansi2 : t.blocked;
-        return h_flex().id("gd-ag-" + tg.address.replace(/[^a-zA-Z0-9_-]/g, "_")).flex_none().h(22).px(7).gap(5).items_center().rounded(5).cursor_pointer()
+        return h_flex().id("gd-ag-" + tg.address.replace(/[^a-zA-Z0-9_-]/g, "_")).flex_none().h(24).px(8).gap(6).items_center().rounded(6).cursor_pointer()
           .text_size(11).bg(on ? t.selected : t.raised).text_color(on ? t.foreground : t.muted)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.selectedTarget = tg.address; this.feedback = null; cx.notify(); })
-          .child(div().w(6).h(6).rounded(3).flex_none().bg(dotColor))
+          .child(div().w(6).h(6).rounded(4).flex_none().bg(dotColor))
           .child(div().max_w(130).truncate().child(tg.title))
           .when(targets.some((x) => x !== tg && x.title === tg.title), (e) => e.child(div().max_w(170).truncate().text_color(t.dim).child(tg.place)));
       }));
@@ -344,8 +344,8 @@ export default class ReviewNotes {
     const t = theme(), i = this.info;
     const targets = this.rankedTargets();
     const activeTarget = this.resolveTarget(targets);
-    const panel = v_flex().id("review-notes").track_focus(this.handle).relative().w_full().h_full().min_h(0).p(14).gap(9)
-      .bg(t.popover).text_color(t.foreground).text_size(12.5)
+    const panel = v_flex().id("review-notes").track_focus(this.handle).relative().w_full().h_full().min_h(0).p(16).gap(8)
+      .bg(t.popover).text_color(t.foreground).text_size(13)
       .key_context("LeaveForm").on_action("git-diff.leave-form", (_e, cx) => this.leave(cx))
       .on_key_down((e, cx) => { if (!leaveKey(this, e, cx) && e.key === "escape") { this.leave(cx); cx.stop_propagation(); } });
     const title = (s) => div().font_semibold().text_size(15).truncate().child(s);
@@ -353,7 +353,7 @@ export default class ReviewNotes {
     const said = (e) => e.child(div().text_size(11).text_color(this.feedback.ok ? t.ansi2 : t.ansi1).child(this.feedback.text));
     if (i.ask) {
       return panel.child(title(i.ask.title))
-        .child(div().flex_1().min_h(0).overflow_hidden().text_size(11.5).text_color(t.dim).child(i.ask.detail))
+        .child(div().flex_1().min_h(0).overflow_hidden().text_size(12).text_color(t.dim).child(i.ask.detail))
         .child(Input.new(this.input).h(32).flex_none().px(8).border_1().border_color(t.input).rounded(6).bg(t.background))
         .child(this.targetBar(t, targets, activeTarget))
         .when(Boolean(this.feedback), said)
@@ -430,8 +430,8 @@ export default class ReviewNotes {
         .children(notes.map((n) => {
           const c = this.checked.get(n.id), loc = c?.line || n.anchor.line;
           const status = c?.stale ? "已过期" : c?.error ? "校验失败" : c?.line ? "" : "校验中…";
-          return v_flex().flex_none().p(7).gap(4).rounded(5).bg(t.surface)
-            .child(h_flex().items_center().gap(5)
+          return v_flex().flex_none().p(8).gap(4).rounded(6).bg(t.surface)
+            .child(h_flex().items_center().gap(6)
               .child(button("pick-" + n.id, this.excluded.has(n.id) || !c?.line ? "□" : "✓", t, (_e, cx) => {
                 if (this.excluded.has(n.id)) this.excluded.delete(n.id); else this.excluded.add(n.id);
                 this.copied = false; cx.notify();
@@ -442,11 +442,11 @@ export default class ReviewNotes {
             .child(div().text_color(t.dim).truncate().child(n.anchor.text || "(empty line)"))
             .child(div().child(n.body));
         }))).child(scrollLane("review-note-list")))
-      .when(this.dropped.length > 0, (e) => e.child(h_flex().flex_none().gap(8).items_center().text_size(11.5)
+      .when(this.dropped.length > 0, (e) => e.child(h_flex().flex_none().gap(8).items_center().text_size(12)
         .child(div().min_w(0).truncate().text_color(t.muted).child(`已删除「${this.dropped.at(-1).note.body}」`))
         .child(button("undo-remove", "↩ 撤销", t, (_e, cx) => this.undrop(cx)))))
       .when(Boolean(this.feedback), said)
-      .child(h_flex().justify_end().gap(5).flex_wrap()
+      .child(h_flex().justify_end().gap(6).flex_wrap()
         .child(button("close", "关闭", t, () => closeOverlay(this.id)))
         .child(button("copy", this.copied ? "已复制" : `复制 (${chosen.length})`, t, (_e, cx) => {
           cx.write_to_clipboard(buildPrompt(i.source?.kind !== "branch"));

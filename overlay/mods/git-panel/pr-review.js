@@ -18,7 +18,7 @@ const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2
 const isLong = (text) => text.length > 900 || text.split("\n").length > 14;
 const cut = (text) => text.split("\n").slice(0, 10).join("\n").slice(0, 600) + "…";
 
-const button = (id, label, t, action, { can = true, strong = false } = {}) => div().id(id).flex_none().px(9).py(4).rounded(6).text_size(11.5)
+const button = (id, label, t, action, { can = true, strong = false } = {}) => div().id(id).flex_none().px(8).py(4).rounded(6).text_size(12)
   .text_color(!can ? t.dim : strong ? t.solid_foreground : t.foreground).bg(!can ? t.surface : strong ? t.solid : t.raised)
   .when(can, (e) => e.cursor_pointer().hover((s) => s.opacity(0.85)).on_click((_e, cx) => { cx.stop_propagation(); action(cx); cx.notify(); }))
   .child(label);
@@ -244,7 +244,7 @@ export default class PullReview {
     const long = x.comments.some((c) => isLong(c.body)) || x.comments.length > 4, open = !long || this.unfolded.has(x.id);
     const comments = open ? x.comments : x.comments.slice(-2), on = this.chosen.has(x.id), kept = this.state().replies?.[x.id];
     const where = !x.path ? "整体讨论" : x.line == null ? x.path : `${x.path}:${x.startLine ? `${x.startLine}-` : ""}${x.line}${x.side === "old" ? "（旧）" : ""}`;
-    return v_flex().flex_none().p(9).gap(6).rounded(7).bg(t.surface).border_1().border_color(this.only?.thread === x.id ? t.accent : t.border)
+    return v_flex().flex_none().p(8).gap(6).rounded(8).bg(t.surface).border_1().border_color(this.only?.thread === x.id ? t.accent : t.border)
       .child(h_flex().gap(6).items_center()
         .child(button(`pick-${x.id}`, on ? "✓" : "□", t, () => { if (on) this.chosen.delete(x.id); else this.chosen.add(x.id); this.agents = null; }).tooltip("选中，交给 Agent"))
         .child(div().flex_1().min_w(0).truncate().font_medium().child(where))
@@ -277,7 +277,7 @@ export default class PullReview {
         .when(Boolean(this.only), (e) => e.child(button("show-all", `看全部 ${all.length} 条`, t, () => { this.only = null; })))
         .child(div().flex_1())
         .when(list.length > 1, (e) => e.child(button("pick-all", every ? "全不选" : `全选 ${list.length} 条`, t, () => { for (const x of list) if (every) this.chosen.delete(x.id); else this.chosen.add(x.id); this.agents = null; }))),
-      div().flex_1().min_h(0).relative().child(v_flex().id("pr-threads").absolute().inset_0().overflow_y_scroll().pr(10).gap(8)
+      div().flex_1().min_h(0).relative().child(v_flex().id("pr-threads").absolute().inset_0().overflow_y_scroll().pr(12).gap(8)
         .when(!list.length, (e) => e.child(div().text_color(t.dim).child(!this.pull ? "正在读取…" : this.resolved ? "没有已解决的讨论" : "没有未解决的讨论")))
         .children(list.slice(0, this.limit).map((x) => this.thread(x, t)))
         .when(list.length > this.limit, (e) => e.child(h_flex().child(button("more", `已显示 ${this.limit} / 共 ${list.length} 条，再显示一些`, t, () => { this.limit += STEP; })))))
@@ -294,22 +294,22 @@ export default class PullReview {
   draft(d, t) {
     const at = d.at, side = d.anchor.side, line = at ? at.line[side === "old" ? "old" : "new"] : d.anchor.line, stale = d.why ?? (at?.tip === this.tip ? null : "写在旧的提交上，请先点“刷新”");
     const start = at?.start && (at.start.kind === "-" ? at.start.old : at.start.new);
-    return v_flex().flex_none().p(9).gap(5).rounded(7).bg(t.surface).border_1().border_color(stale ? t.blocked : t.border)
+    return v_flex().flex_none().p(8).gap(6).rounded(8).bg(t.surface).border_1().border_color(stale ? t.blocked : t.border)
       .child(h_flex().gap(6).items_center()
         .child(div().flex_1().min_w(0).truncate().font_medium().child(`${d.path}:${start ? `${start}-` : ""}${line}${side === "old" ? "（旧）" : ""}`))
         .when(Boolean(at), (e) => e.child(button(`see-${d.id}`, "看代码", t, () => this.jump(d.path, { side, line }))))
         .child(button(`copy-${d.id}`, "复制", t, (cx) => { cx.write_to_clipboard(d.body); this.said = { ok: true, text: "已复制草稿的文字" }; }))
         .child(this.editing === d.id ? button("edit-end", "写好了", t, () => { this.editing = null; }) : button(`edit-${d.id}`, "修改", t, () => this.startEdit(d.id)))
         .child(button(`drop-${d.id}`, "删除", t, () => this.drop(d))))
-      .child(div().truncate().text_size(11.5).text_color(t.dim).child(d.anchor.text || "(empty line)"))
-      .when(Boolean(stale), (e) => e.child(div().text_size(11.5).text_color(t.blocked).child(`不会发出：${stale}${at ? "" : "。请点“复制”，在差异里点对的那一行再写一次"}`)))
+      .child(div().truncate().text_size(12).text_color(t.dim).child(d.anchor.text || "(empty line)"))
+      .when(Boolean(stale), (e) => e.child(div().text_size(12).text_color(t.blocked).child(`不会发出：${stale}${at ? "" : "。请点“复制”，在差异里点对的那一行再写一次"}`)))
       .child(this.editing === d.id ? Textarea.new(this.text).h(66).px(8).py(6).border_1().border_color(t.input).rounded(6).bg(t.background) : div().child(d.body));
   }
 
   sendPage(t) {
     const plan = this.plan(), drafts = this.drafts();
     return [
-      div().flex_1().min_h(0).relative().child(v_flex().id("pr-drafts").absolute().inset_0().overflow_y_scroll().pr(10).gap(8)
+      div().flex_1().min_h(0).relative().child(v_flex().id("pr-drafts").absolute().inset_0().overflow_y_scroll().pr(12).gap(8)
         .when(!drafts.length, (e) => e.child(div().text_color(t.dim).child("还没有草稿。在差异里点一行，就能写一条")))
         .children(drafts.map((d) => this.draft(d, t)))).child(scrollLane("pr-drafts")),
       h_flex().flex_none().items_center().gap(8).when(Boolean(this.dropped), (e) => e
@@ -327,14 +327,14 @@ export default class PullReview {
     const plan = this.plan(), hold = (el) => el.on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_mouse_up("left", (_e, cx) => cx.stop_propagation());
     const line = (what, value) => h_flex().gap(8).child(div().w(44).flex_none().text_color(t.muted).child(what)).child(div().flex_1().min_w(0).child(value));
     return hold(div().id("pr-last-step")).absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
-      .child(hold(v_flex().id("pr-last-card")).w(420).p(16).gap(8).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
-        .child(div().text_size(14).font_semibold().child("提交这次评审？"))
+      .child(hold(v_flex().id("pr-last-card")).w(420).p(16).gap(8).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
+        .child(div().text_size(15).font_semibold().child("提交这次评审？"))
         .child(line("发到", `${this.gitlab ? "GitLab" : "GitHub"} ${this.pr.repo} ${this.name}`))
         .child(line("提交", this.asking.slice(0, 7)))
         .child(line("内容", this.count(plan)))
         .child(line("结论", EVENTS.find(([id]) => id === plan.verdict)[1]))
         .when(plan.left > 0, (e) => e.child(line("留下", `${plan.left} 条草稿不会发出`)))
-        .child(div().text_size(11.5).text_color(t.muted).child("提交后，别人马上就能看到。"))
+        .child(div().text_size(12).text_color(t.muted).child("提交后，别人马上就能看到。"))
         .child(h_flex().pt(4).gap(8).justify_end()
           .child(button("last-no", "取消", t, () => { this.asking = null; }))
           .child(button("last-yes", "确认提交（Enter）", t, (cx) => this.submit(cx), { strong: true }))));
@@ -344,7 +344,7 @@ export default class PullReview {
     this.readAgain(cx);
     const t = theme(), p = this.pull, drafts = this.drafts().length;
     const tab = (id, label) => button(`page-${id}`, (this.page === id ? "✓ " : "") + label, t, () => { this.page = id; this.said = null; });
-    return v_flex().id("pr-review").track_focus(this.handle).relative().w_full().h_full().min_h(0).p(14).gap(9).bg(t.popover).text_color(t.foreground).text_size(12.5)
+    return v_flex().id("pr-review").track_focus(this.handle).relative().w_full().h_full().min_h(0).p(16).gap(8).bg(t.popover).text_color(t.foreground).text_size(13)
       .on_key_down((e, cx) => {
         const command = e.modifiers?.platform || e.modifiers?.control;
         if (e.key === "escape") closeOverlay(this.id);
@@ -362,7 +362,7 @@ export default class PullReview {
         .child(div().flex_1()).child(button("refresh", "刷新", t, () => this.refresh(), { can: !this.busy })))
       .children(this.page === "send" ? this.sendPage(t) : this.talkPage(t))
       .when(Boolean(this.said || this.busy), (e) => e.child(h_flex().flex_none().gap(8).items_center()
-        .child(div().flex_1().min_w(0).text_size(11.5).text_color(this.busy ? t.muted : this.said.ok ? t.ansi2 : t.ansi1).child(this.busy ?? this.said.text))
+        .child(div().flex_1().min_w(0).text_size(12).text_color(this.busy ? t.muted : this.said.ok ? t.ansi2 : t.ansi1).child(this.busy ?? this.said.text))
         .when(Boolean(this.said?.ok && this.sentUrl), (x) => x.child(button("sent-web", "在网页查看", t, (cx) => cx.open_url(this.sentUrl))))))
       .when(Boolean(this.asking), (e) => e.child(this.lastStep(t)));
   }
