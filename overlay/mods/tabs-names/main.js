@@ -891,7 +891,7 @@ export default class Tabs extends View {
     const moving = Boolean(this.drag?.moving);
     const dragged = moving ? this.drag.id : null;
     const landing = moving ? this.drag.gap : null;
-    const marker = () => div().absolute().top(6).w(2).h(TAB_HEIGHT - 12).rounded(1).bg(t.accent);
+    const marker = () => div().absolute().top(6).w(2).h(TAB_HEIGHT - 12).rounded(4).bg(t.accent);
     const item = (c, i) => {
       const tabPanes = panesByTab.get(c.id) ?? [];
       const lead = tabPanes.find(p => p.program?.agent) ?? tabPanes[0];
@@ -901,7 +901,7 @@ export default class Tabs extends View {
       const programSheet = c.active && sheetColor;
       const ink = c.active ? sheetInk ?? t.foreground : t.muted;
       const squeeze = c.active && narrowTab;
-      const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
+      const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(8).items_center().flex_none().text_size(13)
         .when(c.active, el => el.bg(sheetColor ?? t.background).font_medium()
           .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
@@ -923,12 +923,12 @@ export default class Tabs extends View {
         .child(div().min_w(0).max_w(170).truncate().child(name))
         .when(!squeeze && Boolean(c.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
         .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(4).bg(t[c.status])))
         .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.enqueueSafeClose({ kind: "tab", tabId: c.id }, cx); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
-        .when(c.active && !compact, el => el.px(9))
+        .when(c.active && !compact, el => el.px(8))
         // names: the dragged tab fades, feet and all, as if lifted out of the row; the gap it
         // would land in is an accent line. over() finds the gap from the pointer.
         .when(moving, el => el.opacity(dragged === c.id ? DRAG_DIM : 1).transition("opacity", { duration: 120, easing: "ease-out" }).on_mouse_move((e, cx) => this.over(e, i, shown, cx)))
@@ -1039,7 +1039,7 @@ export default class Tabs extends View {
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         // D1: workspace inspectors (Files, Git) stay at top-right as crisp pure icons;
         // global tools (会话, Prompt, 定时) live in left sidebar and fall back here only when sidebar is hidden.
-        .when(panelIcons && tools.length > 0, el => el.child(h_flex().gap(3).items_center()
+        .when(panelIcons && tools.length > 0, el => el.child(h_flex().gap(4).items_center()
           .when(tools.includes("sessions"), g => g.child(panelButton("sessions", "会话", "mods/session-manager/sessions.svg")))
           .when(tools.includes("prompts"), g => g.child(panelButton("prompts", "Prompt", "mods/prompt-manager/prompts.svg")))
           .when(tools.includes("scheduler"), g => g.child(panelButton("scheduler", "定时", "mods/scheduler/scheduler.svg")))
@@ -1050,12 +1050,12 @@ export default class Tabs extends View {
           const dockShown = Boolean(shownPanel(panel, body));
           const keys = windows ? "Ctrl+Alt+Shift+B" : "⌘⌥B";
           return el
-            .when(panelIcons && tools.length > 0, x => x.child(div().id("dock-toggle-divider").mx(4).w(1).h(14).flex_none().bg(t.border)))
+            .when(panelIcons && tools.length > 0, x => x.child(div().id("dock-toggle-divider").mx(4).w(1).h(16).flex_none().bg(t.border)))
             .child(toolButton("dock-toggle", dockShown ? "隐藏右侧边栏" : "显示右侧边栏",
               dockShown ? "mods/tabs-names/dock-right-on.svg" : "mods/tabs-names/dock-right.svg",
               dockShown, (_e, cx) => this.toggleRightDock(cx), `${dockShown ? "隐藏右侧边栏" : "显示右侧边栏"} (${keys})`));
         })
-        .when(w?.buttons && panelIcons && tools.length > 0, el => el.child(div().id("titlebar-caption-divider").mx(compact ? 4 : 8).w(1).h(14).flex_none().bg(t.border)))
+        .when(w?.buttons && panelIcons && tools.length > 0, el => el.child(div().id("titlebar-caption-divider").mx(compact ? 4 : 8).w(1).h(16).flex_none().bg(t.border)))
         .when(w?.buttons, el => el.child(h_flex().gap(compact ? 4 : windows ? 2 : 8).flex_none().items_center()
           .child(captionBtn("minimize", windowIcon("min"), "Minimize", () => run("window.minimize")))
           .child(captionBtn("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize")))

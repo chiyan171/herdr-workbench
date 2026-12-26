@@ -391,18 +391,18 @@ export default class Agents extends View {
     const on = sortOf().id;
     return v_flex()
       .w_full()
-      .p(5)
-      .rounded(10)
+      .p(6)
+      .rounded(8)
       .bg(t.popover)
-      .text_size(12.8)
+      .text_size(13)
       .child(div().flex_none().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Sort agents"))
       .children(SORTS.map((s) => h_flex()
         .id(`sort-${s.id}`)
         .flex_none()
-        .h(31)
+        .h(32)
         .px(8)
-        .gap(9)
-        .rounded(7)
+        .gap(8)
+        .rounded(8)
         .items_center()
         .text_color(t.foreground)
         .hover((el) => el.bg(t.hover))
@@ -430,12 +430,12 @@ export default class Agents extends View {
     };
     const rows = [];
     if (mutedMachines.length > 0) {
-      rows.push(div().flex_none().px(8).pt(4).pb(3).text_size(10.5).text_color(t.dim).child("已静音设备"));
+      rows.push(div().flex_none().px(8).pt(4).pb(2).text_size(11).text_color(t.dim).child("已静音设备"));
       for (const [mName] of mutedMachines) {
         const shown = hidden ? alias.machine(mName) : mName;
         rows.push(h_flex()
           .id(`unmute-m-${mName}`)
-          .flex_none().h(30).px(8).gap(8).rounded(7).items_center().justify_between()
+          .flex_none().h(32).px(8).gap(8).rounded(8).items_center().justify_between()
           .text_color(t.foreground).hover((el) => el.bg(t.hover)).cursor_pointer()
           .on_click((_e, cx) => {
             const next = writeMutedStore(toggleMutedMachine(store, mName));
@@ -447,7 +447,7 @@ export default class Agents extends View {
       }
     }
     if (mutedAgents.length > 0) {
-      rows.push(div().flex_none().px(8).pt(mutedMachines.length ? 8 : 4).pb(3).text_size(10.5).text_color(t.dim).child("已屏蔽会话"));
+      rows.push(div().flex_none().px(8).pt(mutedMachines.length ? 8 : 4).pb(2).text_size(11).text_color(t.dim).child("已屏蔽会话"));
       for (const [addr, meta] of mutedAgents) {
         const machine = meta?.machine || (addr.includes("/") ? addr.split("/")[0] : "");
         const shownTitle = hidden ? alias.label(meta?.title || addr) : (meta?.title || addr);
@@ -455,14 +455,14 @@ export default class Agents extends View {
         const chipInk = machine ? (t[hostTint(machine)] ?? t.accent) : t.dim;
         rows.push(h_flex()
           .id(`unmute-a-${addr}`)
-          .flex_none().h(30).px(8).gap(8).rounded(7).items_center().justify_between()
+          .flex_none().h(32).px(8).gap(8).rounded(8).items_center().justify_between()
           .text_color(t.foreground).hover((el) => el.bg(t.hover)).cursor_pointer()
           .on_click((_e, cx) => {
             const next = writeMutedStore(toggleMutedAgent(store, addr));
             finishIfEmpty(next, cx);
           })
           .child(div().flex_1().min_w(0).truncate().child(shownTitle))
-          .when(Boolean(shownMachine), (el) => el.child(h_flex().h(16).px(5).gap(3).flex_none().items_center().rounded(4)
+          .when(Boolean(shownMachine), (el) => el.child(h_flex().h(16).px(6).gap(4).flex_none().items_center().rounded(4)
             .bg(tint(chipInk, "1F")).text_color(chipInk).text_size(10).font_medium()
             .child(svg("mods/workspace-chrome/server.svg").size(10).flex_none())
             .child(div().max_w(84).truncate().child(shownMachine))))
@@ -474,10 +474,10 @@ export default class Agents extends View {
       : v_flex().w_full().children(rows);
     return v_flex()
       .w_full()
-      .p(5)
-      .rounded(10)
+      .p(6)
+      .rounded(8)
       .bg(t.popover)
-      .text_size(12.5)
+      .text_size(13)
       .child(h_flex().flex_none().px(8).pt(4).pb(6).items_center().justify_between()
         .child(div().text_size(11).font_medium().text_color(t.dim).child("已屏蔽远端会话"))
         .when(hasAny, (el) => el.child(div().id("muted-clear-all").text_size(11).text_color(t.accent).cursor_pointer()
@@ -487,7 +487,7 @@ export default class Agents extends View {
             closeOverlay(props().overlay);
           })
           .child("全部恢复"))))
-      .when(!hasAny, (el) => el.child(div().px(8).py(10).text_size(12).text_color(t.dim).child("暂无已屏蔽的远端设备或会话")))
+      .when(!hasAny, (el) => el.child(div().px(8).py(8).text_size(12).text_color(t.dim).child("暂无已屏蔽的远端设备或会话")))
       .when(hasAny, (el) => el.child(listBody));
   }
 
@@ -514,17 +514,17 @@ export default class Agents extends View {
     const on = k.address === shown;
     return h_flex()
       .id(`sub-${k.address}`)
-      .pl(28)
+      .pl(24)
       .pr(8)
-      .rounded(7)
-      .h(26)
+      .rounded(8)
+      .h(28)
       .flex_none()
       .items_center()
       .when(on, (el) => el.bg(t.selected))
       .hover((s) => s.bg(t.hover))
       .cursor_pointer()
       .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
-      .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
+      .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(16).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
@@ -535,8 +535,8 @@ export default class Agents extends View {
   // Sheet-side's mark. compact: a ! for blocked where a header already says "Needs you".
   // Every other state sits in a 14 px slot: a spinner, an idle ring, a done dot.
   status(t, a, compact = false) {
-    if (a.status === "blocked") return h_flex().h(18).px(compact ? 4 : 6).flex_none().items_center().justify_center().rounded(5)
-      .bg(tint(t.blocked, "26")).text_color(t.blocked).text_size(10.5).font_semibold().child(compact ? "!" : "Needs you");
+    if (a.status === "blocked") return h_flex().h(20).px(compact ? 4 : 6).flex_none().items_center().justify_center().rounded(6)
+      .bg(tint(t.blocked, "26")).text_color(t.blocked).text_size(11).font_semibold().child(compact ? "!" : "Needs you");
     const slot = h_flex().w(14).flex_none().items_center().justify_center();
     if (a.status === "working") return slot.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900));
     const dot = div().size(7).rounded_full();
@@ -694,11 +694,11 @@ export default class Agents extends View {
         .gap(2)
         .flex_none()
         .items_center()
-        .text_size(11.5)
+        .text_size(12)
         .text_color(folded ? (t[top] ?? t.dim) : t.dim)
         .when(!forced, (el) => el
-          .h(18)
-          .px(3)
+          .h(20)
+          .px(4)
           .rounded(4)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -743,7 +743,7 @@ export default class Agents extends View {
           : isSharedDefaultSession(meta)
             ? " · default（右键可隔离/静音）"
             : "";
-      return h_flex().id(id).h(16).px(5).gap(3).flex_none().items_center().rounded(4)
+      return h_flex().id(id).h(16).px(6).gap(4).flex_none().items_center().rounded(4)
         .bg(tint(ink, "1F")).text_color(ink).text_size(10).font_medium()
         .tooltip(`SSH 远程机 ${shown} · ${on ? "已连接" : "未连接"}${sessTag}`)
         .child(svg("mods/workspace-chrome/server.svg").size(10).flex_none())
@@ -761,9 +761,9 @@ export default class Agents extends View {
         return h_flex().flex_none().justify_center().child(h_flex()
           .id(`ag-${a.address}`)
           .w(36)
-          .h(26)
-          .px(1)
-          .gap(3)
+          .h(28)
+          .px(2)
+          .gap(4)
           .rounded(6)
           .flex_none()
           .items_center()
@@ -831,7 +831,7 @@ export default class Agents extends View {
           .flex_none()
           .items_center()
           .justify_center()
-          .rounded(10)
+          .rounded(8)
           .cursor_pointer()
           .hover((s) => s.bg(tint(t.done, "40")))
           .tooltip(a.unread ? "Mark as read" : "Mark as unread")
@@ -855,10 +855,10 @@ export default class Agents extends View {
       const tip = [hidden ? alias.project(a.space_name || "") : a.space_name, shownMore, shownMachine].filter(Boolean).join(" · ");
       return h_flex()
         .id(`ag-${a.address}`)
-        .h(30)
+        .h(32)
         .px(8)
-        .gap(7)
-        .rounded(7)
+        .gap(8)
+        .rounded(8)
         .flex_none()
         .items_center()
         .when(a.focused, (el) => el.bg(t.selected))
@@ -883,13 +883,13 @@ export default class Agents extends View {
           .when(scoped, el => el.child(div().flex_none().max_w(96).truncate().text_size(11).text_color(t.dim).child(shownScope))))
         .when((shared("agent-orchestrator.queue-counts")?.[a.address]?.count ?? 0) > 0, el => {
           const qc = shared("agent-orchestrator.queue-counts")[a.address];
-          return el.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10)
+          return el.child(div().flex_none().px(6).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10)
             .text_color(qc.paused ? t.blocked : t.accent).child(`Q·${qc.count}`));
         })
         .when(subs.length > 0, el => el.child(fold(a, subs, helpers)))
         .when(this.hovered === a.address, el => el.child(pin))
         .when(this.hovered === a.address && closable, el => el.child(close))
-        .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(now - when))))
+        .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(12).text_color(t.dim).child(duration(now - when))))
         .child(mark);
     };
 
@@ -921,23 +921,23 @@ export default class Agents extends View {
       }
       const items = [];
       if (c.blocked > 0) {
-        items.push(h_flex().h(18).px(6).gap(3).flex_none().items_center().rounded(9)
-          .bg(tint(t.blocked, "22")).text_color(t.blocked).text_size(10.5).font_semibold()
+        items.push(h_flex().h(20).px(6).gap(4).flex_none().items_center().rounded(9999)
+          .bg(tint(t.blocked, "22")).text_color(t.blocked).text_size(11).font_semibold()
           .child(`! ${c.blocked}`));
       }
       if (c.done > 0) {
-        items.push(h_flex().h(18).px(6).gap(4).flex_none().items_center().rounded(9)
-          .bg(tint(t.done, "1E")).text_color(t.done).text_size(10.5).font_semibold()
+        items.push(h_flex().h(20).px(6).gap(4).flex_none().items_center().rounded(9999)
+          .bg(tint(t.done, "1E")).text_color(t.done).text_size(11).font_semibold()
           .child(div().size(6).rounded_full().bg(t.done))
           .child(String(c.done)));
       }
       if (c.working > 0) {
-        items.push(h_flex().h(18).px(6).gap(4).flex_none().items_center().rounded(9)
-          .bg(tint(t.working, "20")).text_color(t.working).text_size(10.5).font_semibold()
+        items.push(h_flex().h(20).px(6).gap(4).flex_none().items_center().rounded(9999)
+          .bg(tint(t.working, "20")).text_color(t.working).text_size(11).font_semibold()
           .child(svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.working).spin(900))
           .child(String(c.working)));
       }
-      return items.length ? h_flex().gap(5).flex_none().items_center().children(items) : null;
+      return items.length ? h_flex().gap(6).flex_none().items_center().children(items) : null;
     };
     const header = (g, isFirstSpace = false, compactTop = false) => {
       const open = isOpen(g);
@@ -951,11 +951,11 @@ export default class Agents extends View {
           .mt(isFirstSpace ? 4 : compactTop ? 1 : 6)
           .h(28)
           .pl(6)
-          .pr(10)
-          .gap(5)
+          .pr(12)
+          .gap(6)
           .flex_none()
           .items_center()
-          .rounded(7)
+          .rounded(8)
           .text_size(12)
           .text_color(quietIdle ? t.muted : t.foreground)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -972,17 +972,17 @@ export default class Agents extends View {
       return h_flex()
         .id(g.id)
         .mt(4)
-        .h(26)
+        .h(28)
         .px(8)
-        .gap(7)
+        .gap(8)
         .flex_none()
         .items_center()
-        .text_size(11.5)
+        .text_size(12)
         .text_color(g.idle ? t.muted : t[g.status] ?? t.dim)
         .child(div().font_medium().truncate().child(g.label))
         .when(Boolean(g.space && machineOfSpace(g.space)), (el) => el.child(hostChip(machineOfSpace(g.space), `host-${g.id}`)))
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
-        .rounded(7)
+        .rounded(8)
         .hover((s) => s.bg(t.hover))
         .cursor_pointer()
         .on_click((_e, cx) => {
@@ -1024,14 +1024,14 @@ export default class Agents extends View {
           cx.notify();
         })
         .child(h_flex()
-          .h(18)
-          .px(7)
-          .gap(5)
+          .h(20)
+          .px(8)
+          .gap(6)
           .flex_none()
           .items_center()
-          .rounded(9)
+          .rounded(8)
           .bg(tint(accent, sub.idle ? "14" : "1C"))
-          .text_size(10.5)
+          .text_size(11)
           .font_semibold()
           .text_color(sub.idle ? t.muted : accent)
           .child(glyph)
@@ -1100,14 +1100,14 @@ export default class Agents extends View {
     const hasMuted = mutedList.length > 0 || mutedMachineCount > 0 || mutedAgentRuleCount > 0;
     const totalMuted = Math.max(mutedList.length, mutedMachineCount + mutedAgentRuleCount);
     const heading = h_flex()
-      .h(30)
+      .h(32)
       .flex_none()
       .mx(8)
       .mt(6)
       .px(8)
       .items_center()
       .justify_between()
-      .text_size(11.5)
+      .text_size(12)
       .font_medium()
       .text_color(t.dim)
       .child(h_flex().gap(6).items_center().child("Agents")
@@ -1116,14 +1116,14 @@ export default class Agents extends View {
       .child(h_flex().gap(4).items_center()
         .when(hasMuted, (el) => el.child(h_flex()
           .id("ag-muted-pill")
-          .h(18)
+          .h(20)
           .px(6)
           .flex_none()
           .items_center()
           .justify_center()
-          .rounded(9)
+          .rounded(8)
           .bg(t.raised)
-          .text_size(10.5)
+          .text_size(11)
           .text_color(t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .cursor_pointer()
@@ -1136,7 +1136,7 @@ export default class Agents extends View {
           .flex_none()
           .items_center()
           .justify_center()
-          .rounded(7)
+          .rounded(8)
           .text_color(t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .cursor_pointer()
@@ -1146,7 +1146,9 @@ export default class Agents extends View {
 
     return v_flex()
       .size_full()
+      .min_w(0)
       .min_h(0)
+      .overflow_hidden()
       .text_size(13)
       .when(!collapsed, (el) => el.child(heading))
       .when(list.length === 0 && !collapsed, (el) =>

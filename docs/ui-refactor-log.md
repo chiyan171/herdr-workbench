@@ -28,8 +28,8 @@ Audit trail for the project-wide UI/UX refactoring and optimization aligned with
 | Phase | Scope | Baseline Violations | Post-Change Violations | Verification Verdict | Notes |
 | :--- | :--- | ---: | ---: | :--- | :--- |
 | **Phase 0** | Branch, `DESIGN.md`, token harness, live baseline shots | 1,972 | 1,972 | `VERIFIED` | Baseline locked (`token-baseline.json` + 10 distinct remote macOS baseline frames); `lint-invariants` & `check-privacy` 0 violations. |
-| **Phase 1** | Global Chrome & Nav (`tabs-names`, `side-names`, `spaces-sidebar`, `mark-agents-unread`, `pane-names`, `hide-names`, `back-and-forward`, `toast-names`) | 315 | TBD | `IN_PROGRESS` | — |
-| **Phase 2** | Git & Files (`git-panel`, `git-diff`, `file-explorer`, `file-editor` GPUI, `project-search`) | 712 | TBD | `PENDING` | — |
+| **Phase 1** | Global Chrome & Nav (`tabs-names`, `side-names`, `spaces-sidebar`, `mark-agents-unread`, `pane-names`, `hide-names`, `back-and-forward`, `toast-names`) | 315 | 0 | `VERIFIED` | Snapped 311 tokens, replaced 4 `#ffffff` hexes with theme tokens, added `pane-names` narrow-pane adaptation (`<440px`) + `Done` label pill, added root `.min_w(0).overflow_hidden()`, all 8 mods passed `herdr-app check` on remote macOS & 214/214 property tests pass. |
+| **Phase 2** | Git & Files (`git-panel`, `git-diff`, `file-explorer`, `file-editor` GPUI, `project-search`) | 712 | TBD | `IN_PROGRESS` | — |
 | **Phase 3** | Sessions, Prompts, Scheduler & Usage (`session-manager`, `prompt-manager`, `scheduler`, `agent-usage`) | 604 | TBD | `PENDING` | — |
 | **Phase 4** | Orchestrator, Modals & Browser GPUI (11 mods) | 328 | TBD | `PENDING` | — |
 | **Phase 5** | Secondary (`annotator-overlay.js`) & Tertiary (`html-daemon.mjs`, `docview/`) | 13 | TBD | `PENDING` | — |

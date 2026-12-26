@@ -24,7 +24,7 @@ export default class SheetSide extends View {
   }
 
   button(t, id, glyph, label, action) {
-    return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(7)
+    return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(8)
       .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(label)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(icon(glyph, 15));
   }
@@ -37,12 +37,12 @@ export default class SheetSide extends View {
     if (narrow) {
       // The bottom expand button stays clear of the native title bar at any zoom.
       const rail = h_flex().size_full().justify_center();
-      return hasLights && window()?.titlebar === "none" ? rail : rail.pt(11).items_center().child(toggle);
+      return hasLights && window()?.titlebar === "none" ? rail : rail.pt(12).items_center().child(toggle);
     }
 
     // pt(11): the row's middle meets the tab labels' (46 - 35/2), one line across the top.
     // names: no "Search or run" field, on any platform: the toggle alone, at the right.
-    return h_flex().size_full().pt(11).pr(8).items_center().justify_end().child(toggle);
+    return h_flex().size_full().pt(12).pr(8).items_center().justify_end().child(toggle);
   }
 
   footer(t, narrow) {
@@ -59,8 +59,8 @@ export default class SheetSide extends View {
 
     // A hairline like the one over Agents: a long list ends here instead of running into the footer.
     return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
-      .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
-        .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
+      .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(8).items_center().rounded(8)
+        .text_size(13).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
         .child(icon(machine ? "server" : "monitor", 15))
         .child(div().min_w(0).truncate().child(label)).child(icon("chevron-down", 13)))
       .child(settings);

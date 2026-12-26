@@ -486,24 +486,24 @@ export default class Pane extends View {
       .id("pane-copy-menu")
       .track_focus(this.menuFocus)
       .w_full()
-      .p(5)
-      .rounded(10)
+      .p(6)
+      .rounded(8)
       .bg(t.popover)
-      .text_size(12.5)
+      .text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           closeOverlay(overlayId);
           cx.stop_propagation();
         }
       })
-      .child(div().flex_none().px(8).pt(3).pb(5).text_size(11).text_color(t.dim).child("复制会话标识"))
+      .child(div().flex_none().px(8).pt(2).pb(4).text_size(11).text_color(t.dim).child("复制会话标识"))
       .children(items.map((item, i) => h_flex()
         .id(`copy-mi-${i}`)
         .flex_none()
-        .h(30)
+        .h(32)
         .px(8)
         .gap(8)
-        .rounded(7)
+        .rounded(8)
         .items_center()
         .justify_between()
         .cursor_pointer()
@@ -520,7 +520,7 @@ export default class Pane extends View {
         })
         .child(svg("mods/file-explorer/copy.svg").size(13).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(item.label))
-        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(item.hint))));
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint))));
   }
 
   openCompactMenu(paneObj, spaceObj) {
@@ -567,17 +567,17 @@ export default class Pane extends View {
       .id("pane-compact-menu")
       .track_focus(this.menuFocus)
       .w_full()
-      .p(5)
-      .rounded(10)
+      .p(6)
+      .rounded(8)
       .bg(t.popover)
-      .text_size(12.5)
+      .text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           closeOverlay(overlayId);
           cx.stop_propagation();
         }
       })
-      .child(div().flex_none().px(8).pt(3).pb(5).text_size(11).text_color(t.dim).child("压缩上下文预设"))
+      .child(div().flex_none().px(8).pt(2).pb(4).text_size(11).text_color(t.dim).child("压缩上下文预设"))
       .children(COMPACT_PRESETS.map((item, i) => {
         const hint = item.id === "default"
           ? (cm?.cmdHint || item.hint)
@@ -588,10 +588,10 @@ export default class Pane extends View {
           .child(h_flex()
             .id(`compact-mi-${i}`)
             .flex_none()
-            .h(30)
+            .h(32)
             .px(8)
             .gap(8)
-            .rounded(7)
+            .rounded(8)
             .items_center()
             .cursor_pointer()
             .text_color(t.foreground)
@@ -599,7 +599,7 @@ export default class Pane extends View {
             .on_click(() => choose(item))
             .child(svg(item.forceQueue ? "mods/workspace-chrome/clock.svg" : "mods/pane-names/compact.svg").size(13.5).flex_none().text_color(t.muted))
             .child(div().flex_1().min_w(0).truncate().child(item.label))
-            .when(Boolean(hint), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(hint))));
+            .when(Boolean(hint), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(hint))));
       }));
   }
 
@@ -648,34 +648,34 @@ export default class Pane extends View {
       .id("pane-restart-menu")
       .track_focus(this.menuFocus)
       .w_full()
-      .p(5)
-      .rounded(10)
+      .p(6)
+      .rounded(8)
       .bg(t.popover)
-      .text_size(12.5)
+      .text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           closeOverlay(overlayId);
           cx.stop_propagation();
         }
       })
-      .child(div().flex_none().px(8).pt(3).pb(5).text_size(11).text_color(t.dim).child("会话重启选项"))
+      .child(div().flex_none().px(8).pt(2).pb(4).text_size(11).text_color(t.dim).child("会话重启选项"))
       .children(items.map((item, i) => v_flex()
         .flex_none()
         .when(Boolean(item.separated), (el) => el.child(div().mx(6).my(4).h(1).bg(t.border)))
         .child(h_flex()
           .id(`restart-mi-${i}`)
           .flex_none()
-          .h(30)
+          .h(32)
           .px(8)
           .gap(8)
-          .rounded(7)
+          .rounded(8)
           .items_center()
           .text_color(item.disabled ? t.dim : t.foreground)
           .when(!item.disabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
           .on_click(() => choose(item))
           .child(svg(item.icon).size(13.5).flex_none().text_color(item.disabled ? t.dim : t.muted))
           .child(div().flex_1().min_w(0).truncate().child(item.label))
-          .when(Boolean(item.hint), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(item.hint))))));
+          .when(Boolean(item.hint), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint))))));
   }
 
   /** The second half of a restart without a shell, run by the new pane's copy: ends the agent and starts it again here. */
@@ -1116,20 +1116,21 @@ export default class Pane extends View {
   }
 
   actionPill(t, id, label, iconPath, active, tip, action) {
-    return h_flex().id(id).h(22).px(7).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
-      .text_size(11.5).tooltip(tip)
+    const hasLabel = Boolean(label);
+    return h_flex().id(id).h(24).when(hasLabel, (el) => el.px(8).gap(4)).when(!hasLabel, (el) => el.w(24).justify_center()).flex_none().items_center().rounded(6).cursor_pointer()
+      .text_size(12).tooltip(tip)
       .when(active, el => el.bg(t.selected).text_color(t.foreground))
       .when(!active, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((e, cx) => { cx.stop_propagation(); action(e, cx); })
       .child(svg(iconPath).size(12).flex_none())
-      .child(label);
+      .when(hasLabel, (el) => el.child(label));
   }
 
   button(t, id, icon, command, args, tip) {
     return div()
       .id(id)
-      .p(3)
+      .p(4)
       .rounded(4)
       .cursor_pointer()
       .text_color(t.dim)
@@ -1231,20 +1232,28 @@ export default class Pane extends View {
       cx.spawn(async (cx) => { await cx.sleep(0); await this.ensureAnnotatorDaemon(cx); });
     }
     const annOn = isWeb && this.annotatorOpenTabs.has(p.tab);
+    const narrow = Boolean(this._narrow);
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
-      .px(14)
-      .gap(8)
+      .min_w(0)
+      .min_h(0)
+      .overflow_hidden()
+      .px(narrow ? 8 : 12)
+      .gap(narrow ? 4 : 8)
       .items_center()
+      .on_size_change(({ width }, cx) => {
+        const next = width > 0 && width < 440;
+        if (this._narrow !== next) { this._narrow = next; cx.notify(); }
+      })
       .when(!background, el => el.bg(t.background))
-      .text_size(12.5)
+      .text_size(13)
       .on_click(() => run("pane.focus", { pane }))
       // names: mod panes keep their own side-button handlers.
       .when(Boolean(p.terminal) && terminalHistory, el => el.relative().child(terminalHistoryTarget(bottom)))
       .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic)))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
-      .when(p.zoomed, el => el.child(h_flex().id(`ph-zoomed-${pane}`).flex_none().h(20).px(7).gap(5).items_center().rounded(6)
+      .when(p.zoomed, el => el.child(h_flex().id(`ph-zoomed-${pane}`).flex_none().h(20).px(8).gap(6).items_center().rounded(6)
         .bg(tint(t.accent, "24")).text_size(11).font_medium().text_color(t.accent).cursor_pointer()
         .hover(s => s.bg(tint(t.accent, "38"))).tooltip("Show all panes")
         .on_click((_e, cx) => { cx.stop_propagation(); run("pane.zoom", { pane }); })
@@ -1253,8 +1262,8 @@ export default class Pane extends View {
       // names: `where` and `branch` are made up while hidden.
       .child(div().flex_1().truncate().text_color(t.dim).child(branch ? `${where} · ${branch}` : where))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-      .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(tint(t.blocked, "26")).text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
-      .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
+      .when(st === "blocked", el => el.child(div().flex_none().px(6).h(20).flex().items_center().rounded(6).bg(tint(t.blocked, "26")).text_size(11).font_semibold().text_color(t.blocked).child("Needs you")))
+      .when(st === "done", el => el.child(h_flex().flex_none().h(20).px(6).gap(4).items_center().rounded(6).bg(tint(t.done, "18")).text_size(10).font_medium().text_color(t.done).child(div().size(6).rounded_full().bg(t.done)).when(!narrow, b => b.child("Done"))))
       .when(Boolean(paneHtml), el => el
         .child(this.actionPill(t, `reveal-active-html-${pane}`, "定位", "mods/file-explorer/reveal.svg", false,
           `在 Files 侧边栏中定位 ${paneHtml.path.split("/").pop()}`, () => this.revealHtmlInFiles(paneHtml, p.tab)))
@@ -1303,20 +1312,20 @@ export default class Pane extends View {
             ? t.blocked
             : t.dim;
         return el
-          .child(this.actionPill(t, `ph-queue-${pane}`, qCount > 0 ? `Queue · ${qCount}` : "Queue", "mods/workspace-chrome/clock.svg", qCount > 0,
+          .child(this.actionPill(t, `ph-queue-${pane}`, qCount > 0 ? (narrow ? `${qCount}` : `Queue · ${qCount}`) : (narrow ? "" : "Queue"), "mods/workspace-chrome/clock.svg", qCount > 0,
             "Prompt Queue：为此终端排队指令，idle/done 稳定后自动发送",
             () => setShared("agent-orchestrator.open", { mode: "queue", terminal: p.terminal, space: space?.id, folder: p.cwd, on: space?.machine ?? null, at: Date.now() })))
-          .child(this.actionPill(t, `ph-handoff-${pane}`, "Handoff", "mods/pane-names/split-right.svg", false,
+          .child(this.actionPill(t, `ph-handoff-${pane}`, narrow ? "" : "Handoff", "mods/pane-names/split-right.svg", false,
             "一键打包终端输出与 Git 摘要交接给其他 Agent",
             () => setShared("agent-orchestrator.open", { mode: "handoff", terminal: p.terminal, space: space?.id, folder: p.cwd, on: space?.machine ?? null, at: Date.now() })))
           .when(isAgentPane, (x) => x.child(h_flex()
             .id(`ph-compact-${pane}`)
             .w(24)
-            .h(22)
+            .h(24)
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(5)
+            .rounded(6)
             .cursor_pointer()
             .text_color(compactState === "sending" || compactState === "queued" ? t.accent : t.dim)
             .when(compactState === "queued", (b) => b.bg(tint(t.accent, "18")))
@@ -1341,11 +1350,11 @@ export default class Pane extends View {
           .child(h_flex()
             .id(`ph-copy-${pane}`)
             .w(24)
-            .h(22)
+            .h(24)
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(5)
+            .rounded(6)
             .cursor_pointer()
             .text_color(t.dim)
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1356,13 +1365,13 @@ export default class Pane extends View {
             .child(svg("mods/file-explorer/copy.svg").size(13).flex_none()))
           .child(h_flex()
             .id(`ph-restart-${pane}`)
-            .when(rp.state === "armed" || rp.state === "retry", (b) => b.px(7).gap(4))
+            .when(rp.state === "armed" || rp.state === "retry", (b) => b.px(8).gap(4))
             .when(rp.state !== "armed" && rp.state !== "retry", (b) => b.w(24))
-            .h(22)
+            .h(24)
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(5)
+            .rounded(6)
             .cursor_pointer()
             .text_color(rstColor)
             .when(rp.state === "armed" || rp.state === "retry", (b) => b.bg(tint(t.blocked, "22")).hover((s) => s.bg(tint(t.blocked, "34"))))
@@ -1374,7 +1383,7 @@ export default class Pane extends View {
             .child(svg("mods/pane-names/restart.svg").size(14).flex_none().when(isRestarting, (s) => s.spin(900)))
             .when(rp.state === "armed", (b) => b.child(div().text_size(11).font_semibold().child("再点确认")))
             .when(rp.state === "retry", (b) => b.child(div().text_size(11).font_semibold().child("重试恢复"))))
-          .child(div().w(1).h(12).mx(2).flex_none().bg(t.border));
+          .child(div().w(1).h(16).mx(2).flex_none().bg(t.border));
       })
       .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }, "向右分屏"))
       .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }, "向下分屏"))

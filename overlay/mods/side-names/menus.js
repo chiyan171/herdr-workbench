@@ -177,10 +177,10 @@ export class SidebarMenu {
       if (item.section) {
         return [v_flex().flex_none()
           .when(Boolean(item.separated), (el) => el.child(div().mx(7).my(3).h(1).bg(t.border)))
-          .child(div().px(8).pt(3).pb(2).text_size(10.5).font_medium().text_color(t.dim).child(item.section))];
+          .child(div().px(8).pt(2).pb(2).text_size(11).font_medium().text_color(t.dim).child(item.section))];
       }
       const selIdx = selectable.indexOf(item);
-      const row = h_flex().id(`${idPrefix}-${i}`).h(31).px(8).gap(9).rounded(7).items_center().flex_none()
+      const row = h_flex().id(`${idPrefix}-${i}`).h(32).px(8).gap(8).rounded(8).items_center().flex_none()
         .text_color(t.foreground).when(selIdx === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => {
           this.at = selIdx;
@@ -197,7 +197,7 @@ export class SidebarMenu {
     const listBody = renderItems(scrollItems, "menu-item");
     const footerBody = renderItems(footerItems, "menu-foot");
     const scrollable = Boolean(this.scroll) && scrollItems.length > 8;
-    return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).rounded(10).bg(t.popover).text_size(12.8)
+    return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(6).rounded(8).bg(t.popover).text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           if (this.query) { this.query = ""; try { this.searchInput?.set_value?.(""); } catch {} }
@@ -214,10 +214,10 @@ export class SidebarMenu {
         cx.notify();
       })
       .when(showSearch, el => el.child(
-        h_flex().id("sheet-machines-search").flex_none().h(28).mx(3).mb(4).px(7).gap(5).items_center().rounded(7)
+        h_flex().id("sheet-machines-search").flex_none().h(28).mx(3).mb(4).px(8).gap(6).items_center().rounded(8)
           .bg(t.background).border_1().border_color(t.input)
           .child(icon("search", 12).text_color(t.dim))
-          .child(Input.new(this.searchInput).flex_1().min_w(0).h(22).text_size(12).text_color(t.foreground)),
+          .child(Input.new(this.searchInput).flex_1().min_w(0).h(24).text_size(12).text_color(t.foreground)),
       ))
       .when(scrollable, el => el.child(v_flex().relative().w_full().h(248).child(v_flex().id("sheet-side-menu-list").h_full().overflow_y_scroll().track_scroll(this.scroll).children(listBody)).child(scrollLane("sheet-side-menu-list"))))
       .when(!scrollable, el => el.children(listBody))

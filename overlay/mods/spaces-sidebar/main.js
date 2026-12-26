@@ -167,7 +167,7 @@ async function both(a, b) {
 // A mark set on another, with a 1 px ring in the row's color around it (the selected row's color is
 // translucent: it goes over the sidebar's, so the ring hides what is under it).
 function cutout(el, selected, t, radius) {
-  const ring = div().rounded(radius).p(1).child(el);
+  const ring = div().rounded(radius).p(2).child(el);
   return div().rounded(radius).bg(t.chrome).child(selected ? ring.bg(t.selected) : ring);
 }
 
@@ -1259,8 +1259,8 @@ export default class Spaces extends View {
   machineUrgencyMark(t, status) {
     if (!status || status === "idle") return null;
     if (status === "blocked") {
-      return h_flex().h(15).px(4).flex_none().items_center().justify_center().rounded(4)
-        .bg(tint(t.blocked, "26")).text_size(9.5).font_semibold().text_color(t.blocked).child("!");
+      return h_flex().h(16).px(4).flex_none().items_center().justify_center().rounded(4)
+        .bg(tint(t.blocked, "26")).text_size(10).font_semibold().text_color(t.blocked).child("!");
     }
     if (status === "working") {
       return svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900);
@@ -1289,7 +1289,7 @@ export default class Spaces extends View {
     const isHot = !collapsed && !this.drag && this.hotMachine === rec.key;
     const iconSvg = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
     // Connection indicator stays docked on the machine icon (distinct from Agent urgency on the right).
-    const connBadge = div().absolute().right(-2).bottom(-2).size(5).rounded(3).border_1().border_color(t.chrome)
+    const connBadge = div().absolute().right(-2).bottom(-2).size(5).rounded(4).border_1().border_color(t.chrome)
       .bg(connected ? t.ansi2 : rec.isException ? t.blocked : t.dim);
     const iconWithConn = div().relative().flex_none().child(iconSvg).when(Boolean(m), (el) => el.child(connBadge));
     const urgMark = this.machineUrgencyMark(t, rec.urgentStatus);
@@ -1323,7 +1323,7 @@ export default class Spaces extends View {
       .pr(collapsed ? 0 : 6)
       .gap(6)
       .items_center()
-      .rounded(7)
+      .rounded(8)
       .text_size(12)
       .font_semibold()
       .text_color(rec.hasActiveSpace || isFocused || !folded || connected ? t.foreground : t.muted)
@@ -1353,19 +1353,19 @@ export default class Spaces extends View {
       .child(iconWithConn)
       .when(!collapsed, (el) => el
         .child(div().flex_1().min_w(0).truncate().child(shownM))
-        .when(Boolean(isolatedSession) && !isHot, (el) => el.child(div().flex_none().max_w(72).truncate().text_size(10.5).font_normal().text_color(t.dim).child(`@${isolatedSession}`)))
+        .when(Boolean(isolatedSession) && !isHot, (el) => el.child(div().flex_none().max_w(72).truncate().text_size(11).font_normal().text_color(t.dim).child(`@${isolatedSession}`)))
         .when(peerRisk.isMultiPeer && connected && !machineMuted && !isHot, (el) => el.child(h_flex()
-          .id(`machine-shared-${m}`).h(16).px(5).flex_none().items_center().rounded(4).cursor_pointer()
+          .id(`machine-shared-${m}`).h(16).px(6).flex_none().items_center().rounded(4).cursor_pointer()
           .bg(tint(t.working, "1F")).text_color(t.working).text_size(10).font_medium()
           .hover((s) => s.bg(tint(t.working, "33")))
           .tooltip(`${peerRisk.peers.join(", ")} · 点击立即切换专属 Session 隔离`)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { cx.stop_propagation(); this.openIsolationDialog(m); })
           .child(`共享·${peerRisk.peerCount}人`)))
-        .when(machineMuted && !isHot, (el) => el.child(div().flex_none().text_size(10.5).font_normal().text_color(t.dim).child("静音")))
+        .when(machineMuted && !isHot, (el) => el.child(div().flex_none().text_size(11).font_normal().text_color(t.dim).child("静音")))
         .when(rec.pinned && !isHot, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10.5).flex_none().text_color(t.dim)))
-        .when(!connected && !rebuilt && !login, (el) => el.child(div().flex_none().text_size(10.5).font_normal().text_color(t.blocked).child((rec.state || "asleep").replace(/_/g, " "))))
-        .when(rebuilt, (el) => el.child(h_flex().flex_none().gap(3).items_center().font_normal()
+        .when(!connected && !rebuilt && !login, (el) => el.child(div().flex_none().text_size(11).font_normal().text_color(t.blocked).child((rec.state || "asleep").replace(/_/g, " "))))
+        .when(rebuilt, (el) => el.child(h_flex().flex_none().gap(4).items_center().font_normal()
           .child(div().max_w(110).truncate().child(repair?.error || "rebuilt ·"))
           .child(div().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted)
             .hover((s) => s.text_color(t.foreground))
@@ -1399,27 +1399,27 @@ export default class Spaces extends View {
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); })
             .child(svg("mods/workspace-chrome/plus.svg").size(11.5)))))
-        .when(rec.spaceCount > 0, (el) => el.child(h_flex().h(16).px(5).flex_none().items_center().justify_center().rounded(8).bg(t.raised).text_size(10.5).font_normal().text_color(t.dim).child(String(rec.spaceCount))))
+        .when(rec.spaceCount > 0, (el) => el.child(h_flex().h(16).px(6).flex_none().items_center().justify_center().rounded(8).bg(t.raised).text_size(11).font_normal().text_color(t.dim).child(String(rec.spaceCount))))
         .when(Boolean(urgMark), (el) => el.child(urgMark)));
 
     const empty = h_flex().relative().id(`machine-new-${m ?? "local"}`).h(28).flex_none()
-      .pl(collapsed ? 0 : 8 + machineChildIndent).pr(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
+      .pl(collapsed ? 0 : 8 + machineChildIndent).pr(collapsed ? 0 : 8).gap(8).items_center().rounded(8)
       .text_size(12).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click(() => run("space.new", { machine: m ?? "" }))
       .when(!collapsed && machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
       .when(collapsed, (el) => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${shownM}`)
-        .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
+        .child(h_flex().size(18).rounded(6).border_1().border_color(t.dim).items_center().justify_center()
           .child(svg("mods/workspace-chrome/plus.svg").size(10))))
       .when(!collapsed, (el) => el.child(svg("mods/workspace-chrome/plus.svg").size(12)).child("New space there"));
 
     if (!collapsed && rebuilt) return { items: [...divider, head], activeOffset: -1 };
     const cell = collapsed ? railCell : (el) => el;
-    const guidance = !collapsed && login ? [v_flex().relative().pl(8 + machineChildIndent).pr(8).pb(6).gap(3).flex_none()
+    const guidance = !collapsed && login ? [v_flex().relative().pl(8 + machineChildIndent).pr(8).pb(6).gap(4).flex_none()
       .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
       .child(div().text_size(11).text_color(t.blocked).child("needs a login: run"))
-      .child(h_flex().gap(5).items_center()
+      .child(h_flex().gap(6).items_center()
         .child(div().flex_1().min_w(0).truncate().tooltip(shownLogin).text_size(11).text_color(t.muted).child(shownLogin))
-        .child(div().id(`machine-login-copy-${m}`).flex_none().px(5).py(2).rounded(4)
+        .child(div().id(`machine-login-copy-${m}`).flex_none().px(6).py(2).rounded(4)
           .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
           .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
@@ -1458,7 +1458,7 @@ export default class Spaces extends View {
       .pr(6)
       .gap(6)
       .items_center()
-      .rounded(7)
+      .rounded(8)
       .text_size(12)
       .font_semibold()
       .text_color(group.hasActiveSpace || !group.folded || group.activeMembers.length > 0 ? t.foreground : t.muted)
@@ -1480,8 +1480,8 @@ export default class Spaces extends View {
       .child(svg("mods/workspace-chrome/server.svg").size(13).flex_none().text_color(group.hasException ? t.blocked : t.dim))
       .child(div().flex_1().min_w(0).truncate().child(group.displayLabel))
       .when(group.pinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10.5).flex_none().text_color(t.dim)))
-      .child(h_flex().h(16).px(5).flex_none().items_center().justify_center().rounded(8).bg(t.raised).text_size(10.5).font_normal().text_color(t.dim).child(group.totalSpaces > 0 ? `${group.totalCount} 台 · ${group.totalSpaces}` : `${group.totalCount} 台`))
-      .when(group.hasException && !urgMark, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.blocked).child("⚠")))
+      .child(h_flex().h(16).px(6).flex_none().items_center().justify_center().rounded(8).bg(t.raised).text_size(11).font_normal().text_color(t.dim).child(group.totalSpaces > 0 ? `${group.totalCount} 台 · ${group.totalSpaces}` : `${group.totalCount} 台`))
+      .when(group.hasException && !urgMark, (el) => el.child(div().flex_none().text_size(11).text_color(t.blocked).child("⚠")))
       .when(Boolean(urgMark), (el) => el.child(urgMark));
 
     if (group.folded) {
@@ -1685,13 +1685,13 @@ export default class Spaces extends View {
       const drawerHead = h_flex()
         .id("machines-idle-drawer")
         .mt(4)
-        .h(26)
+        .h(28)
         .flex_none()
         .px(8)
         .gap(6)
         .items_center()
-        .rounded(7)
-        .text_size(11.5)
+        .rounded(8)
+        .text_size(12)
         .text_color(t.dim)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.muted))
@@ -1712,7 +1712,7 @@ export default class Spaces extends View {
     }
 
     if (view.searching && items.length === 0 && !collapsed) {
-      items.push(div().px(12).py(10).text_size(11.5).text_color(t.dim).child("没有匹配的设备或 Space"));
+      items.push(div().px(12).py(8).text_size(12).text_color(t.dim).child("没有匹配的设备或 Space"));
     }
 
     return { items, view };
@@ -1745,13 +1745,13 @@ export default class Spaces extends View {
       .when(pr, (el) => el.flex_shrink(100))
       .justify_end()
       .items_center()
-      .text_size(11.5)
+      .text_size(12)
       .text_color(t.dim)
       // Only what is drawn carries the tooltip, not the empty room before it.
       .when(Boolean(where || counts), (el) => el.child(h_flex()
         .id(`git-${id}`)
         .min_w(0)
-        .gap(5)
+        .gap(6)
         .items_center()
         .tooltip(full)
         .when(Boolean(where), (el) => el.child(div().min_w(0).truncate().child(where)))
@@ -1761,7 +1761,7 @@ export default class Spaces extends View {
 
   // Where a drop would land: a line on a row's top or bottom edge.
   line(t, edge, inset) {
-    const el = div().absolute().left(inset).right(0).h(2).rounded(1).bg(t.accent);
+    const el = div().absolute().left(inset).right(0).h(2).rounded(4).bg(t.accent);
     return edge === "top" ? el.top(0) : el.bottom(0);
   }
 
@@ -1842,7 +1842,7 @@ export default class Spaces extends View {
         .id(`folder-${f.id}`)
         .relative()
         .w(RAIL_CELL)
-        .h(26)
+        .h(28)
         .rounded(6)
         .justify_center()
         .items_center()
@@ -1860,9 +1860,9 @@ export default class Spaces extends View {
       .flex_none()
       .pl(8 + extraIndent)
       .pr(8)
-      .gap(9)
+      .gap(8)
       .items_center()
-      .rounded(7)
+      .rounded(8)
       .text_color(active ? t.foreground : t.muted)
       .when(into, (el) => el.bg(t.selected))
       .when(!into, (el) => el.hover((s) => s.bg(t.hover)))
@@ -1892,7 +1892,7 @@ export default class Spaces extends View {
         .child(svg("mods/workspace-chrome/folder.svg").size(14).flex_none().text_color(active ? t.muted : t.dim)))
       .child(div().flex_1().min_w(0).truncate().font_medium().child(label))
       .when(Boolean(urgent), (el) => el.child(div().flex_none().text_color(tone(t, urgent)).child(glyph(urgent))))
-      .when(f.folded && inside.length > 0, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(inside.length))))
+      .when(f.folded && inside.length > 0, (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child(String(inside.length))))
       .child(h_flex()
         .id(`folder-new-${f.id}`)
         .size(18)
@@ -1923,8 +1923,8 @@ export default class Spaces extends View {
       .pl(8 + extraIndent + INDENT + 27)
       .pr(8)
       .items_center()
-      .rounded(7)
-      .text_size(11.5)
+      .rounded(8)
+      .text_size(12)
       .text_color(t.dim)
       .when(aimed && o.pos === "into", (el) => el.bg(t.selected))
       .when(aimed && o.pos === "after", (el) => el.child(this.line(t, "bottom", 0)))
@@ -1987,7 +1987,7 @@ export default class Spaces extends View {
         .flex_none()
         .pl(8 + inset + 27)
         .pr(8)
-        .gap(7)
+        .gap(8)
         .items_center()
         .rounded(6)
         .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
@@ -2021,17 +2021,17 @@ export default class Spaces extends View {
     const more = (id, icon, label, tip, act) => h_flex()
       .relative()
       .id(id)
-      .h(22)
+      .h(24)
       .flex_none()
       .pl(8 + inset + 27)
       .pr(8)
-      .gap(5)
+      .gap(6)
       .items_center()
       .rounded(6)
       .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
       .child(treeRail(spaceRailX, t, "65"))
       .cursor_pointer()
-      .text_size(11.5)
+      .text_size(12)
       .text_color(t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .tooltip(tip)
@@ -2198,7 +2198,7 @@ export default class Spaces extends View {
       .when(checked, (el) => el.bg(t.accent).border_color(t.accent))
       .when(partial, (el) => el.bg(tint(t.accent, "24")).border_color(t.accent))
       .when(!checked && !partial, (el) => el.bg(t.background).border_color(t.dim).hover((s) => s.border_color(t.accent)))
-      .when(checked, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(9).flex_none().text_color("#ffffff")))
+      .when(checked, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(9).flex_none().text_color(t.accent_foreground ?? t.solid_foreground)))
       .when(partial, (el) => el.child(svg("mods/workspace-chrome/minus.svg").size(9).flex_none().text_color(t.accent)));
     if (tooltip) box = box.tooltip(tooltip);
     if (onClick) {
@@ -2246,16 +2246,16 @@ export default class Spaces extends View {
       .flex_none()
       .mx(8)
       .mb(3)
-      .px(7)
-      .py(5)
-      .gap(5)
+      .px(8)
+      .py(4)
+      .gap(6)
       .rounded(8)
       .bg(t.raised)
       .border_1()
       .border_color(t.border)
       .child(h_flex()
         .items_center()
-        .gap(5)
+        .gap(6)
         .text_size(11)
         .child(div().flex_none().font_semibold().text_color(t.foreground).child(`已选 ${sum.total}`))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(breakdown))
@@ -2263,7 +2263,7 @@ export default class Spaces extends View {
           .id("spaces-batch-clear")
           .flex_none()
           .px(4)
-          .py(1)
+          .py(2)
           .rounded(4)
           .cursor_pointer()
           .text_color(t.muted)
@@ -2273,8 +2273,8 @@ export default class Spaces extends View {
         .child(div()
           .id("spaces-batch-done")
           .flex_none()
-          .px(5)
-          .py(1)
+          .px(6)
+          .py(2)
           .rounded(4)
           .cursor_pointer()
           .font_medium()
@@ -2283,7 +2283,7 @@ export default class Spaces extends View {
           .on_click((_e, cx) => this.exitBatchMode(cx))
           .child("完成")))
       .child(h_flex()
-        .gap(5)
+        .gap(6)
         .items_center()
         .child(actionBtn(
           "spaces-batch-open",
@@ -2355,7 +2355,7 @@ export default class Spaces extends View {
       .flex_none()
       .pl(indent)
       .pr(8)
-      .gap(7)
+      .gap(8)
       .items_center()
       .rounded(6)
       .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
@@ -2375,7 +2375,7 @@ export default class Spaces extends View {
         .when(busy, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(deleting ? (t.blocked ?? t.ansi1 ?? t.working) : t.working).spin(900))))
       .child(div().flex_none().opacity(0.55).child(this.agentPlatform({ program }, t)))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(shown))
-      .child(div().flex_none().text_size(10.5).text_color(s.running ? t.ansi2 : t.dim).child(s.running ? "运行中" : shortAge(s.ts)));
+      .child(div().flex_none().text_size(11).text_color(s.running ? t.ansi2 : t.dim).child(s.running ? "运行中" : shortAge(s.ts)));
   }
 
   // Every space on the session's machine: `near` (its own space, or its folder's) first, then the rest.
@@ -2402,13 +2402,13 @@ export default class Spaces extends View {
     const rows = [h_flex()
       .relative()
       .id(`folder-${id}`)
-      .h(26)
+      .h(28)
       .flex_none()
       .pl(left)
       .pr(8)
-      .gap(9)
+      .gap(8)
       .items_center()
-      .rounded(7)
+      .rounded(8)
       .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
       .cursor_pointer()
       .text_color(t.dim)
@@ -2427,7 +2427,7 @@ export default class Spaces extends View {
         tooltip: unfiledSelState === "all" ? `取消勾选当前可见 ${visibleUnfiledIds.length} 条` : `勾选当前可见 ${visibleUnfiledIds.length} 条`,
         onClick: (cx) => this.toggleGroupSelect(visibleUnfiledIds, cx),
       })))
-      .child(div().flex_none().text_size(11.5).child(String(list.length)))
+      .child(div().flex_none().text_size(12).child(String(list.length)))
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())];
     if (folded) return rows;
     const targets = (s) => inside.filter((w) => (w.machine ?? "") === s.machine);
@@ -2442,16 +2442,16 @@ export default class Spaces extends View {
     if (hidden > 0) rows.push(h_flex()
       .relative()
       .id(`folder-more-${id}`)
-      .h(22)
+      .h(24)
       .flex_none()
       .pl(left + 27)
       .pr(8)
-      .gap(5)
+      .gap(6)
       .items_center()
       .rounded(6)
       .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
       .cursor_pointer()
-      .text_size(11.5)
+      .text_size(12)
       .text_color(t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((_e, cx) => {
@@ -2470,8 +2470,8 @@ export default class Spaces extends View {
     const name = String(p?.name ?? p?.key ?? "").trim();
     if (!p?.icon && !name) return div().w(12).flex_none();
     const glyph = p?.icon
-      ? (p.tint ? svg(p.icon).size(12).flex_none().text_color(t.muted) : image(p.icon).w(12).h(12).flex_none())
-      : div().text_size(9).font_semibold().text_color(t.dim).child(name.slice(0, 1).toUpperCase());
+      ? (p.tint ? svg(p.icon).size(12).flex_none().text_color(t.muted) : image(p.icon).w(12).h(16).flex_none())
+      : div().text_size(10).font_semibold().text_color(t.dim).child(name.slice(0, 1).toUpperCase());
     return h_flex().size(14).flex_none().items_center().justify_center()
       .when(Boolean(name), (el) => el.tooltip(name))
       .child(glyph);
@@ -2501,7 +2501,7 @@ export default class Spaces extends View {
 
   agentMark(t, a) {
     if (a.status === "blocked") return h_flex().h(16).px(4).flex_none().items_center().justify_center().rounded(4)
-      .bg(tint(t.blocked, "26")).text_size(9.5).font_semibold().text_color(t.blocked).child("!");
+      .bg(tint(t.blocked, "26")).text_size(10).font_semibold().text_color(t.blocked).child("!");
     const slot = h_flex().w(14).flex_none().items_center().justify_center();
     if (a.status === "working") return slot.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900));
     const dot = div().size(6).rounded_full();
@@ -2541,7 +2541,7 @@ export default class Spaces extends View {
       .h(rowHeight({ tree }))
       .flex_none()
       .justify_center()
-      .rounded(7)
+      .rounded(8)
       // The focused child row owns the strong selection; its parent space only gets a quiet active tint.
       .when(on && !childFocused, (el) => el.bg(t.selected))
       .when(on && childFocused, (el) => el.bg(t.raised))
@@ -2586,7 +2586,7 @@ export default class Spaces extends View {
         h_flex()
           .gap(6)
           .items_center()
-          .when(Boolean(tree), (el) => el.pl(22))
+          .when(Boolean(tree), (el) => el.pl(20))
           .child(h_flex()
             .w(12)
             .flex_none()
@@ -2644,13 +2644,13 @@ export default class Spaces extends View {
 
   // Space marks "letter": the colored square with the space's first letter, or its leading emoji.
   letterMark(label, fill) {
-    return h_flex().size_full().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(label));
+    return h_flex().size_full().rounded(6).bg(fill).items_center().justify_center().text_size(11).font_bold().text_color(theme().solid_foreground).child(spaceAvatar(label));
   }
 
   // Space marks "color": a 12 px dot (sheet-side draws 9; the owner wanted it bigger) in a 15 px slot, or the leading emoji in its place.
   // `badge`: the agent count, set beside the dot's top right (see sessionBadge).
   dotMark(emoji, fill, badge) {
-    return h_flex().relative().w(15).h(18).flex_none().items_center().justify_center()
+    return h_flex().relative().w(15).h(20).flex_none().items_center().justify_center()
       .child(emoji ? div().text_size(13).child(emoji) : div().size(12).rounded(4).bg(fill))
       .when(Boolean(badge), (el) => el.child(badge));
   }
@@ -2666,7 +2666,7 @@ export default class Spaces extends View {
       .when(loud, (el) => el.bg(tone(t, status)))
       .when(!loud, (el) => el.border_1().border_color(t.dim))
       .items_center().justify_center()
-      .text_size(8.5).font_semibold().text_color(loud ? t.chrome : t.foreground)
+      .text_size(10).font_semibold().text_color(loud ? t.chrome : t.foreground)
       .child(String(n));
     // On the dot: its ring 2 px over the dot's right edge and raised above its top, so the dot
     // stays whole enough to read and a single digit keeps clear of the name.
@@ -2694,14 +2694,14 @@ export default class Spaces extends View {
       : div().relative().size(14)
         .child(svg(glyph).size(14).text_color(dot ? t.muted : t.dim))
         .when(Boolean(dot), (el) => el.child(div().absolute().bottom(-3).right(-2)
-          .child(cutout(div().size(6).rounded(3).bg(dot), w.active, t, 4))));
+          .child(cutout(div().size(6).rounded(4).bg(dot), w.active, t, 4))));
     return h_flex()
       .id(`${key}-${w.id}`)
       .size(20)
       .ml(-4)
       .mr(-4)
       .flex_none()
-      .rounded(5)
+      .rounded(6)
       .items_center()
       .justify_center()
       .text_color(t.foreground)
@@ -2731,7 +2731,7 @@ export default class Spaces extends View {
       .id(`space-${w.id}`)
       .relative()
       .w(RAIL_CELL)
-      .h(26)
+      .h(28)
       .rounded(6)
       .justify_center()
       .items_center()
@@ -2740,8 +2740,8 @@ export default class Spaces extends View {
       .on_click(() => run("space.select", { id: w.id }))
       .tooltip(label)
       .child(letters ? div().size(18).flex_none().child(this.letterMark(label, fill))
-        : emoji ? div().text_size(14).child(emoji)
-        : div().size(14).rounded(5).bg(fill).opacity(w.active ? 1 : 0.75))
+        : emoji ? div().text_size(15).child(emoji)
+        : div().size(14).rounded(6).bg(fill).opacity(w.active ? 1 : 0.75))
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
@@ -2778,7 +2778,7 @@ export default class Spaces extends View {
   // A heading button, as sheet-side draws them.
   button(t, id, glyph, label, action) {
     const path = glyph.includes("/") ? glyph : `mods/workspace-chrome/${glyph}.svg`;
-    return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(7)
+    return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(8)
       .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(label)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action)
       .child(svg(path).size(15).flex_none());
@@ -2844,9 +2844,9 @@ export default class Spaces extends View {
     };
 
     if (mode === "rail") {
-      return v_flex().id("sidebar-global-nav").flex_none().items_center().gap(2).pt(2).pb(5).mb(2)
+      return v_flex().id("sidebar-global-nav").flex_none().items_center().gap(2).pt(2).pb(4).mb(2)
         .children(items.map((item) => railCell(h_flex().id(`global-nav-${item.id}`).relative()
-          .w(RAIL_CELL).h(26).rounded(6).justify_center().items_center().cursor_pointer()
+          .w(RAIL_CELL).h(28).rounded(6).justify_center().items_center().cursor_pointer()
           .when(item.active, (el) => el.bg(t.selected))
           .text_color(item.wideActive ? t.accent : item.active ? t.foreground : t.muted)
           .hover((s) => s.bg(t.hover).text_color(item.wideActive ? t.accent : t.foreground))
@@ -2854,16 +2854,16 @@ export default class Spaces extends View {
           .on_mouse_down("left", stop).on_click(() => activate(item, "left"))
           .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); activate(item, "right"); })
           .child(svg(item.icon).size(14).flex_none())
-          .when(item.bgOpen, (el) => el.child(div().absolute().top(3).right(3).size(4).rounded(2).bg(t.accent))))))
+          .when(item.bgOpen, (el) => el.child(div().absolute().top(3).right(3).size(4).rounded(4).bg(t.accent))))))
         .child(div().mt(3).w(20).h(1).bg(t.border));
     }
 
     const showLabel = mode === "expanded";
-    return div().id("sidebar-global-nav").flex_none().px(8).pt(1).pb(6).mb(2).border_b(1).border_color(t.border)
-      .child(h_flex().w_full().gap(3).items_center()
+    return div().id("sidebar-global-nav").flex_none().px(8).pt(2).pb(6).mb(2).border_b(1).border_color(t.border)
+      .child(h_flex().w_full().gap(4).items_center()
         .children(items.map((item) => h_flex().id(`global-nav-${item.id}`).relative()
-          .h(28).flex_1().min_w(0).px(showLabel ? 4 : 0).gap(4).rounded(7)
-          .justify_center().items_center().cursor_pointer().text_size(11.8)
+          .h(28).flex_1().min_w(0).px(showLabel ? 4 : 0).gap(4).rounded(8)
+          .justify_center().items_center().cursor_pointer().text_size(12)
           .when(item.active, (el) => el.bg(t.selected).font_medium())
           .text_color(item.active ? t.foreground : t.muted)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -2873,7 +2873,7 @@ export default class Spaces extends View {
           .child(svg(item.icon).size(13.5).flex_none()
             .when(item.wideActive, (el) => el.text_color(t.accent)))
           .when(showLabel, (el) => el.child(div().min_w(0).truncate().line_height("14px").child(item.label)))
-          .when(item.bgOpen, (el) => el.child(div().size(4).rounded(2).flex_none().bg(t.accent))))));
+          .when(item.bgOpen, (el) => el.child(div().size(4).rounded(4).flex_none().bg(t.accent))))));
   }
 
   render(cx) {
@@ -3060,8 +3060,8 @@ export default class Spaces extends View {
         }
       })
       .when(Boolean(navStrip), (el) => el.child(navStrip))
-      .child(h_flex().id("spaces-head").h(30).flex_none().mt(1).mx(collapsed ? 0 : 8).px(collapsed ? 0 : 8).items_center().justify_between()
-        .text_size(11.5).font_medium().text_color(t.dim)
+      .child(h_flex().id("spaces-head").h(32).flex_none().mt(1).mx(collapsed ? 0 : 8).px(collapsed ? 0 : 8).items_center().justify_between()
+        .text_size(12).font_medium().text_color(t.dim)
         .on_mouse_down("right", () => this.menu("root"))
         .when(collapsed, (el) => el.justify_center())
         .when(!collapsed, (el) => el
@@ -3075,16 +3075,16 @@ export default class Spaces extends View {
         .child(this.button(t, "space-new", "plus", "New space…", () => openTargetDialog({ kind: "space", machine: targetMachine }))))
       .when(!collapsed && this.batchMode, (el) => el.child(this.batchBar(t)))
       .when(Boolean(focusedView), (el) => el.child(
-        h_flex().id("spaces-focus-bar").h(26).flex_none().mx(8).mb(2).px(7).gap(6).items_center().rounded(7)
+        h_flex().id("spaces-focus-bar").h(28).flex_none().mx(8).mb(2).px(8).gap(6).items_center().rounded(8)
           .bg(t.raised).border_1().border_color(t.border).text_size(11)
-          .child(h_flex().id("spaces-focus-back").gap(3).flex_none().items_center().cursor_pointer()
+          .child(h_flex().id("spaces-focus-back").gap(4).flex_none().items_center().cursor_pointer()
             .text_color(t.muted).hover((s) => s.text_color(t.foreground)).tooltip("返回全部设备 (Esc)")
             .on_click((_e, cx) => { this.savePrefs(setFocusedMachine(this.prefs(), null)); cx.notify(); })
             .child(svg("mods/workspace-chrome/chevron-left.svg").size(12).flex_none())
             .child("全部"))
           .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(focusedView.displayName))
           .when(otherUrg > 0, (x) => x.child(
-            h_flex().id("spaces-focus-other-urg").h(16).px(5).flex_none().items_center().rounded(4).cursor_pointer()
+            h_flex().id("spaces-focus-other-urg").h(16).px(6).flex_none().items_center().rounded(4).cursor_pointer()
               .bg(tint(otherUrgTone, "24")).text_size(10).font_semibold().text_color(otherUrgTone)
               .tooltip("其他设备有待处理 Agent，点击查看全部设备")
               .on_click((_e, cx) => { this.savePrefs(setFocusedMachine(this.prefs(), null)); cx.notify(); })
@@ -3101,11 +3101,11 @@ export default class Spaces extends View {
           .map((x) => `${names.machine(x.machine.name)} (${x.risk.peerCount}人: ${x.risk.peers.join(", ")})`)
           .join(" · ");
         return el.child(
-          h_flex().id("spaces-shared-banner").h(26).flex_none().mx(8).mb(3).px(7).gap(5).items_center().rounded(7)
+          h_flex().id("spaces-shared-banner").h(28).flex_none().mx(8).mb(3).px(8).gap(6).items_center().rounded(8)
             .bg(tint(t.working, "18")).border_1().border_color(tint(t.working, "40")).text_size(11)
             .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).tooltip(bannerTip).child(bannerText))
-            .child(div().id("spaces-shared-isolate").flex_none().px(6).py(2).rounded(5).cursor_pointer()
-              .bg(t.working).text_color(t.solid_foreground ?? t.background).text_size(10.5).font_semibold()
+            .child(div().id("spaces-shared-isolate").flex_none().px(6).py(2).rounded(6).cursor_pointer()
+              .bg(t.working).text_color(t.solid_foreground ?? t.background).text_size(11).font_semibold()
               .hover((s) => s.opacity(0.88))
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => { cx.stop_propagation(); this.openIsolationDialog(first.machine.name); })
@@ -3123,12 +3123,12 @@ export default class Spaces extends View {
         );
       })
       .when(!collapsed && this.searchOpen, (el) => el.child(
-        h_flex().id("spaces-search-row").h(28).flex_none().mx(8).mb(3).px(6).gap(4).items_center().rounded(7)
+        h_flex().id("spaces-search-row").h(28).flex_none().mx(8).mb(3).px(6).gap(4).items_center().rounded(8)
           .bg(t.background).border_1().border_color(t.input)
           .child(svg("mods/workspace-chrome/search.svg").size(12).flex_none().text_color(t.dim))
-          .child(Input.new(this.searchInput).flex_1().min_w(0).h(22).text_size(12).text_color(t.foreground))
+          .child(Input.new(this.searchInput).flex_1().min_w(0).h(24).text_size(12).text_color(t.foreground))
           .when(Boolean(focusedView), (x) => x.child(
-            div().id("spaces-search-scope").flex_none().px(5).py(1).rounded(4).cursor_pointer().text_size(10.5)
+            div().id("spaces-search-scope").flex_none().px(6).py(2).rounded(4).cursor_pointer().text_size(11)
               .when(this.searchAllMachines, (b) => b.bg(t.selected).text_color(t.foreground))
               .when(!this.searchAllMachines, (b) => b.bg(t.raised).text_color(t.muted).hover((s) => s.text_color(t.foreground)))
               .tooltip(this.searchAllMachines ? "当前搜索全部设备，点击切回仅当前聚焦设备" : "点击扩展到搜索全部设备")

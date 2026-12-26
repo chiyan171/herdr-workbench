@@ -138,8 +138,8 @@ test("CT4: Power Tools layout and explicit-create shortcuts are locked in the in
 test("CT5: target dialog uses menu typography and space agent rows open the Agents context menu", () => {
   const targetSrc = fs.readFileSync(path.join(REPO, "overlay/mods/spaces-sidebar/target.js"), "utf8");
   const mainSrc = fs.readFileSync(path.join(REPO, "overlay/mods/spaces-sidebar/main.js"), "utf8");
-  assert.match(targetSrc, /id\("target-picker"\)\.track_focus\(this\.handle\)\.text_size\(12\.8\)/);
-  assert.match(targetSrc, /\.truncate\(\)\.text_size\(12\.8\)\.child\(label\)/);
+  assert.match(targetSrc, /id\("target-picker"\)\.track_focus\(this\.handle\)\.text_size\(13\)/);
+  assert.match(targetSrc, /\.truncate\(\)\.text_size\(13\)\.child\(label\)/);
   assert.match(mainSrc, /\.on_mouse_down\("right", \(_e, cx\) => \{\s*cx\.stop_propagation\(\);\s*openOverlay\(\{ mod: "mark-agents-unread", kind: "popup", width: 248, props: \{ menu: \{ address: a\.address \} \} \}\);/);
 });
 

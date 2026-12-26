@@ -102,7 +102,7 @@ export default class BackForward extends View {
     const row = (space) => {
       const name = hidden ? alias.project(space.name) : space.name;
       const machine = hidden ? alias.machine(space.machine) : space.machine;
-      return h_flex().id(`recent-${space.id}`).h(ROW_HEIGHT).flex_none().items_center().gap(7).px(7).rounded(5)
+      return h_flex().id(`recent-${space.id}`).h(ROW_HEIGHT).flex_none().items_center().gap(8).px(8).rounded(6)
         .cursor_pointer().hover((s) => s.bg(t.hover))
         .tooltip(machine ? `${name} · ${machine}` : name)
         .on_click(() => {
@@ -114,17 +114,17 @@ export default class BackForward extends View {
         .child(div().flex_1().min_w(0).truncate().child(name))
         .when(Boolean(machine), (el) => el.child(div().max_w(100).truncate().text_size(11).text_color(t.muted).child(machine)));
     };
-    return v_flex().id("recent-menu").track_focus(this.handle).w_full().min_h(0).p(5).bg(t.popover).text_size(13).text_color(t.foreground)
+    return v_flex().id("recent-menu").track_focus(this.handle).w_full().min_h(0).p(6).bg(t.popover).text_size(13).text_color(t.foreground)
       .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.menu.overlay); } })
-      .child(div().px(7).py(4).flex_none().text_size(11).font_semibold().text_color(t.muted).child("Recent workspaces"))
+      .child(div().px(8).py(4).flex_none().text_size(11).font_semibold().text_color(t.muted).child("Recent workspaces"))
       .child(recent.length
         ? v_flex().relative().w_full().h(ROW_HEIGHT * Math.min(10, recent.length)).child(v_flex().id("recent-list").h_full().min_h(0).overflow_y_scroll().children(recent.map(row))).child(scrollLane("recent-list"))
-        : div().px(7).py(6).text_color(t.muted).child("No recent workspaces"));
+        : div().px(8).py(6).text_color(t.muted).child("No recent workspaces"));
   }
 
   button(t, id, icon, direction, label, available) {
     const enabled = H.nextIndex(this.history, direction, available) !== null;
-    return div().id(id).size(28).flex_none().flex().items_center().justify_center().rounded(7)
+    return div().id(id).size(28).flex_none().flex().items_center().justify_center().rounded(8)
       .text_color(enabled ? t.foreground : t.dim).opacity(enabled ? 1 : 0.45)
       .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
       .tooltip(`${label} · Right-click for recent workspaces`)

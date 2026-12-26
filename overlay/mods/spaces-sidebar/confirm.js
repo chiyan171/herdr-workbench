@@ -42,11 +42,11 @@ export default class Confirm {
     const t = theme();
     const p = props() ?? {}, c = p.confirm ?? {};
     const yesBg = c.danger ? (t.blocked ?? t.ansi1 ?? t.solid) : t.solid;
-    const yesFg = c.danger ? "#ffffff" : t.solid_foreground;
+    const yesFg = t.solid_foreground;
     const altBg = c.altDanger ? (t.blocked ?? t.ansi1 ?? t.solid) : t.raised;
-    const altFg = c.altDanger ? "#ffffff" : t.foreground;
+    const altFg = c.altDanger ? t.solid_foreground : t.foreground;
     const button = (id, label, bg, fg, onClick) =>
-      h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1().border_color(id === "no" ? t.input : bg).bg(bg).text_color(fg).cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick).child(label);
+      h_flex().id(id).h(32).px(12).items_center().rounded(8).border_1().border_color(id === "no" ? t.input : bg).bg(bg).text_color(fg).cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick).child(label);
     return v_flex()
       .id("confirm")
       .track_focus(this.handle)
@@ -59,7 +59,7 @@ export default class Confirm {
       })
       .size_full()
       .min_h(0)
-      .p(18)
+      .p(16)
       .gap(12)
       .rounded(8)
       .bg(t.popover)

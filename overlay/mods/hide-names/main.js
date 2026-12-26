@@ -109,10 +109,10 @@ export default class WorkspaceStatus extends View {
     const machine = space?.machine ? (hidden ? alias.machine(space.machine) : space.machine) : "This computer";
     const branch = hidden ? alias.branch(space?.branch) : space?.branch;
     // names: no top border, which would cut straight under the sheet's rounded corners.
-    return h_flex().size_full().min_w(0).overflow_hidden().px(14).gap(16).items_center().bg(t.chrome).text_size(11.8).text_color(t.muted)
+    return h_flex().size_full().min_w(0).overflow_hidden().px(12).gap(16).items_center().bg(t.chrome).text_size(12).text_color(t.muted)
       .child(label(space?.machine ? "server" : "monitor", machine))
       .when(Boolean(space?.branch), el => el.child(label("branch", branch)))
-      .child(h_flex().min_w(0).gap(6).items_center().child(div().size(6).rounded(3).flex_none().bg(t.dim)).child(div().flex_none().child(`${list.length} ${list.length === 1 ? "agent" : "agents"}`))
+      .child(h_flex().min_w(0).gap(6).items_center().child(div().size(6).rounded(4).flex_none().bg(t.dim)).child(div().flex_none().child(`${list.length} ${list.length === 1 ? "agent" : "agents"}`))
         .when(needs > 0, el => el.child(div().min_w(0).truncate().text_color(t.blocked).child(`· ${needs} ${needs === 1 ? "needs" : "need"} you`))))
       .child(div().flex_1())
       .child(div().id("palette").flex_none().text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t)));

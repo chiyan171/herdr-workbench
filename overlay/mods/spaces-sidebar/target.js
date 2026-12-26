@@ -106,13 +106,13 @@ export default class TargetPicker {
 
   row(id, selected, iconName, label, hint, onClick) {
     const t = theme();
-    return h_flex().id(id).h(31).flex_none().px(8).gap(9).rounded(7).items_center()
+    return h_flex().id(id).h(32).flex_none().px(8).gap(8).rounded(8).items_center()
       .text_color(t.foreground).cursor_pointer()
       .when(selected, (el) => el.bg(t.selected))
       .hover((s) => s.bg(t.hover))
       .on_click(onClick)
       .child(svg(icon(iconName)).size(14).flex_none().text_color(selected ? t.accent : t.muted))
-      .child(div().flex_1().min_w(0).truncate().text_size(12.8).child(label))
+      .child(div().flex_1().min_w(0).truncate().text_size(13).child(label))
       .when(Boolean(hint), (el) => el.child(div().max_w(150).truncate().text_size(11).text_color(t.dim).child(hint)))
       .when(selected, (el) => el.child(svg(icon("check")).size(12).flex_none().text_color(t.accent)));
   }
@@ -149,22 +149,22 @@ export default class TargetPicker {
     };
     const folderRows = 1 + folders.length + (folders.length === 0 ? 1 : 0);
     const ok = isSpace || Boolean(model.clean(this.text));
-    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(12).items_center().rounded(8)
       .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
-      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(13).font_medium().cursor_pointer()
       .when(primary && !ok, (el) => el.opacity(0.5))
       .hover((s) => s.opacity(0.88)).on_click(action).child(text);
-    return v_flex().id("target-picker").track_focus(this.handle).text_size(12.8)
+    return v_flex().id("target-picker").track_focus(this.handle).text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { this.close(); cx.stop_propagation(); }
         else if (!isSpace) return;
         else if (e.key === "enter") { this.submit(); cx.stop_propagation(); }
       })
-      .w_full().min_h(0).p(18).rounded(10).bg(t.popover).text_color(t.foreground)
+      .w_full().min_h(0).p(16).rounded(8).bg(t.popover).text_color(t.foreground)
       .child(h_flex().items_center()
         .child(div().flex_1().text_size(15).font_semibold().child(isSpace ? "New space" : "New folder"))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child("Device"))
+      .child(div().pt(12).pb(6).text_size(12).font_medium().text_color(t.dim).child("Device"))
       .child(v_flex().relative().w_full().flex_none().child(v_flex().id("tp-machines").flex_none().min_h(0).h(targetListHeight(devices.length)).track_scroll(this.machineScroll).overflow_y_scroll()
         .children(devices.map((m, i) => this.row(
           `tp-machine-${m === null ? "local" : i}`,
@@ -175,11 +175,11 @@ export default class TargetPicker {
           (_e, cx) => this.chooseMachine(m, cx),
         )))).child(scrollLane("tp-machines")))
       .when(isSpace, (el) => el
-        .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child("Folder"))
+        .child(div().pt(12).pb(6).text_size(12).font_medium().text_color(t.dim).child("Folder"))
         .child(v_flex().relative().w_full().flex_none().child(v_flex().id("tp-folders").flex_none().min_h(0).h(targetListHeight(folderRows)).track_scroll(this.folderScroll).overflow_y_scroll()
           .child(this.row("tp-folder-none", activeFolderId === null, "folder", "No folder", "device root",
             (_e, cx) => this.chooseFolder(null, cx)))
-          .when(folders.length === 0, (x) => x.child(h_flex().h(31).flex_none().px(9).items_center().text_size(11.5).text_color(t.dim).child("No folders on this device yet")))
+          .when(folders.length === 0, (x) => x.child(h_flex().h(32).flex_none().px(8).items_center().text_size(12).text_color(t.dim).child("No folders on this device yet")))
           .children(folders.map((f, i) => this.row(
             `tp-folder-${i}`,
             activeFolderId === f.id,
@@ -189,10 +189,10 @@ export default class TargetPicker {
             (_e, cx) => this.chooseFolder(f.id, cx),
           )))).child(scrollLane("tp-folders"))))
       .when(!isSpace, (el) => el
-        .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child("Name"))
-        .child(Input.new(this.input).h(36).px(10).rounded(9).border_1()
+        .child(div().pt(12).pb(6).text_size(12).font_medium().text_color(t.dim).child("Name"))
+        .child(Input.new(this.input).h(36).px(12).rounded(8).border_1()
           .border_color(this.inputFocused ? t.accent : t.input).bg(t.background)
-          .text_size(12.8).text_color(t.foreground)))
+          .text_size(13).text_color(t.foreground)))
       .child(h_flex().pt(16).gap(8).justify_end()
         .child(button("tp-cancel", "Cancel", false, () => this.close()))
         .child(button(isSpace ? "tp-create" : "tp-save", isSpace ? "Create space" : "Save", true, () => this.submit())));

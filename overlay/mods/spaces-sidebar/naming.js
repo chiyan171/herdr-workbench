@@ -96,19 +96,19 @@ export default class Naming {
     const hasIsolatedSession = Boolean(isSessionMode && n.machine?.session);
     const candidates = isSessionMode && Array.isArray(n.candidates) ? n.candidates : [];
     const selectedCount = candidates.reduce((acc, c) => acc + (this.selectedCarry?.has(c.address) ? 1 : 0), 0);
-    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(12).items_center().rounded(8)
       .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
-      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(13).font_medium().cursor_pointer()
       .when(primary && !ok, (el) => el.opacity(0.5))
       .hover((s) => s.opacity(0.88)).on_click(action).child(text);
     return v_flex().id("naming").track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); } })
-      .w_full().min_h(0).p(18).rounded(10).bg(t.popover).text_color(t.foreground)
+      .w_full().min_h(0).p(16).rounded(8).bg(t.popover).text_color(t.foreground)
       .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().child(n.title ?? "Folder"))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .when(Boolean(n.subtitle), (el) => el.child(div().pt(8).text_size(11.5).text_color(t.muted).line_height("16px").child(n.subtitle)))
-      .child(div().pt(n.subtitle ? 12 : 16).pb(7).text_size(11.5).text_color(t.dim).child(isSessionMode ? "Session 名称" : "Name"))
-      .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(validationErr ? (t.blocked ?? t.ansi1 ?? t.accent) : this.inputFocused ? t.accent : t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
+      .when(Boolean(n.subtitle), (el) => el.child(div().pt(8).text_size(12).text_color(t.muted).line_height("16px").child(n.subtitle)))
+      .child(div().pt(n.subtitle ? 12 : 16).pb(8).text_size(12).text_color(t.dim).child(isSessionMode ? "Session 名称" : "Name"))
+      .child(Input.new(this.input).h(36).px(12).rounded(8).border_1().border_color(validationErr ? (t.blocked ?? t.ansi1 ?? t.accent) : this.inputFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
       .when(Boolean(validationErr), (el) => el.child(div().pt(6).text_size(11).text_color(t.blocked ?? t.ansi1 ?? t.muted).child(validationErr)))
       .when(isSessionMode && candidates.length > 0, (el) => el
         .child(h_flex().pt(12).pb(6).gap(8).items_center()
@@ -124,14 +124,14 @@ export default class Naming {
               cx.notify();
             }).child("清空"))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(`已选 ${selectedCount}/${candidates.length}`)))
-        .child(v_flex().id("nm-carry-list").max_h(210).overflow_y_scroll().gap(3).p(4).rounded(8).bg(t.background).border_1().border_color(t.border)
+        .child(v_flex().id("nm-carry-list").max_h(210).overflow_y_scroll().gap(4).p(4).rounded(8).bg(t.background).border_1().border_color(t.border)
           .children(candidates.map((c, idx) => {
             const checked = Boolean(this.selectedCarry?.has(c.address));
             const sub = [c.spaceName, c.cwd].filter(Boolean).join(" · ");
             const running = c.status === "working" || c.status === "blocked";
             return h_flex()
               .id(`nm-carry-${idx}`)
-              .px(8).py(5).gap(8).items_center().rounded(6).cursor_pointer()
+              .px(8).py(4).gap(8).items_center().rounded(6).cursor_pointer()
               .when(checked, (r) => r.bg(t.selected))
               .hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => {
@@ -139,21 +139,21 @@ export default class Naming {
                 else this.selectedCarry.add(c.address);
                 cx.notify();
               })
-              .child(h_flex().size(14).flex_none().items_center().justify_center().rounded(3).border_1()
+              .child(h_flex().size(14).flex_none().items_center().justify_center().rounded(4).border_1()
                 .border_color(checked ? t.accent : t.input).bg(checked ? t.accent : t.raised)
                 .text_size(10).font_semibold().text_color(t.solid_foreground ?? t.background)
                 .child(checked ? "✓" : ""))
-              .child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10).font_medium()
+              .child(div().flex_none().px(6).py(2).rounded(4).bg(t.raised).text_size(10).font_medium()
                 .text_color(c.agentKind === "shell" ? t.dim : t.accent).child(c.agentKind))
-              .child(v_flex().flex_1().min_w(0).gap(1)
+              .child(v_flex().flex_1().min_w(0).gap(2)
                 .child(div().truncate().text_size(12).text_color(t.foreground).child(c.title))
-                .when(Boolean(sub), (s) => s.child(div().truncate().text_size(10.5).text_color(t.dim).child(sub))))
-              .child(h_flex().flex_none().gap(5).items_center()
-                .when(running, (r) => r.child(h_flex().gap(3).items_center().text_size(10)
+                .when(Boolean(sub), (s) => s.child(div().truncate().text_size(11).text_color(t.dim).child(sub))))
+              .child(h_flex().flex_none().gap(6).items_center()
+                .when(running, (r) => r.child(h_flex().gap(4).items_center().text_size(10)
                   .text_color(c.status === "blocked" ? t.blocked : t.working)
-                  .child(div().size(5).rounded(3).bg(c.status === "blocked" ? t.blocked : t.working))
+                  .child(div().size(5).rounded(4).bg(c.status === "blocked" ? t.blocked : t.working))
                   .child("运行中")))
-                .child(div().px(5).py(1).rounded(4).bg(t.raised).text_size(10)
+                .child(div().px(6).py(2).rounded(4).bg(t.raised).text_size(10)
                   .text_color(c.canResume ? (t.ansi2 ?? t.accent) : t.dim)
                   .child(c.canResume ? "可恢复" : "仅目录")));
           }))))

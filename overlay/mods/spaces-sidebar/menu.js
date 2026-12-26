@@ -452,8 +452,8 @@ export default class Menu {
     const swatches = () => {
       const current = (shared("space.colors") ?? {})[p.target?.id] ?? DEFAULT_COLOR;
       const letters = lettersOn();
-      return h_flex().h(SWATCHES).flex_none().px(6).gap(3).items_center().children(PALETTE.map(([token, name], j) =>
-        h_flex().id(`swatch-${token}`).size(28).flex_none().items_center().justify_center().rounded(5)
+      return h_flex().h(SWATCHES).flex_none().px(6).gap(4).items_center().children(PALETTE.map(([token, name], j) =>
+        h_flex().id(`swatch-${token}`).size(28).flex_none().items_center().justify_center().rounded(6)
           .tooltip(name).cursor_pointer().hover((s) => s.bg(t.hover))
           .when(j === swatch, (el) => el.bg(t.selected))
           .on_click(() => this.chooseColor(token))
@@ -465,13 +465,13 @@ export default class Menu {
         .flex_none()
         .when(Boolean(r.rule), (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
         .child(r.section
-          ? div().px(8).pt(3).pb(4).text_size(11).text_color(t.dim).child(r.section)
+          ? div().px(8).pt(2).pb(4).text_size(11).text_color(t.dim).child(r.section)
           : h_flex()
             .id(`mi-${i}`)
             .h(ROW)
             .px(8)
-            .gap(9)
-            .rounded(7)
+            .gap(8)
+            .rounded(8)
             .items_center()
             .justify_between()
             .text_color(r.danger ? (t.blocked ?? t.ansi1 ?? t.foreground) : t.foreground)
@@ -506,10 +506,10 @@ export default class Menu {
       .track_focus(this.handle)
       .w_full()
       .min_h(0)
-      .p(5)
-      .rounded(10)
+      .p(6)
+      .rounded(8)
       .bg(t.popover)
-      .text_size(12.8)
+      .text_size(13)
       .on_key_down((e, cx) => {
         if ((e.key === "down" || e.key === "up") && choices.length > 0) {
           const next = choices[(at + (e.key === "down" ? 1 : -1) + choices.length) % choices.length];

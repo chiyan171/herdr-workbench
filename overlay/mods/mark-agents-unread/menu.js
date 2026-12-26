@@ -215,9 +215,9 @@ export default class Menu {
       .track_focus(this.handle)
       .w_full()
       .min_h(0)
-      .p(5)
+      .p(6)
       .bg(t.popover)
-      .text_size(12.8)
+      .text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.overlay ?? p.overlay); return; }
         if (!list.length) return;
@@ -234,10 +234,10 @@ export default class Menu {
         .child(h_flex()
           .id(`mi-${i}`)
           .flex_none()
-          .h(31)
+          .h(32)
           .px(8)
-          .gap(9)
-          .rounded(7)
+          .gap(8)
+          .rounded(8)
           .items_center()
           .justify_between()
           .text_color(r.danger ? (t.blocked ?? t.ansi1 ?? t.foreground) : t.foreground)

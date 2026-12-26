@@ -54,7 +54,7 @@ export default class Toast extends View {
       .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none().py(12))
       .when(!p.fitHeight, (el) => el.size_full())
       .when(cut, (el) => el.tooltip([say.title, say.body].filter(Boolean).join("\n")))
-      .px(18)
+      .px(16)
       .gap(12)
       .items_center()
       .bg(t.popover)
@@ -64,7 +64,7 @@ export default class Toast extends View {
         if (p.action?.name) run(p.action.name, p.action.args ?? {});
         closeOverlay(p.overlay);
       })
-      .child(p.icon ? image(p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(t[DOT[p.level] ?? "accent"]))
+      .child(p.icon ? image(p.icon).w(18).h(20).flex_none() : div().size(8).rounded(4).flex_none().bg(t[DOT[p.level] ?? "accent"]))
       .child(
         v_flex()
           .flex_1()
@@ -73,7 +73,7 @@ export default class Toast extends View {
           .when(!login && Boolean(say.body), (el) => el.child(text(say.body).text_size(12).text_color(t.muted)))
           .when(Boolean(login), (el) => el.child(h_flex().gap(8).items_center()
             .child(div().flex_1().min_w(0).truncate().tooltip(drawn).text_size(12).text_color(t.muted).child(drawn))
-            .child(div().id("toast-login-copy").flex_none().px(6).py(3).rounded(4).bg(t.raised)
+            .child(div().id("toast-login-copy").flex_none().px(6).py(2).rounded(4).bg(t.raised)
               .text_size(12).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover))
               .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(command); this.copied = true; cx.notify(); })
               .child(this.copied ? "Copied" : "Copy")))),
