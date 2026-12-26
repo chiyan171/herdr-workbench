@@ -187,7 +187,7 @@ test("AS6: 100-agent deterministic fuzz & source wiring contract", () => {
   assert.match(mainSrc, /g\.showSubSections/);
   assert.match(mainSrc, /spaceSummary/);
   assert.match(mainSrc, /subHeader/);
-  assert.match(mainSrc, /\.rounded\(10\)/);
+  assert.match(mainSrc, /\.rounded\(8\)/);
   assert.doesNotMatch(mainSrc, /height:\s*140/);
 });
 

@@ -175,7 +175,8 @@ export function runDesignAudit({ repoRoot = REPO_ROOT, modsFilter = null, surfac
   return issues;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const isCli = process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+if (isCli) {
   const args = process.argv.slice(2);
   let modsFilter = null;
   let surfaceFilter = null;

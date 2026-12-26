@@ -237,7 +237,7 @@ test("PM7: Unified 5-pillar contracts (prompt-manager Zero-CLS/paste, tab-tools 
   assert.ok(gpSrc.includes('sbTab("work", "更改"'), "Git sidebar must provide 更改 tab");
   assert.ok(gpSrc.includes('sbTab("graph", "泳道")'), "Git sidebar must provide 泳道 tab");
   assert.ok(gpSrc.includes('sbTab("branches", "分支"'), "Git sidebar must provide 分支 tab");
-  assert.ok(gpSrc.includes('sbTab("tags-stashes", "标签·贮藏"'), "Git sidebar must provide 标签·贮藏 tab");
+  assert.ok(/sbTab\("tags-stashes",[^)]*"标签·贮藏"/.test(gpSrc), "Git sidebar must provide 标签·贮藏 tab");
 });
 
 test("PM8: Real CLI store.mjs save --in <tmpFile> persists archive/pin/edit/categories/trash atomically and cleans up temp file", () => {

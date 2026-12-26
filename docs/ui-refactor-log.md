@@ -38,4 +38,8 @@ Audit trail for the project-wide UI/UX refactoring and optimization aligned with
 ## Visual QA Catch & Resolution Log
 
 - **Caught during Phase 6 live 280px narrow-pane QA (`git-panel`):** At minimum right-panel width (`280px`, rendered `289px` with borders), the 5-tab bar (`更改 | 泳道 | 分支 | 标签·贮藏 | PR/MR`) clipped `PR/MR` to `PR`, and the single-row filter toolbar squeezed the filter input to ~32px.
-- **Fix verified live:** Compacted `sbTab` padding (`6px`) + label (`标签` with `标签·贮藏` tooltip) + `.flex_wrap()` for `compactHeader`, and switched the work filter toolbar to a clean 2-row stack below `340px`. Re-captured at `289px` with `44px` left rail: verified `PASS` with full `PR/MR` visible, full-width filter input, and zero clipping/overflow.
+- **Caught during full 142-file remote macOS test suite (1,830 tests):** 3 failures out of 1,830:
+  1. `IN12` (`installer.property.test.mjs`): `scripts/check-design-tokens.mjs` compared `path.resolve(process.argv[1])` against `fileURLToPath(import.meta.url)`, failing when invoked through a symlinked directory; fixed to compare `fs.realpathSync(...)` matching `lint-invariants.mjs`.
+  2. `AS6` (`agents-sort.property.test.mjs`): asserted pre-overhaul `.rounded(10)` in `mark-agents-unread/main.js`; updated to `DESIGN.md` §2.4 `.rounded(8)`.
+  3. `PM7` (`prompt-manager.property.test.mjs`): asserted exact string `sbTab("tags-stashes", "标签·贮藏"`; updated to match the responsive compact/default `tags-stashes` tab expression.
+  Re-verified all 3 files (61/61 pass, 0 fail) on both local and remote macOS.
