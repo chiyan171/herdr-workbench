@@ -121,17 +121,17 @@ Do not bypass these; check `scripts/lint-invariants.mjs` for full patterns:
 - `LINT-OV-1`: Backing-scale snapping and aligned backdrop geometry.
 - `LINT-DOC-1`: Root `AGENTS.md` must stay `<= 600` bytes.
 
-## 6. Current Drift & Migration Ledger (Baseline: `main @ 2a3db26`)
+## 6. Design Token Enforcement Status
 
-Sampled across `overlay/mods/session-manager/main.js` and `overlay/mods/git-panel/main.js`:
+All 31 mods across GPUI (`overlay/mods/*/`), Secondary Shadow DOM (`annotator-overlay.js`), and Tertiary HTML/Mermaid (`html-daemon.mjs`) have converged to 0 token violations and are permanently enforced by `scripts/check-design-tokens.mjs` (wired into `scripts/lint-invariants.mjs` as `LINT-DESIGN-1`).
 
-| Category | Current Measured State | Target Standard | Priority |
-| :--- | :--- | :--- | :--- |
-| `text_size(...)` steps | **9 values**: `9` (7), `9.5` (10), `10` (31), `10.5` (41), `11` (68), `11.5` (29), `12` (33), `12.5` (6), `13` (4) | Converge incrementally to `10 / 11 / 12 / 13 / 15px` | MEDIUM |
-| `rounded(...)` values | **7 values**: `3` (5), `4` (32), `5` (20), `6` (41), `7` (7), `8` (8), `9` (6) | Converge to `0 / 4 / 6 / 8 / 11px` | LOW |
-| Explicit `h(...)` heights | **14 values** spanning `14` to `36px` (`14, 15, 16, 18, 20, 22, 23, 24, 26, 28, 30, 32, 34, 36`) | Converge new rows/controls to `16 / 20 / 24 / 28 / 32 / 36px` | LOW |
-
-Keep cleanups scoped to the mod you are already editing; never sweep all mods in one unrelated commit.
+| Category | Enforced Standard | Gate Rule |
+| :--- | :--- | :--- |
+| `text_size(...)` steps | `10 / 11 / 12 / 13 / 15px` | `DESIGN-TYPE-1` |
+| `rounded*(...)` values | `0 / 4 / 6 / 8 / 11 / 9999px` | `DESIGN-RADIUS-1` |
+| Control `h(12..44)` heights | `16 / 20 / 24 / 28 / 32 / 36px` | `DESIGN-HEIGHT-1` |
+| Spacing `gap* / p* (<=32)` | `0 / 2 / 4 / 6 / 8 / 12 / 16 / 20 / 24px` | `DESIGN-SPACE-1` |
+| Hardcoded Hex & Secondary/Tertiary | Theme tokens + documented allowlist, §3 Shadow DOM, §4 Teal/Neutral HTML | `DESIGN-COLOR-1`, `DESIGN-OVERLAY-*`, `DESIGN-HTML-*` |
 
 ## 7. Design → Build → Verify Workflow
 

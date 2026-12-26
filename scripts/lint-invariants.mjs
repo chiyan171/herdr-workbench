@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkSharedMirrors } from "./sync-shared.mjs";
+import { runDesignAudit } from "./check-design-tokens.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MODS_DIR = path.join(REPO_ROOT, "overlay", "mods");
@@ -1114,6 +1115,11 @@ for (const d of checkSharedMirrors(REPO_ROOT)) {
 
 // LINT-ASSET-1: Every SVG/PNG asset referenced under an overlay-owned mod MUST exist in overlay/ (never rely on leftover host files)
 for (const v of checkOverlayAssetRefs(REPO_ROOT)) {
+  fail(v.file, v.line, v.rule, v.msg);
+}
+
+// LINT-DESIGN-1: Enforce DESIGN.md scales across GPUI mods, Shadow DOM overlay, and HTML/Mermaid previews
+for (const v of runDesignAudit({ repoRoot: REPO_ROOT })) {
   fail(v.file, v.line, v.rule, v.msg);
 }
 

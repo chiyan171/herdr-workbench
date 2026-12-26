@@ -2000,9 +2000,10 @@ export default class GitPanel extends View {
 
     // Dedicated compact sidebar header & 5-tab bar when docked in narrow right sidebar
     if (!showWorkColumn) {
-      const sbTab = (id, label, count = null) => {
+      const sbTab = (id, label, count = null, tip = null) => {
         const on = this.sidebarTab === id;
-        return h_flex().id(`git-sbtab-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+        return h_flex().id(`git-sbtab-${id}`).h(24).px(compactHeader ? 6 : 8).gap(compactHeader ? 2 : 4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+          .when(Boolean(tip), (e) => e.tooltip(tip))
           .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_semibold())
           .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
           .on_click((_e, cx) => { if (this.setSidebarTab(id)) cx.notify(); })
@@ -2055,11 +2056,11 @@ export default class GitPanel extends View {
             .on_click(copyRepoPath)
             .child(repoId.fullPath))))
         .when(strip, (e) => e.child(h_flex().flex_wrap().px(12).pb(4).gap(4).children(repos.map((r, i) => this.chip(t, r, i, states[r.root])))))
-        .when(Boolean(this.root), (e) => e.child(h_flex().flex_none().h(32).px(8).gap(2).items_center().border_t(1).border_color(t.border)
+        .when(Boolean(this.root), (e) => e.child(h_flex().flex_none().flex_wrap().min_h(32).px(compactHeader ? 6 : 8).py(4).gap(2).items_center().border_t(1).border_color(t.border)
           .child(sbTab("work", "更改", workCount))
           .child(sbTab("graph", "泳道"))
           .child(sbTab("branches", "分支", this.heads.length))
-          .child(sbTab("tags-stashes", "标签·贮藏", this.tags.length + this.stashes.length))
+          .child(sbTab("tags-stashes", compactHeader ? "标签" : "标签·贮藏", this.tags.length + this.stashes.length, compactHeader ? "标签·贮藏" : null))
           .child(sbTab("forge", "PR/MR", ghCount + glCount))));
     }
 
@@ -2531,17 +2532,25 @@ export default class GitPanel extends View {
     });
     const plan = this.getWorkFilePlan();
     const rows = plan.rows;
-    return v_flex().size_full().min_h(0).overflow_hidden()
-      .when(total > 0, (e) => e.child(h_flex().flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border)
-        .child(h_flex().flex_1().min_w(0).h(20).pl(6).pr(2).gap(2).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-          .child(Input.new(this.workFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-          .when(Boolean(this.workFileQuery || this.workFilterInput.value()), (x) => x.child(div().id("git-wf-clear").flex_none().px(4).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空变更文件过滤")
-            .on_click((_e, cx) => { cx.stop_propagation(); this.workFilterInput.set_value(""); this.workFileQuery = ""; this.relist(); this.workFilterInput.focus(); cx.notify(); }).child("✕"))))
-        .child(this.fileViewToggle(t, "git-w-view", plan.dirKeys))
-        .when(st.staged.length > 0, (x) => x.child(this.button(t, "git-unstage-all", CHROME("minus"), "Unstage all", (cx) => this.ask({ op: "unstage", expect: here }, cx))))
-        .when(st.unstaged.length > 0, (x) => x
-          .child(this.button(t, "git-stash-all", ICON("stash"), "Stash all", (cx) => this.ask({ op: "stash", expect: here }, cx)))
-          .child(this.button(t, "git-stage-all", CHROME("plus"), "Stage all", (cx) => this.ask({ op: "stage", expect: here }, cx))))))
+    const zoom = Number(settings()?.zoom) || 1;
+    const narrowWork = (this.size?.width ?? 0) > 0 && (this.size.width / zoom) < 340;
+    const filterBox = h_flex().flex_1().min_w(0).h(24).pl(6).pr(2).gap(2).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+      .child(Input.new(this.workFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
+      .when(Boolean(this.workFileQuery || this.workFilterInput.value()), (x) => x.child(div().id("git-wf-clear").flex_none().px(4).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空变更文件过滤")
+        .on_click((_e, cx) => { cx.stop_propagation(); this.workFilterInput.set_value(""); this.workFileQuery = ""; this.relist(); this.workFilterInput.focus(); cx.notify(); }).child("✕")));
+    const workActions = h_flex().flex_none().gap(4).items_center()
+      .child(this.fileViewToggle(t, "git-w-view", plan.dirKeys))
+      .when(st.staged.length > 0, (x) => x.child(this.button(t, "git-unstage-all", CHROME("minus"), "Unstage all", (cx) => this.ask({ op: "unstage", expect: here }, cx))))
+      .when(st.unstaged.length > 0, (x) => x
+        .child(this.button(t, "git-stash-all", ICON("stash"), "Stash all", (cx) => this.ask({ op: "stash", expect: here }, cx)))
+        .child(this.button(t, "git-stage-all", CHROME("plus"), "Stage all", (cx) => this.ask({ op: "stage", expect: here }, cx))));
+    return v_flex().size_full().min_w(0).min_h(0).overflow_hidden()
+      .when(total > 0 && !narrowWork, (e) => e.child(h_flex().flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border)
+        .child(filterBox)
+        .child(workActions)))
+      .when(total > 0 && narrowWork, (e) => e.child(v_flex().flex_none().px(8).py(4).gap(4).border_b(1).border_color(t.border)
+        .child(h_flex().w_full().min_w(0).items_center().child(filterBox))
+        .child(h_flex().w_full().min_w(0).items_center().justify_between().gap(4).child(workActions))))
       .child(total === 0
         ? div().flex_1().px(12).py(12).text_size(12).text_color(t.dim).child("Committed. Nothing else to commit.")
         : rows.length === 0
@@ -2927,7 +2936,7 @@ export default class GitPanel extends View {
     // line. A window (`props().overlay`, a pinned folder) is never in the sheet; `props().bare`
     // says so outright.
     const p = props(), bare = this.bare = p?.bare === true || (!p?.overlay && !this.pin && inSheet());
-    const el = v_flex().id("git-panel").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+    const el = v_flex().id("git-panel").relative().size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .when(!bare, (e) => e.rounded(8).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
