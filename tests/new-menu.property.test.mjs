@@ -193,7 +193,7 @@ const kit = js(`const el = (tag) => new Proxy({ tag, kids: [], props: {}, on: {}
   export const div = () => el("div"), h_flex = div, v_flex = div, svg = () => el("svg"), image = svg, ScrollHandle = { new: div }, Scrollbar = { vertical: div, horizontal: div };`);
 const app = js(`const N = globalThis.__newMenu;
   export const theme = () => new Proxy({}, { get: () => "#112233" }), checking = () => false, keys = () => [], window = () => ({ platform: "macos" }), app = window;
-  export const spaces = () => N.spaces, panes = () => [], props = () => N.props, knownAgents = ({ on }) => N.known(on), settings = () => ({});
+  export const spaces = () => N.spaces, panes = () => N.panes ?? [], props = () => N.props, knownAgents = ({ on }) => N.known(on), settings = () => ({});
   export const run = (...a) => { N.runs.push(a); }, openOverlay = () => {}, closeOverlay = () => {}, shared = (k) => N.shared[k], setShared = (k, v) => { N.shared[k] = v; };`);
 const hooks = registerHooks({ resolve: (spec, ctx, next) => (/^gpui-/.test(spec) ? kit : spec === "herdr" ? app : next(spec, ctx)) });
 const { default: Menu } = await import("../overlay/mods/workbench-new-menu/main.js");
@@ -235,4 +235,51 @@ test("NM6: whatever machine it opens for, the popup is as tall as its rows, and 
       }
     }
   }
+});
+
+test("NM7: + menu passes the space's project folder to new terminals and agents when space.folder is bare $HOME", async () => {
+  const repoDir = "/Users/me/projects/demo-repo";
+  const agent = { key: "agy", name: "Antigravity", icon: "i.svg", run: ["agy"], installed: true };
+  Object.assign(N, {
+    shared: {},
+    runs: [],
+    spaces: [
+      { id: "sp-home-repo", machine: null, folder: "/Users/me", active: true, tabs: [{ id: "t1" }, { id: "t2" }] },
+      { id: "sp-other", machine: null, folder: "/Users/me/other", active: false, tabs: [{ id: "t3" }] },
+    ],
+    panes: [
+      { pane: "p1", tab: "t1", terminal: "t1", cwd: repoDir, focused: false },
+      { pane: "p2", tab: "t2", terminal: "t2", cwd: "/Users/me", focused: true },
+      { pane: "p3", tab: "t3", terminal: "t3", cwd: "/Users/me/other", focused: false },
+    ],
+    props: { overlay: "o", space: "sp-home-repo" },
+    known: async () => [agent],
+  });
+  const menu = new Menu(), jobs = [];
+  menu.init(N.props, { notify() {}, focus_handle: () => ({ focus() {} }), spawn: (fn) => jobs.push(fn({ notify() {} })) });
+  await jobs[0];
+  const root = menu.render(), rows = [];
+  (function walk(n) { if (n?.on?.on_click) rows.push(n); n?.kids?.forEach(walk); })(root);
+  rows.find((r) => r.props.id === "terminal").on.on_click();
+  assert.deepEqual(N.runs.at(-1), ["tab.new", { space: "sp-home-repo", folder: repoDir }], "Terminal must inherit sibling project cwd instead of $HOME");
+  rows.find((r) => r.props.id === "agy").on.on_click();
+  assert.deepEqual(N.runs.at(-1), ["tab.new", { space: "sp-home-repo", folder: repoDir, argv: ["agy"] }], "Agent must inherit sibling project cwd instead of $HOME");
+
+  // Space with only $HOME panes keeps $HOME (no cross-space leak from sp-other).
+  Object.assign(N, {
+    runs: [],
+    spaces: [
+      { id: "sp-home-only", machine: null, folder: "/Users/me", active: true, tabs: [{ id: "th" }] },
+      { id: "sp-other", machine: null, folder: "/Users/me/other", active: false, tabs: [{ id: "t3" }] },
+    ],
+    panes: [
+      { pane: "ph", tab: "th", terminal: "th", cwd: "/Users/me", focused: false },
+      { pane: "p3", tab: "t3", terminal: "t3", cwd: "/Users/me/other", focused: true },
+    ],
+    props: { overlay: "o", space: "sp-home-only" },
+  });
+  const homeRoot = menu.render(), homeRows = [];
+  (function walk(n) { if (n?.on?.on_click) homeRows.push(n); n?.kids?.forEach(walk); })(homeRoot);
+  homeRows.find((r) => r.props.id === "terminal").on.on_click();
+  assert.deepEqual(N.runs.at(-1), ["tab.new", { space: "sp-home-only", folder: "/Users/me" }], "must never leak focused pane cwd from another space");
 });

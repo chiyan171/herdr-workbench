@@ -478,3 +478,93 @@ test("GI15 [I-TAB-ZERO-FLICKER]: resolveLogicalWidth & shouldNotifySizeChange el
     assert.ok(!src.includes("wide = (this.size?.width ?? 0) / zoom"), `${mod} must not default Frame-1 width to 0`);
   }
 });
+
+// GI16: a terminal sitting in bare $HOME inside a repo space must follow the space's project folder
+// so Git Panel matches the sidebar instead of falsely showing "Not a git repository".
+test("GI16: resolveWorkspaceLocation falls back to sibling project cwd when active pane is in bare $HOME", () => {
+  const repoDir = "/Users/me/projects/demo-repo";
+  const space = {
+    id: "sp-home-repo",
+    folder: "/Users/me",
+    machine: null,
+    tabs: [
+      { id: "tab-shell", active: false },
+      { id: "tab-agent-repo", active: false },
+      { id: "tab-agent-home", active: true },
+    ],
+  };
+  const allPanes = [
+    { pane: "p-shell", tab: "tab-shell", terminal: "t1", cwd: repoDir, mod: null },
+    { pane: "p-agent-repo", tab: "tab-agent-repo", terminal: "t2", cwd: repoDir, mod: null },
+    { pane: "p-agent-home", tab: "tab-agent-home", terminal: "t3", cwd: "/Users/me", mod: null },
+  ];
+  const heldByTab = new Map();
+  const heldBySpace = new Map();
+
+  // Exact live repro: active terminal is in $HOME, sibling terminals are in demo-repo.
+  const atHomeAgent = resolveWorkspaceLocation({
+    space,
+    allPanes,
+    focused: { pane: "p-agent-home", tab: "tab-agent-home", cwd: "/Users/me" },
+    heldByTab,
+    heldBySpace,
+    homeDir: "/Users/me",
+  });
+  assert.equal(atHomeAgent.on, null);
+  assert.equal(atHomeAgent.cwd, repoDir, "terminal in bare $HOME must resolve to sibling repo cwd in same space");
+
+  // Genuine $HOME-only space stays at $HOME (shows "Not a git repository", never leaks from another space).
+  const homeOnlySpace = { id: "sp-plain", folder: "/Users/me", machine: null, tabs: [{ id: "tab-only", active: true }] };
+  const homeOnlyPanes = [
+    { pane: "p-only", tab: "tab-only", terminal: "t9", cwd: "/Users/me", mod: null },
+    { pane: "p-other", tab: "tab-shell", terminal: "t1", cwd: repoDir, mod: null },
+  ];
+  const atPlain = resolveWorkspaceLocation({
+    space: homeOnlySpace,
+    allPanes: homeOnlyPanes,
+    focused: { pane: "p-only", tab: "tab-only", cwd: "/Users/me" },
+    heldByTab: new Map(),
+    heldBySpace: new Map(),
+    homeDir: "/Users/me",
+  });
+  assert.equal(atPlain.cwd, "/Users/me", "must not leak sibling cwd across spaces");
+
+  // Explicit non-broad non-repo directory (e.g. /tmp/plain) stays as-is.
+  const atTmp = resolveWorkspaceLocation({
+    space,
+    allPanes: [
+      { pane: "p-shell", tab: "tab-shell", terminal: "t1", cwd: repoDir, mod: null },
+      { pane: "p-agent-home", tab: "tab-agent-home", terminal: "t3", cwd: "/tmp/plain", mod: null },
+    ],
+    focused: { pane: "p-agent-home", tab: "tab-agent-home", cwd: "/tmp/plain" },
+    heldByTab: new Map(),
+    heldBySpace: new Map(),
+    homeDir: "/Users/me",
+  });
+  assert.equal(atTmp.cwd, "/tmp/plain", "explicit non-home directory must not be overridden by sibling");
+
+  // Custom homeDir (not matching /Users/<x>) is honored for local spaces only.
+  const customLoc = resolveWorkspaceLocation({
+    space: { id: "sp-custom", folder: "/srv/dev", machine: null, tabs: [{ id: "ta" }, { id: "tb" }] },
+    allPanes: [
+      { pane: "pa", tab: "ta", terminal: "t1", cwd: "/srv/dev/app", mod: null },
+      { pane: "pb", tab: "tb", terminal: "t2", cwd: "/srv/dev", mod: null },
+    ],
+    focused: { pane: "pb", tab: "tb", cwd: "/srv/dev" },
+    homeDir: "/srv/dev",
+  });
+  assert.equal(customLoc.cwd, "/srv/dev/app");
+
+  // Remote SSH space in /Users/<remote> also falls back to same-space sibling repo without using local homeDir.
+  const remoteLoc = resolveWorkspaceLocation({
+    space: { id: "box/sp1", folder: "/Users/remote", machine: "box", tabs: [{ id: "box/t1" }, { id: "box/t2" }] },
+    allPanes: [
+      { pane: "box/p1", tab: "box/t1", terminal: "box/t1", cwd: "/Users/remote/work/repo", mod: null },
+      { pane: "box/p2", tab: "box/t2", terminal: "box/t2", cwd: "/Users/remote", mod: null },
+    ],
+    focused: { pane: "box/p2", tab: "box/t2", cwd: "/Users/remote" },
+    homeDir: "",
+  });
+  assert.equal(remoteLoc.on, "box");
+  assert.equal(remoteLoc.cwd, "/Users/remote/work/repo");
+});
