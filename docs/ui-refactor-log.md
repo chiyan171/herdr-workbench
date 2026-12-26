@@ -1,0 +1,36 @@
+# UI/UX Design Overhaul Decision Log
+
+Audit trail for the project-wide UI/UX refactoring and optimization aligned with `DESIGN.md` (baseline `main @ 2a3db26`, branch `ui/design-md-overhaul`).
+
+## Scope & Rigor
+
+- **Rigor level:** High (31 mods across 3 rendering surfaces: Native GPUI, Shadow DOM overlay, and local HTML/DocView previews).
+- **Done predicate:**
+  1. `node scripts/check-design-tokens.mjs` reports 0 violations across all 3 surfaces (and is permanently wired into `scripts/lint-invariants.mjs`).
+  2. Status indicators pair color with text or distinct icons; branch names, SHAs, token counts, latencies, ports, and line numbers use monospace typography.
+  3. Narrow-pane containers preserve `.min_w(0)` + `.overflow_hidden()` and adapt cleanly at minimum widths (`sidebar: 44px`, `wide-files-panel: 200px`, `panel: 280px`).
+  4. Full local gate passes: `node scripts/lint-invariants.mjs && node scripts/check-privacy.mjs && node scripts/sync-shared.mjs --check && node --test --test-concurrency=4 tests/*.test.mjs && bash install.sh --skip-tests`.
+  5. Remote macOS live Herdr verification passes `herdr-app check` across all 31 mods and `herdr-app status` returns `errors: []`, with light/dark + standard/narrow before/after captures.
+  6. Windows verification items are recorded explicitly (marked `待总机验收` whenever the Windows test host is offline).
+
+## Architectural Decisions & Approved Allowlist
+
+1. **Cross-mod token & style convergence:** Because `LINT-ARCH-1` forbids `../` cross-mod imports in Herdr QuickJS, shared token values snap directly to `DESIGN.md` scales (`text_size`: `10/11/12/13/15`, `rounded`: `0/4/6/8/11/9999`, `h(12..44)`: `16/20/24/28/32/36`, spacing: `0/2/4/6/8/12/16/20/24`) and are enforced permanently by `scripts/check-design-tokens.mjs` + `scripts/lint-invariants.mjs`.
+2. **Documented semantic hex allowlist (approved before execution):**
+   - Modal backdrops: `#00000028` / `#00000038` / `#00000000` (`DESIGN.md` §2.1).
+   - `tabs-names`: Windows 11 Fluent close hover red `#c42b1c` and contrast helper `#000000` / `#ffffff`.
+   - `agent-usage` & `spaces-sidebar`: 6-color data series / space identity encoding (`#5b8def`, `#e3814f`, `#8b7cf6`, `#22a99a`, `#b08d1e`, `#d9649a`, `#3fae6a`).
+   - `file-editor`: Mermaid offline stage backdrop `#18181b` / `#ffffff` matching rendered SVG theme.
+3. **Host theme compatibility:** Herdr exposes `dim / foreground / muted / accent / border / hover / raised / background / selected / popover / input / surface / solid / solid_foreground / blocked / working / done / chrome / ansi1..6 / accent_foreground / selection`. All danger/accent foreground text uses `t.solid_foreground` instead of hardcoded `#ffffff`.
+
+## Phase Execution Ledger
+
+| Phase | Scope | Baseline Violations | Post-Change Violations | Verification Verdict | Notes |
+| :--- | :--- | ---: | ---: | :--- | :--- |
+| **Phase 0** | Branch, `DESIGN.md`, token harness, live baseline shots | 1,972 | 1,972 | `VERIFIED` | Baseline locked (`token-baseline.json` + 10 distinct remote macOS baseline frames); `lint-invariants` & `check-privacy` 0 violations. |
+| **Phase 1** | Global Chrome & Nav (`tabs-names`, `side-names`, `spaces-sidebar`, `mark-agents-unread`, `pane-names`, `hide-names`, `back-and-forward`, `toast-names`) | 315 | TBD | `IN_PROGRESS` | — |
+| **Phase 2** | Git & Files (`git-panel`, `git-diff`, `file-explorer`, `file-editor` GPUI, `project-search`) | 712 | TBD | `PENDING` | — |
+| **Phase 3** | Sessions, Prompts, Scheduler & Usage (`session-manager`, `prompt-manager`, `scheduler`, `agent-usage`) | 604 | TBD | `PENDING` | — |
+| **Phase 4** | Orchestrator, Modals & Browser GPUI (11 mods) | 328 | TBD | `PENDING` | — |
+| **Phase 5** | Secondary (`annotator-overlay.js`) & Tertiary (`html-daemon.mjs`, `docview/`) | 13 | TBD | `PENDING` | — |
+| **Phase 6** | Permanent lint gate, full live verification, `finish-work.mjs` | 1,972 total | TBD | `PENDING` | — |
