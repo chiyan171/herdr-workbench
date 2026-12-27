@@ -25,11 +25,12 @@ Preconditions: a fresh `up`, then `mkdir -p $D/lib && printf 'answer a\nanswer b
 - **Open a result.** `node $V key down` twice with `node $V see "3 results"` after each, then `node $V key enter`. `node $V see "x.txt x"` shows the new tab.
 - **Close and reopen.** `node $V key cmd-shift-f`, `node $V gone "3 results"`, `node $V key cmd-shift-f`, `node $V see "3 results" 10`.
 - **From a terminal, or with the dock open.** On a fresh `up`, `node $V key cmd-shift-f`, `node $V see "Type to search"`: it opens in the right dock and takes the keyboard. Again: Files. The command palette opens it too. A probe between the key and the typing takes the keyboard away.
-- **Replace all, then undo.** **Not driven yet**: open the replace row with the arrow left of the field, type the new text, click the replace-all button and confirm. Check `cat $D/lib/x.txt`, then undo from the panel.
-- **Filters.** **Not driven yet**: the `Aa`, `ab` and `.*` buttons, and the `...` menu.
+- **Replace all, then undo.** **Not driven yet**: click the replace toggle arrow (`ps-replacing`, tooltip `Replace`), type the replacement in `"Replace"`, click the replace-all icon (`ps-all`, tooltip `Replace all`), confirm `"Replace"`, check `cat $D/lib/x.txt`, then click `"Undo replace"` or run `node $V do project-search.undo`.
+- **Filters.** **Not driven yet**: click `Aa`, `ab`, or `.*` (OCR text), and toggle the `...` button (`ps-details`, tooltip `Filter the files searched` — an inline toggle, not a menu) to expand `files to include: src, *.ts, ./docs`, `files to exclude`, and `"Search ignored files too"`.
 
 ## Gotchas
 
-- The test window has no `rg` on its PATH, so a Python fallback runs. Results with a real `rg` can differ.
-- Known defect of the fallback: it refuses files with a BOM.
-- `cmd-shift-f` is a toggle. Pressed in the editor while the panel shows, it closes the panel, and what you type next goes into the file.
+- `verify.mjs` symlinks `rg` onto `$WBV_DIR/bin` when `rg` is present on the host's `PATH`. On hosts without `rg`, `PY_FALLBACK` (`project-search/ops.js`) runs instead (Windows local uses `search-files.mjs`). Check `test -L "$WBV_DIR/bin/rg"` before assuming which path ran.
+- In `PY_FALLBACK`, files containing `\x00` in the first 8192 bytes (such as UTF-16) are skipped as binary; UTF-8 BOM `\ufeff` is not stripped from line 1, skewing byte offsets on replace against `search.js`.
+- `cmd-shift-f` switches the panel back to `Files` (it does not hide the dock itself) and refocuses the editor after 60 ms, so what you type next goes into the file.
+- When `width < 290`, the header hides the repo name and shortens `↙ 侧边栏` to `↙`. Clear/mode tooltips are Chinese (e.g. `清空搜索`).

@@ -15,7 +15,7 @@ Files, Editor, Git, Search, Documents and Sessions work on another computer over
 
 ## How to get to it (user POV)
 
-- Settings, Machines, add a machine. Its spaces appear in the sidebar under its name.
+- Workbench add entry points (`Add machine…` in Spaces/side menus and the `⚠` icon) route to `machine-add-isolated` (defaulting to `--session <slug>`); built-in Settings → Machines opens via `管理 Machines…`. `sshbox.sh add` omits `--session` so `box` uses shared `default` (allowing `专属 Session 隔离…` testing). Its spaces appear in the sidebar under its name.
 - In a space on that machine, use the same keys as on this computer.
 
 ## Driving it with verify.mjs
@@ -52,3 +52,4 @@ Preconditions:
 - The notice that a tunnel dropped waits until the window can be seen, so it does not come while the screen is locked.
 - Each `up` is a new computer to the box, so its spaces stay and the sidebar may say that several people share it.
 - The box still has `/usr/bin/python3`, but no `rg`.
+- `LINT-SSH-TIMEOUT-1` (`scripts/lint-invariants.mjs`) enforces remote `hc get` timeout `>= 10000ms`, pre-await snapshot on `matchesArmedConfirm`, and remote-branching quiet timers in `typed-screen.mjs`.

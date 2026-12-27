@@ -15,7 +15,7 @@ A person finds a file by name, edits it in a tab and saves it to disk.
 ## How to get to it (user POV)
 
 - Press `cmd-o`, type part of the name, press Enter.
-- Click a file in the Files dock (`cmd-alt-b`, or the panel icon at the far top right). `cmd-shift-e` opens the editor tab, not the dock.
+- Click a file in the Files dock (`cmd-alt-b` toggles the right dock back to whichever module was last active, defaulting to `files`, or use the panel icon at the far top right). `cmd-shift-e` opens the editor tab, not the dock. Opening from the dock moves the tree into the left `wide-files-panel` and hides the right dock; when that tree is closed, a `◧` button in the editor strip re-expands it.
 
 ## Driving it with verify.mjs
 
@@ -45,4 +45,5 @@ Preconditions:
 - `cmd-b` hides the sidebar when the editor does not have the focus.
 - In a window that is not in front (a locked screen), the editor does not look at the disk by itself. Only a save finds the change.
 - Closing the `Files` tab with unsaved text asks nothing. The text comes back when any file of that space is opened again.
-- `cmd-o` keeps its list for 15 seconds, so a file made just now may be missing.
+- `cmd-o` skips re-listing for 15 seconds (`LIST_CACHE_STALE_MS`), then shows the cached list while refreshing in the background up to 60 seconds (`LIST_CACHE_TTL_MS`), so a file made just now may briefly be missing.
+- The editor action strip mixes English (`Wrap`, `Edit`, `Preview`, `Find`, `Save`) and Chinese (`定位`, `Finder`/`资源管理器`, `绝对路径`, `相对路径`, `外部打开`, `</> 源码`/`🌐 预览`) buttons.

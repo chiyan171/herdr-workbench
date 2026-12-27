@@ -12,14 +12,14 @@ A pop-up that searches past agent sessions through the `hb` command and reopens 
 ## How to get to it (user POV)
 
 - `cmd-shift-r` opens the pop-up. `cmd-shift-.` continues in the current folder.
-- In the pop-up: arrows pick, Enter resumes, `ctrl-o` opens the menu that lists the other keys, Esc closes.
+- In the pop-up: arrows pick, Enter resumes, `ctrl-o` opens the menu that lists the other keys, Esc closes the entire pop-up (Herdr intercepts `Esc`; close `menu`/`fork`/`rename` sub-modes with their toggle key `Ctrl+O`/`Ctrl+F`/`Ctrl+R`/`F2` or by typing in search). Also available: `Ctrl+S` scope (`Everywhere` / `This space`), `Tab`/`Shift+Tab` agent tabs, `Ctrl+Y` copy resume command, `F2` rename alias, `Show hidden sessions`, row `⋯` menu, `1–9` direct pick in Fork/Permission panels, and Codex `--no-daemon`.
 
 ## Driving it with verify.mjs
 
 Preconditions:
 
 - Fresh `up`. `D=~/.cache/wb-verify/run`.
-- `hb` is not installed by `up`. Put a stub at `$D/bin/hb`, which comes first on the window's `PATH`. It must answer `--version` with 0.2.0 or later, `--json` with `{"sessions": [...], "meta": {"total": n}}`, `config permission get`, `pin`, `hide`, `rename`, and `. --print` with a folder and a command on two lines. Have it log its arguments.
+- `hb` is not installed by `up`. Put a stub at `$D/bin/hb`, which comes first on the window's `PATH`. It must answer `--version` with 0.2.0 or later, `--json` (including `--all --no-refresh`) with `{"sessions": [...], "meta": {"total": n}}`, `config permission get`, `config permission set <normal|yolo|inherit>`, `pin`, `unpin`, `hide`, `unhide`, `rename` (and `rename --reset`), `fork --json [--dry-run]`, and `. --print` with a folder and a command on two lines. Have it log its arguments.
 
 - **Not installed.** Without the stub: `node $V key cmd-shift-r`, `node $V see "hopback isn't installed"`.
 - **Search and resume.** `node $V key cmd-shift-r`, `node $V type "weird"`, wait 1 s, `node $V key enter`. `$D/home/stub-agent.log` shows `start --resume` with that session's id.
@@ -35,4 +35,4 @@ Preconditions:
 
 - Until the search answers, the old rows stay. Enter then waits and opens the first row of the answer; any other key drops that Enter. `ctrl-r`, `ctrl-o` and the other row keys act on the row that is shown, and the list does not change under an open menu or rename.
 - The mod remembers where it found `hb`. `restart` after adding or removing the stub.
-- `hb` runs with the test home, but the mod also looks in `/opt/homebrew/bin` and `/usr/local/bin`. Keep the stub in place on a Mac that has the real one.
+- `hb` runs with the test home, but the mod also checks `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/home/linuxbrew/.linuxbrew/bin`, `~/.local/bin`, `~/.local/share/mise/shims`, `~/.nix-profile/bin`, and `/run/current-system/sw/bin`. Keep the stub in place on a Mac that has the real one.
