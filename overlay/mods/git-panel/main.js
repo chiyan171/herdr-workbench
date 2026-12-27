@@ -37,7 +37,7 @@ import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndic
 import { detectSessionAgent } from "./models.js";
 import { resolveDefaultWriter } from "./writer.js";
 import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, hostTint, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveLogicalWidth, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk, shouldNotifySizeChange } from "./git-state.js";
-import { formatRefreshError, isTransientRefreshError } from "./remote-refresh-err.js";
+import { formatRefreshError, isTransientRefreshError, pollThrottleMs } from "./remote-refresh-err.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek, extractSampledTips, readShallowSig, runPinnedGitLog } from "./remote-batch.js";
@@ -520,7 +520,7 @@ export default class GitPanel extends View {
     // work changes files all the time, and the reads would run back to back.
     // Context switch (Space / repo changed) ALWAYS bypasses the previous repo's cost throttle!
     if (this.key() !== this.context) { this.refresh(cx); return; }
-    if (now - this.last < Math.min(this.cost * 4, 30000)) return;
+    if (now - this.last < pollThrottleMs(this.cost)) return;
     if (this.stale || now - this.last > (this.on ? THERE_EVERY : HERE_EVERY)) this.refresh(cx);
     this.peek(now, cx);
     if (this.root && now - this.hubAt > (!this.hub?.repo ? HUB_AGAIN : this.hub.running ? HUB_RUNNING : HUB_EVERY)) this.readHub(cx);
@@ -2904,7 +2904,7 @@ export default class GitPanel extends View {
         this.after(cx, async (cx) => { this._contextScheduled = false; if (this.key() !== this.context) this.refresh(cx); });
       }
     } else if (shown && this.stale && !this.loading) {
-      if (!this._staleScheduled && Date.now() - (this.last ?? 0) >= (this.cost ?? 0) * 4) {
+      if (!this._staleScheduled && Date.now() - (this.last ?? 0) >= pollThrottleMs(this.cost)) {
         this._staleScheduled = true;
         this.after(cx, async (cx) => { this._staleScheduled = false; if (this.stale && !this.loading) this.refresh(cx); });
       }

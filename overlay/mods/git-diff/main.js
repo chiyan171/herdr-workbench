@@ -43,7 +43,7 @@ import ReviewNotes from "./notes.js";
 import Turns, { turnSaid, verbOf } from "./turns.js";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import { pathUnder } from "./paths.js";
-import { formatRefreshError, isTransientRefreshError } from "./remote-refresh-err.js";
+import { formatRefreshError, isTransientRefreshError, pollThrottleMs } from "./remote-refresh-err.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "git-diff";
@@ -241,7 +241,7 @@ export default class GitDiff extends View {
     if (this.away) { this.away = false; this.stale = true; }
     // A reading that took long is not started again at once: in a big repository an agent at
     // work changes files all the time, and the readings would run back to back.
-    if (Date.now() - (this.listedAt ?? 0) < (this.cost ?? 0) * 4) return;
+    if (Date.now() - (this.listedAt ?? 0) < pollThrottleMs(this.cost)) return;
     if (this.stale || (this.req.on && Date.now() - (this.listedAt ?? 0) > THERE_EVERY)) { this.stale = false; this.lists(cx, { background: true }); }
   }
 

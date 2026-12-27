@@ -1148,6 +1148,11 @@ for (const v of checkRemoteRefreshErrorHandling(REPO_ROOT)) {
   fail(v.file, v.line, v.rule, v.msg);
 }
 
+// LINT-POLL-BACKOFF-1: Background poll throttling must cap backoff via pollThrottleMs() from ./remote-refresh-err.js
+for (const v of checkPollThrottleBackoff(REPO_ROOT)) {
+  fail(v.file, v.line, v.rule, v.msg);
+}
+
   return { violations: [...violations], modCount: mods.length };
 }
 
@@ -1378,6 +1383,47 @@ export function checkRemoteRefreshErrorHandling(repoRoot = REPO_ROOT) {
           msg: 'Route file-explorer remote refresh errors through formatRefreshError(e, on) from "./remote-refresh-err.js", never raw String(e?.message ?? e)',
         });
       }
+    }
+  }
+  return found;
+}
+
+export function checkPollThrottleBackoff(repoRoot = REPO_ROOT) {
+  const found = [];
+  const modsDir = path.join(repoRoot, "overlay", "mods");
+  if (!fs.existsSync(modsDir)) return found;
+  for (const mod of fs.readdirSync(modsDir).sort()) {
+    const dir = path.join(modsDir, mod);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".js")).sort()) {
+      if (file === "remote-refresh-err.js") continue;
+      const rel = `overlay/mods/${mod}/${file}`;
+      const src = fs.readFileSync(path.join(dir, file), "utf8");
+      const codeNoLineComments = src.replace(/^\s*\/\/.*$/gm, (s) => " ".repeat(s.length));
+      for (const m of codeNoLineComments.matchAll(/(?:\(\s*this\.cost\s*\?\?\s*0\s*\)|this\.cost)\s*\*\s*\d+/g)) {
+        const lineStart = codeNoLineComments.lastIndexOf("\n", m.index) + 1;
+        const lineText = codeNoLineComments.slice(lineStart, codeNoLineComments.indexOf("\n", m.index) >>> 0);
+        if (/\bMath\.min\s*\(/.test(lineText) || /\bpollThrottleMs\s*\(/.test(lineText)) continue;
+        found.push({
+          file: rel,
+          line: lineAt(src, m.index),
+          rule: "LINT-POLL-BACKOFF-1",
+          msg: 'Uncapped cost-multiplier poll throttle stalls recovery for 120s after a 30s remote timeout; use pollThrottleMs(this.cost) from "./remote-refresh-err.js"',
+        });
+      }
+    }
+  }
+  for (const rel of ["overlay/mods/git-panel/main.js", "overlay/mods/git-diff/main.js"]) {
+    const full = path.join(repoRoot, rel);
+    if (!fs.existsSync(full)) continue;
+    const src = fs.readFileSync(full, "utf8");
+    if (!src.includes("pollThrottleMs(")) {
+      found.push({
+        file: rel,
+        line: 1,
+        rule: "LINT-POLL-BACKOFF-1",
+        msg: 'Background poll throttling must import and call pollThrottleMs(this.cost) from "./remote-refresh-err.js"',
+      });
     }
   }
   return found;
