@@ -36,7 +36,7 @@ import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
 import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
 import { detectSessionAgent } from "./models.js";
 import { resolveDefaultWriter } from "./writer.js";
-import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, hostTint, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveLogicalWidth, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk, shouldNotifySizeChange } from "./git-state.js";
+import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, hostTint, deserializeRepoSnapFromDisk, formatRefreshError, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, isTransientRefreshError, resolveDiffSource, resolveEmptyRepoLabel, resolveLogicalWidth, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk, shouldNotifySizeChange } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek, extractSampledTips, readShallowSig, runPinnedGitLog } from "./remote-batch.js";
@@ -481,6 +481,7 @@ export default class GitPanel extends View {
     this.treeFolded = new Set(); this.workFolded = new Set();
     this.job = null;
     this.error = null; this.note = null; this.busy = null; this.stale = true; this.last = 0;
+    this.refreshFailures = 0;
     this.refreshNote = null; // ↻ spoke of the repository that was shown
     this.turn = (this.turn ?? 0) + 1;
     this.hub = null; this.hubAt = 0; this.hubRoot = null;
@@ -518,7 +519,7 @@ export default class GitPanel extends View {
     // work changes files all the time, and the reads would run back to back.
     // Context switch (Space / repo changed) ALWAYS bypasses the previous repo's cost throttle!
     if (this.key() !== this.context) { this.refresh(cx); return; }
-    if (now - this.last < this.cost * 4) return;
+    if (now - this.last < Math.min(this.cost * 4, 30000)) return;
     if (this.stale || now - this.last > (this.on ? THERE_EVERY : HERE_EVERY)) this.refresh(cx);
     this.peek(now, cx);
     if (this.root && now - this.hubAt > (!this.hub?.repo ? HUB_AGAIN : this.hub.running ? HUB_RUNNING : HUB_EVERY)) this.readHub(cx);
@@ -599,7 +600,7 @@ export default class GitPanel extends View {
         } catch {}
       }
       try { await this.read(cwd, on, context, reqId, cx); }
-      catch (e) { if (this.key() === context && this.reqSeq === reqId) this.error = String(e?.message ?? e); }
+      catch (e) { if (this.key() === context && this.reqSeq === reqId) this.error = formatRefreshError(e, on); }
       if (this.reqSeq !== reqId) return;
       this.loading = false; this.cost = Date.now() - this.last;
       // A ↻ that came during this read reads again now, not at a throttled tick.
@@ -608,6 +609,14 @@ export default class GitPanel extends View {
       cx.notify();
       if (this.key() === context) this.watch(cx);
     });
+  }
+
+  noteRefreshError(err, on) {
+    const manual = this.refreshNote?.state === "running";
+    const transient = isTransientRefreshError(err);
+    this.refreshFailures = (this.refreshFailures ?? 0) + 1;
+    if (!manual && transient && this.refreshFailures < 2) return;
+    this.note = { error: formatRefreshError(err, on), at: Date.now(), source: "refresh" };
   }
 
   async read(cwd, on, context, reqId, cx) {
@@ -660,7 +669,7 @@ export default class GitPanel extends View {
         } else if (snap.reason === "subcmd_error") {
           // Confirmed permission/IO/subcommand error: never fall through to unchecked fallback or report "Not a git repository".
           if (this.root) {
-            this.note = { error: snap.error || "git snapshot failed", at: Date.now() };
+            this.noteRefreshError(snap.error || "git snapshot failed", on);
             return;
           }
           const err = new Error(snap.error || "git snapshot failed");
@@ -674,7 +683,7 @@ export default class GitPanel extends View {
         if (stale()) return;
         if (err?.confirmedSubcmdError) throw err;
         if (this.root) {
-          this.note = { error: String(err?.message ?? err), at: Date.now() };
+          this.noteRefreshError(err, on);
           return;
         }
         usedRemoteBatch = false;
@@ -706,7 +715,7 @@ export default class GitPanel extends View {
       if (stale()) return;
       if (refs.code !== 0 || stashes.code !== 0 || remotes.code !== 0 || worktreesRes.code !== 0) {
         if (this.root) {
-          this.note = { error: "git metadata read failed", at: Date.now() };
+          this.noteRefreshError("git metadata read failed", on);
           return;
         }
         throw new Error(refs.stderr?.trim() || stashes.stderr?.trim() || remotes.stderr?.trim() || worktreesRes.stderr?.trim() || "git metadata read failed");
@@ -758,6 +767,8 @@ export default class GitPanel extends View {
       this.sel = null;
     }
     this.root = at.root; this.on = on; this.common = at.common; this.state = at.state; this.error = null;
+    this.refreshFailures = 0;
+    if (this.note?.source === "refresh") this.note = null;
     this.showDraft(JSON.stringify([on ?? null, at.root]));
     this.status = st;
     this.partialStatus = false;
