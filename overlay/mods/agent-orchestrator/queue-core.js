@@ -3,6 +3,7 @@
 // Zero Herdr/GPUI dependencies — 100% testable under Node.
 
 import { isAgentTerminal } from "./compact-core.js";
+import { isRestartLockActive, isRestartLockEntryActive } from "./restart-lock.js";
 
 export const DEFAULT_SETTLE_MS = 800;
 export const DEFAULT_RESTART_HOLD_TTL_MS = 120000;
@@ -115,14 +116,11 @@ function ensureEntry(store, addr) {
 }
 
 export function isLockActive(lock, now = Date.now()) {
-  if (!lock || typeof lock !== "object" || !lock.token) return false;
-  const exp = Number(lock.expiresAt);
-  return Number.isFinite(exp) ? exp > now : true;
+  return isRestartLockEntryActive(lock, now);
 }
 
 export function hasActiveRestartLock(locksMap, addr, now = Date.now()) {
-  if (!addr || !locksMap || typeof locksMap !== "object") return false;
-  return isLockActive(locksMap[addr], now);
+  return isRestartLockActive(locksMap, addr, now);
 }
 
 /** Says why the queue stands still, when a restart began and never said how it ended. True when that is new. */

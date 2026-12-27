@@ -10,6 +10,7 @@ import {
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { draftState } from "./agent-draft.js";
+import { setRestartLockMirror } from "./restart-lock.js";
 import { runRemotePython } from "./remote-exec.js";
 import { fileExists, findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
@@ -1575,13 +1576,8 @@ export default class SessionManager extends View {
     cx.spawn(async (cx) => {
       const token = `ren-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
       const timings = { verifyPollMs: 150, settleVerifyMs: 350 };
-      const finish = (entry) => {
-        const cur = shared("session-manager.restarting");
-        if (cur && typeof cur === "object" && !Array.isArray(cur) && cur[address]?.token === token) {
-          const next = { ...cur };
-          delete next[address];
-          setShared("session-manager.restarting", next);
-        }
+      const finish = () => {
+        setRestartLockMirror(shared, setShared, address, null, { matchToken: token });
       };
       try {
         const unsent = await draftState(hc, address, (ms) => cx.sleep(ms));
@@ -1594,11 +1590,7 @@ export default class SessionManager extends View {
           });
           return;
         }
-        const cur = shared("session-manager.restarting");
-        setShared("session-manager.restarting", {
-          ...(cur && typeof cur === "object" && !Array.isArray(cur) ? cur : {}),
-          [address]: { token, mode: "resume", startedAt: Date.now(), expiresAt: Date.now() + 120000 },
-        });
+        setRestartLockMirror(shared, setShared, address, { token, mode: "resume", startedAt: Date.now(), expiresAt: Date.now() + 120000 });
         const payload = {
           address,
           token,

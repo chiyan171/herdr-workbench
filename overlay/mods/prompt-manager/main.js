@@ -20,6 +20,7 @@ import { formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } fr
 import { findNodeBin } from "./platform-runtime.js";
 import { findToolBin } from "./tool-bin.js";
 import { scrollLane } from "./scroll-lane.js";
+import { isRestartLockActive, SH_RESTARTING } from "./restart-lock.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CACHE_KEY = "__herdrPromptManagerCache";
@@ -739,8 +740,7 @@ export default class PromptManager extends View {
       notify({ title: "已复制到剪贴板", body: "当前 Space 未找到活跃终端，已复制到剪贴板。", level: "info", timeout: 2400 });
       return;
     }
-    const restartLock = shared("session-manager.restarting")?.[target.terminal];
-    if (restartLock?.token && (!Number.isFinite(Number(restartLock.expiresAt)) || Number(restartLock.expiresAt) > Date.now())) {
+    if (isRestartLockActive(shared(SH_RESTARTING), target.terminal)) {
       notify({ title: "已复制到剪贴板", body: "目标终端正在重启会话，未向输入框粘贴，重启完成后可直接粘贴。", level: "warning", timeout: 2800 });
       return;
     }

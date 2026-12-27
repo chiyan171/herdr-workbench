@@ -27,13 +27,13 @@ import { findToolBin } from "./tool-bin.js";
 import { normSlash } from "./paths.js";
 import { openExternalTarget } from "./open-external.js";
 import {
-  buildRestartMenuItems, CONFIRM_TTL_MS, createArmedConfirm, isRestartLockActive, matchesArmedConfirm, REMOTE_CONFIRM_TTL_MS, resolveRestartButtonPresentation,
+  buildRestartMenuItems, CONFIRM_TTL_MS, createArmedConfirm, matchesArmedConfirm, REMOTE_CONFIRM_TTL_MS, resolveRestartButtonPresentation,
 } from "./restart-ui.js";
+import { isRestartLockActive, setRestartLockMirror, SH_RESTARTING } from "./restart-lock.js";
 import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
 import { extractSessionIdFromArgv, resolveLiveSessionId } from "./session-ref.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
-const SH_RESTARTING = "session-manager.restarting";
 const SH_SESSION_DAEMON = "session-manager.daemon";
 const SHELL_KINDS_BY_BIN = {
   zsh: "posix", bash: "posix", sh: "posix", dash: "posix", ash: "posix", ksh: "posix", mksh: "posix", tcsh: "posix", csh: "posix",
@@ -343,16 +343,7 @@ export default class Pane extends View {
   }
 
   _setRestartLockMirror(addr, entry) {
-    const cur = shared(SH_RESTARTING);
-    const now = Date.now();
-    const next = {};
-    if (cur && typeof cur === "object" && !Array.isArray(cur)) {
-      for (const [k, v] of Object.entries(cur)) {
-        if (k !== addr && isRestartLockActive(cur, k, now)) next[k] = v;
-      }
-    }
-    if (entry) next[addr] = entry;
-    setShared(SH_RESTARTING, next);
+    setRestartLockMirror(shared, setShared, addr, entry);
   }
 
   _sendQueueOp(op) {

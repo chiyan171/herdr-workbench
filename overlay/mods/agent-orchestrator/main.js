@@ -45,6 +45,7 @@ import { SH_WORKTREES, STEPS, WorktreeRuns, herdr, isWholeWorktreeStore, parseWo
 import { openTurns, TurnWatch } from "./turn-watch.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
+import { SH_RESTARTING } from "./restart-lock.js";
 
 const MOD = "agent-orchestrator";
 const SH_OPEN = `${MOD}.open`;
@@ -53,7 +54,6 @@ const SH_QCOUNTS = `${MOD}.queue-counts`;
 const SH_QSTATE = `${MOD}.queues-state`;
 const SH_QOP = `${MOD}.queue-op`;
 const SH_RESTART_ACK = `${MOD}.restart-ack`;
-const SH_RESTARTING = "session-manager.restarting";
 const SH_FILES = `${MOD}.files`; // what is wrong with profiles.json and queues.json, for the dialogs
 const SH_DGEN = `${MOD}.dialog-gen`;
 const SH_DRAFTS = `${MOD}.drafts`; // Launch Profile forms that were closed unsaved (leave-guard.js)

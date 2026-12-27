@@ -1,15 +1,9 @@
 // Pure UI state helper for pane-names in-place session restart (zero cross-mod imports).
 // Manages process-bound 3-second inline confirmations, button tooltips/states, and right-click menu options.
+export { isRestartLockActive } from "./restart-lock.js";
 
 export const CONFIRM_TTL_MS = 3000;
 export const REMOTE_CONFIRM_TTL_MS = 6000;
-
-export function isRestartLockActive(locks, addr, now = Date.now()) {
-  const entry = locks?.[addr];
-  if (!entry?.token) return false;
-  const exp = Number(entry.expiresAt);
-  return !Number.isFinite(exp) || exp > now;
-}
 
 export function makeConfirmFingerprint(preflight) {
   if (!preflight) return "";

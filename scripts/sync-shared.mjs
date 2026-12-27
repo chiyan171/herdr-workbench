@@ -17,6 +17,7 @@ const SHARED = {
   "scroll-lane.js": "spaces-sidebar",
   "agent-state.js": "session-manager",
   "agent-draft.js": "session-manager",
+  "restart-lock.js": "session-manager",
   "link-router.js": "file-editor",
   "link-target.js": "file-editor",
   "link-scan.js": "file-editor",

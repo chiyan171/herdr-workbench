@@ -24,6 +24,7 @@ import { base, tidyTitle } from "./row-label.js";
 import { MACHINE_META_KEY, classifySharedDefaultRisk, isSharedDefaultSession, normalizeMachineMetaMap } from "./machine-meta.js";
 import { MUTED_AGENTS_KEY, isAgentMuted, normalizeMutedStore, toggleMutedMachine } from "./muted-agents.js";
 import { canonMutedStore, clearMutedAll, filterMutedAgents, toggleMutedAgent } from "./muted-edit.js";
+import { activeRestartAddresses, SH_RESTARTING } from "./restart-lock.js";
 
 const MOD = "mark-agents-unread";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -559,12 +560,7 @@ export default class Agents extends View {
     const asked = pins.pending();
     // agents() may still include a previous foreground process after its shell returns.
     const all = terminals();
-    const restartingMap = shared("session-manager.restarting") ?? {};
-    const activeRestarts = new Set(
-      Object.entries(restartingMap)
-        .filter(([, meta]) => meta && Number(meta.expiresAt || 0) > now)
-        .map(([addr]) => addr),
-    );
+    const activeRestarts = activeRestartAddresses(shared(SH_RESTARTING), now);
     if (activeRestarts.size > 0) {
       this._suppressScrollUntil = Math.max(this._suppressScrollUntil, now + 2500);
     }

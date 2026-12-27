@@ -1123,7 +1123,44 @@ for (const v of runDesignAudit({ repoRoot: REPO_ROOT })) {
   fail(v.file, v.line, v.rule, v.msg);
 }
 
+// LINT-RESTART-LOCK-1: Every mod must read/write `session-manager.restarting` through `./restart-lock.js`
+for (const v of checkRestartLockUsage(REPO_ROOT)) {
+  fail(v.file, v.line, v.rule, v.msg);
+}
+
   return { violations: [...violations], modCount: mods.length };
+}
+
+export function checkRestartLockUsage(repoRoot = REPO_ROOT) {
+  const found = [];
+  const modsDir = path.join(repoRoot, "overlay", "mods");
+  if (!fs.existsSync(modsDir)) return found;
+  for (const mod of fs.readdirSync(modsDir).sort()) {
+    const dir = path.join(modsDir, mod);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const file of fs.readdirSync(dir).filter((f) => /\.m?js$/.test(f)).sort()) {
+      if (file === "restart-lock.js") continue;
+      const rel = `overlay/mods/${mod}/${file}`;
+      const src = fs.readFileSync(path.join(dir, file), "utf8");
+      for (const m of src.matchAll(/["'`]session-manager\.restarting["'`]/g)) {
+        found.push({
+          file: rel,
+          line: lineAt(src, m.index),
+          rule: "LINT-RESTART-LOCK-1",
+          msg: 'Direct "session-manager.restarting" key access bypasses TTL expiry/pruning; import SH_RESTARTING, isRestartLockActive, activeRestartAddresses, or setRestartLockMirror from "./restart-lock.js"',
+        });
+      }
+      for (const m of src.matchAll(/\bshared\s*\(\s*SH_RESTARTING\s*\)\s*(?:\?\.)?\[/g)) {
+        found.push({
+          file: rel,
+          line: lineAt(src, m.index),
+          rule: "LINT-RESTART-LOCK-1",
+          msg: 'Direct indexing of shared(SH_RESTARTING) skips expiresAt check; use isRestartLockActive(shared(SH_RESTARTING), addr) from "./restart-lock.js"',
+        });
+      }
+    }
+  }
+  return found;
 }
 
 // LINT-ASSET-1 pure checker: verifies every static & template asset reference under overlay/mods/<overlayMod>/ exists in git
