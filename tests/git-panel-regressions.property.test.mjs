@@ -80,7 +80,7 @@ const head = "const W = globalThis.__gitPanel, no = () => null;";
 const kit = `${head}
   export class View { spawn(fn) { W.cx.spawn(fn); } }
   export const div = W.el, svg = W.el, image = W.el, v_flex = W.el, h_flex = W.el, v_virtual_list = (id, n, _h, key, rows) => { const el = W.el().id(id).children(rows({ start: 0, end: Math.min(n, 40) })); el.node.keys = () => Array.from({ length: n }, (_, i) => key(i)); return el; };
-  const wrap = { new: W.el, markdown: W.el }, handle = { new: () => ({ scroll_to_item() {}, release() {} }) };
+  const wrap = { new: W.el, markdown: W.el }, handle = { new: () => ({ scroll_to_item() {}, content_size: () => ({ width: 0, height: 0 }), viewport_size: () => ({ width: 0, height: 0 }), offset: () => ({ x: 0, y: 0 }), release() {} }) };
   export const PathBuilder = { stroke: W.el, fill: W.el }, Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, Scrollbar = { vertical: W.el, horizontal: W.el };
   export const VirtualListScrollHandle = handle, ScrollHandle = handle, InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
 const herdr = `${head}
@@ -1177,5 +1177,104 @@ test("PRA6: a pull request goes to an agent of its repository or to nobody, the 
       assert.equal(W.notes[0].level === "error", !w.sent.length, `${said}: ${JSON.stringify(W.notes)}`);
       if (w.sent.length) assert.match(W.notes[0].body, new RegExp(`Agent ${to} · Space ${to}`), said);
     } finally { W.exec = inner; w.done(); }
+  }
+});
+
+test("GIT-27: single background remote timeout stays quiet, repeated timeout shows readable notice, recovery clears refresh notice without wiping user action errors", async () => {
+  const r = repo();
+  app({ root: r.root, on: "ssh-box" });
+  const view = await open(tabProps());
+  assert.equal(view.p.root, r.root);
+  assert.equal(view.p.note, null);
+
+  const inner = W.exec;
+  const timeoutErr = () => new Error("`herdr.exec`: sh took longer than 30 s on ssh-box and was stopped");
+  let failSnap = true;
+  let snapCalls = 0;
+  W.exec = async (cmd, args, opts) => {
+    if (cmd === "sh" && args?.[2] === "git-snap") {
+      snapCalls++;
+      if (failSnap) throw timeoutErr();
+    }
+    return inner(cmd, args, opts);
+  };
+  try {
+    // 1st transient background timeout: suppress modal error banner
+    view.p.stale = true;
+    view.p.last = 0;
+    view.p.tick(cx);
+    await settle();
+    assert.equal(snapCalls, 1);
+    assert.equal(view.p.note, null, "1st background transient timeout must not pop up a persistent error banner");
+
+    // Simulate a 30 s timeout cost: backoff must be capped so tick() retries within 31 s instead of waiting 120 s
+    view.p.cost = 30000;
+    view.p.last = Date.now() - 31000;
+    view.p.stale = true;
+    view.p.tick(cx);
+    await settle();
+    assert.equal(snapCalls, 2, "capped backoff should allow retry after 31 s even after a 30 s timeout");
+    assert.ok(view.p.note?.error, "2nd consecutive background timeout should surface a notice");
+    assert.match(view.p.note.error, /ssh-box/, "notice should identify the remote machine");
+    assert.match(view.p.note.error, /超时/, "notice should be human-readable Chinese");
+    assert.doesNotMatch(view.p.note.error, /`herdr\.exec`/, "notice must not leak raw herdr.exec English text");
+
+    // Recovery: next successful read automatically clears the refresh error notice
+    failSnap = false;
+    view.p.stale = true;
+    view.p.last = 0;
+    view.p.tick(cx);
+    await settle();
+    assert.equal(snapCalls, 3);
+    assert.equal(view.p.note, null, "successful refresh must clear stale refresh error notice");
+
+    // User-action error note (not from refresh) must NOT be cleared by background refresh success
+    view.p.note = { error: "Push rejected: non-fast-forward", at: Date.now() };
+    view.p.stale = true;
+    view.p.last = 0;
+    view.p.tick(cx);
+    await settle();
+    assert.equal(view.p.note?.error, "Push rejected: non-fast-forward", "background refresh must keep non-refresh action errors");
+  } finally {
+    W.exec = inner;
+  }
+});
+
+test("GIT-28: manual refresh surfaces even a 1st transient timeout immediately in readable form and clears it once refresh succeeds", async () => {
+  const r = repo();
+  app({ root: r.root, on: "ssh-box" });
+  const view = await open(tabProps());
+  assert.equal(view.p.root, r.root);
+
+  const inner = W.exec, origSleep = cx.sleep;
+  const sleepers = [];
+  cx.sleep = (ms) => (ms >= 1000 ? new Promise((resolve) => { sleepers.push(resolve); }) : origSleep(ms));
+  let failSnap = true;
+  W.exec = async (cmd, args, opts) => {
+    if (cmd === "sh" && args?.[2] === "git-snap" && failSnap) {
+      throw new Error("`herdr.exec`: sh took longer than 30 s on ssh-box and was stopped");
+    }
+    return inner(cmd, args, opts);
+  };
+  try {
+    view.p.manualRefresh(cx);
+    await settle();
+    assert.equal(view.p.refreshNote?.state, "error", "manual ↻ must report error immediately on 1st failure");
+    assert.ok(view.p.note?.error, "manual ↻ failure should show a note");
+    assert.match(view.p.note.error, /ssh-box/);
+    assert.match(view.p.note.error, /超时/);
+    assert.doesNotMatch(view.p.note.error, /`herdr\.exec`/);
+
+    // Next successful refresh clears the refresh note
+    failSnap = false;
+    view.p.stale = true;
+    view.p.last = 0;
+    view.p.tick(cx);
+    await settle();
+    assert.equal(view.p.note, null, "subsequent recovery must clear manual refresh error notice");
+  } finally {
+    W.exec = inner;
+    cx.sleep = origSleep;
+    for (const wake of sleepers) wake();
   }
 });
