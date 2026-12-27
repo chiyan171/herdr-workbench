@@ -90,7 +90,7 @@ export class CreateForm {
 
   // ---- the branch, and where it goes
 
-  async git(ctx, args) { return exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on }); }
+  async git(ctx, args) { return exec("git", [...READ, ...args], { cwd: ctx.root, on: ctx.on, timeout: 30000 }); }
 
   // Reads all of it again: { sha, remote, spec, remotes, to, base, branch, people, existing, push: null | { fresh, count }, … }.
   async read(ctx, scope) {

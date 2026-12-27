@@ -44,7 +44,7 @@ export async function probe(cwd, on) {
     // Relative to the folder asked in, which Git only says when it is `dir`.
     return { root, dir, common: /^(?:\/|[a-zA-Z]:\/)/.test(common) ? common : dir, state };
   }
-  const r = await exec("sh", ["-c", PROBE, "git-probe", cwd], { on });
+  const r = await exec("sh", ["-c", PROBE, "git-probe", cwd], { on, timeout: 15000 });
   if (r.code !== 0) {
     const message = r.stderr.trim();
     if (r.code === 3 && (

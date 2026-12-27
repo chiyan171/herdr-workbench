@@ -182,7 +182,7 @@ export default class MachineAddIsolated extends View {
   async checkMac(target) {
     const m = this.added.find((x) => x.target === target || x.name === target);
     if (!m) return;
-    const r = await exec("sh", ["-c", 'uname; command -v herdr-core || echo "$HOME/.local/bin/herdr-core"'], { on: m.name }).catch(() => null);
+    const r = await exec("sh", ["-c", 'uname; command -v herdr-core || echo "$HOME/.local/bin/herdr-core"'], { on: m.name, timeout: 15000 }).catch(() => null);
     const [os, core] = (r?.stdout ?? "").trim().split("\n");
     if (os === "Darwin") this.macs[target] = { name: m.name, core: core ?? "~/.local/bin/herdr-core" };
   }
@@ -242,7 +242,7 @@ export default class MachineAddIsolated extends View {
               .cursor_pointer()
               .hover((s) => s.opacity(0.88))
               .on_click((_e, cx) => {
-                exec("open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"], { on: mac.name }).catch(() => null);
+                exec("open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"], { on: mac.name, timeout: 10000 }).catch(() => null);
                 this.opened[target] = true;
                 cx.notify();
               })

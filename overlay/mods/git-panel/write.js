@@ -55,7 +55,7 @@ export async function gather({ root, on, staged, head, fresh, read }) {
       if (batched && !batched.error) return batched;
     } catch {}
   }
-  const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+  const git = (args) => exec("git", [...READ, ...args], { cwd: root, on, timeout: 30000 });
   const range = staged ? ["--cached"] : head ? ["HEAD"] : [];
   const plain = ["--no-ext-diff", "--no-textconv", "--no-color"];
   const [stat, diff, log] = await Promise.all([
@@ -87,7 +87,7 @@ export async function gather({ root, on, staged, head, fresh, read }) {
 // The same for a pull request: the commits of `head` that `base` does not have. What is not committed is not in it, and of
 // a file such as .env only the name: a commit made elsewhere was perhaps never shown to a program of this panel.
 export async function gatherPr({ root, on, base, head }) {
-  const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+  const git = (args) => exec("git", [...READ, ...args], { cwd: root, on, timeout: 30000 });
   const plain = ["--no-ext-diff", "--no-textconv", "--no-color"];
   const [stat, diff, log] = await Promise.all([
     git(["diff", ...plain, "--stat=100,80", `${base}...${head}`]),

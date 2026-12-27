@@ -1153,6 +1153,11 @@ for (const v of checkPollThrottleBackoff(REPO_ROOT)) {
   fail(v.file, v.line, v.rule, v.msg);
 }
 
+// LINT-REMOTE-EXEC-TIMEOUT-1: Remote QuickJS exec(..., { on }) calls must pass an explicit timeout
+for (const v of checkRemoteExecTimeouts(REPO_ROOT)) {
+  fail(v.file, v.line, v.rule, v.msg);
+}
+
   return { violations: [...violations], modCount: mods.length };
 }
 
@@ -1424,6 +1429,65 @@ export function checkPollThrottleBackoff(repoRoot = REPO_ROOT) {
         rule: "LINT-POLL-BACKOFF-1",
         msg: 'Background poll throttling must import and call pollThrottleMs(this.cost) from "./remote-refresh-err.js"',
       });
+    }
+  }
+  return found;
+}
+
+function splitCallArgs(src, openIdx) {
+  const args = [];
+  let depth = 0, inStr = null, esc = false, start = openIdx + 1;
+  for (let i = openIdx + 1; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === "\\") { esc = true; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") { while (i < src.length && src[i] !== "\n") i++; continue; }
+    if (ch === "/" && src[i + 1] === "*") { i += 2; while (i + 1 < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++; i++; continue; }
+    if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth === 0 && ch === ")") { args.push(src.slice(start, i).trim()); return { args, end: i }; }
+      depth--;
+    } else if (ch === "," && depth === 0) {
+      args.push(src.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  return { args, end: src.length };
+}
+
+export function checkRemoteExecTimeouts(repoRoot = REPO_ROOT) {
+  const found = [];
+  const modsDir = path.join(repoRoot, "overlay", "mods");
+  if (!fs.existsSync(modsDir)) return found;
+  for (const mod of fs.readdirSync(modsDir).sort()) {
+    const dir = path.join(modsDir, mod);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".js")).sort()) {
+      if (mod === "browser-annotator" && file === "annotator-overlay.js") continue;
+      const rel = `overlay/mods/${mod}/${file}`;
+      const src = fs.readFileSync(path.join(dir, file), "utf8");
+      const clean = src.replace(/^\s*\/\/.*$/gm, (s) => " ".repeat(s.length));
+      for (const m of clean.matchAll(/(?<![.\w$])(?:exec|execFn)\s*\(/g)) {
+        const prefix = clean.slice(Math.max(0, m.index - 16), m.index);
+        if (/\bfunction\s+$/.test(prefix)) continue;
+        const openIdx = m.index + m[0].length - 1;
+        const { args } = splitCallArgs(clean, openIdx);
+        const opts = args[2] || "";
+        if (!opts.startsWith("{")) continue;
+        if (/[{,\s]on\s*[:,}]/.test(opts) && !/[{,\s]timeout\s*[:,}]/.test(opts)) {
+          found.push({
+            file: rel,
+            line: lineAt(src, m.index),
+            rule: "LINT-REMOTE-EXEC-TIMEOUT-1",
+            msg: "Remote exec(..., { on }) omits explicit timeout and silently inherits Herdr's 30s default; pass an explicit timeout (e.g. timeout: 15000, 30000, or 60000)",
+          });
+        }
+      }
     }
   }
   return found;

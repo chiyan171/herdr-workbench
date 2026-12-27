@@ -196,7 +196,7 @@ export default class GitDiff extends View {
 
   // The same for the request `req`, which may no longer be the one shown when it answers.
   gitOf(req, args, options) {
-    return exec("git", [...storeArgs(req), ...READ, ...args], { cwd: req.root, on: req.on, ...options });
+    return exec("git", [...storeArgs(req), ...READ, ...args], { cwd: req.root, on: req.on, timeout: 30000, ...options });
   }
 
   // A request from the Git panel, or the one kept from last time.
@@ -733,7 +733,7 @@ printf '\\n%s:END\\n' "$B"`;
           if (blob.code !== 0) throw new Error("Could not read the unchanged lines from Git.");
           lines = blob.stdout.split("\n").slice(first - 1, last).map((l) => l.slice(0, 8004));
         } else {
-          const result = await exec("sh", ["-c", READ_CONTEXT, "git-diff-context", doc.oldBlob, String(first), String(last), req.source.turn?.store ?? ""], { cwd: req.root, on: req.on });
+          const result = await exec("sh", ["-c", READ_CONTEXT, "git-diff-context", doc.oldBlob, String(first), String(last), req.source.turn?.store ?? ""], { cwd: req.root, on: req.on, timeout: 20000 });
           lines = result.stdout.replace(/\n$/, "").split("\n");
           if (result.code !== 0) throw new Error("Could not read the unchanged lines from Git.");
         }
@@ -775,7 +775,7 @@ printf '\\n%s:END\\n' "$B"`;
           const script = 'const { spawnSync } = require("child_process"); const r = spawnSync("git", ["-c", "apply.ignoreWhitespace=no", "apply", "--cached", "--whitespace=nowarn", ...process.argv.slice(2), "-"], { input: process.argv[1], encoding: "utf8", timeout: 10000, windowsHide: true }); if (r.stdout) process.stdout.write(r.stdout); if (r.stderr) process.stderr.write(r.stderr); process.exit(r.status ?? 1);';
           result = await exec(node, ["-e", script, patch, ...(staged ? ["--reverse"] : [])], { cwd: req.root, timeout: 12000 });
         } else {
-          result = await exec("sh", ["-c", APPLY, "git-diff-apply", patch, ...(staged ? ["--reverse"] : [])], { cwd: req.root, on: req.on });
+          result = await exec("sh", ["-c", APPLY, "git-diff-apply", patch, ...(staged ? ["--reverse"] : [])], { cwd: req.root, on: req.on, timeout: 30000 });
         }
         if (result.code !== 0) throw new Error(result.stderr.trim() || "Git could not apply the hunk to the index.");
         setShared(INDEX_CHANGED, { root: req.root, on: req.on, at: Date.now() });

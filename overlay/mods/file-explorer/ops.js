@@ -271,7 +271,7 @@ export async function perform(r) {
       const recase = r.from !== r.to && r.from.toLowerCase() === r.to.toLowerCase() && parent(r.from) === parent(r.to);
       const done = localWin
         ? await runWinFs(["move", abs(r.from), abs(r.to), recase ? "case" : "move"])
-        : await exec("sh", ["-c", MOVE, "file-explorer", abs(r.from), abs(r.to), recase ? "case" : "move"], { on: r.on });
+        : await exec("sh", ["-c", MOVE, "file-explorer", abs(r.from), abs(r.to), recase ? "case" : "move"], { on: r.on, timeout: 60000 });
       if (done.code === 17) return taken(r.to);
       if (done.code === 18) return { error: `“${base(r.from)}” is no longer there` };
       return done.code === 0 ? {} : { error: done.stderr.trim() || "It could not be moved" };
@@ -295,7 +295,7 @@ export async function perform(r) {
     if (r.op === "make") {
       const done = localWin
         ? await runWinFs(["make", abs(r.to), parent(abs(r.to)), r.dir ? "dir" : "file"])
-        : await exec("sh", ["-c", MAKE, "file-explorer", abs(r.to), parent(abs(r.to)), r.dir ? "dir" : "file"], { on: r.on });
+        : await exec("sh", ["-c", MAKE, "file-explorer", abs(r.to), parent(abs(r.to)), r.dir ? "dir" : "file"], { on: r.on, timeout: 30000 });
       if (done.code === 17) return taken(r.to);
       if (done.code === 20) return { error: "The folder it was going to is no longer there" };
       return done.code === 0 ? {} : { error: done.stderr.trim() || "It could not be created" };
@@ -342,7 +342,7 @@ export async function perform(r) {
     if (r.op === "restore") {
       const done = localWin
         ? await runWinFs(["restore", r.trashed, abs(r.to)])
-        : await exec("sh", ["-c", MOVE, "file-explorer", r.trashed, abs(r.to), "move"], { on: r.on });
+        : await exec("sh", ["-c", MOVE, "file-explorer", r.trashed, abs(r.to), "move"], { on: r.on, timeout: 60000 });
       if (done.code === 17) return taken(r.to);
       if (done.code === 18) return { error: `“${base(r.to)}” is no longer in the Trash` };
       return done.code === 0 ? {} : { error: done.stderr.trim() || "It could not be put back" };

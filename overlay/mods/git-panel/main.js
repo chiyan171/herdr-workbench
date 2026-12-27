@@ -705,7 +705,7 @@ export default class GitPanel extends View {
       const was = this.context; this.reset(); this.context = was; this.stale = false; this.last = Date.now(); this.error = "Not a git repository"; return;
     }
     this.survey(cwd, on, folder);
-    const ask = (args) => exec("git", [...git.READ, ...args], { cwd: at.root, on });
+    const ask = (args) => exec("git", [...git.READ, ...args], { cwd: at.root, on, timeout: 30000 });
     const rootChanged = at.root !== this.root;
     if (!usedRemoteBatch) {
       [status, refs, stashes, remotes, worktreesRes, snapShallowSig] = await Promise.all([
@@ -984,7 +984,7 @@ export default class GitPanel extends View {
     const root = this.root, on = this.on, entry = { loading: true };
     this.details.set(key, entry);
     if (this.details.size > 60) this.details.delete(this.details.keys().next().value);
-    const ask = (args) => exec("git", [...git.READ, ...args], { cwd: root, on });
+    const ask = (args) => exec("git", [...git.READ, ...args], { cwd: root, on, timeout: 30000 });
     this.spawn(async (cx) => {
       try {
         const hitCommit = this.searchHits?.commits?.[this.searchHits?.index?.get(sha)];

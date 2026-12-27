@@ -217,7 +217,7 @@ async function directory(path, on) {
           @{ name=$_.Name; dir=$dir; gitMarker=($dir -and (Test-Path -LiteralPath (Join-Path $_.FullName '.git'))) }
         }) | ConvertTo-Json -Compress
       } '${path.replace(/['‘’‚‛]/g, "$&$&")}'`;
-    const r = await exec("powershell", ["-NoProfile", "-Command", script], { on });
+    const r = await exec("powershell", ["-NoProfile", "-Command", script], { on, timeout: 30000 });
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     let result = [];
     try { result = JSON.parse(r.stdout || "[]"); } catch { result = []; }
@@ -239,7 +239,7 @@ async function directory(path, on) {
     done
     test -d "$1"`;
   let r;
-  try { r = await exec("sh", ["-c", script, "files", path], { on }); }
+  try { r = await exec("sh", ["-c", script, "files", path], { on, timeout: 30000 }); }
   catch (e) {
     if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
     throw e;
@@ -253,7 +253,7 @@ async function directory(path, on) {
 async function gitRoot(cwd, on, atRoot = false) {
   const args = ["rev-parse", "--show-toplevel"];
   if (atRoot) args.push("--show-prefix");
-  const r = await exec("git", args, { cwd, on }).catch(() => null);
+  const r = await exec("git", args, { cwd, on, timeout: 15000 }).catch(() => null);
   if (r?.code !== 0) return null;
   // Check for an empty prefix: a directory with a stray .git can resolve to its parent repo.
   const end = atRoot ? /\r?\n\r?\n$/ : /\r?\n$/;
@@ -291,7 +291,7 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
         try {
           // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would see it.
           // An ignored folder is listed alone ("!! node_modules/"), not file by file.
-          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching"], { cwd: root, on });
+          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching"], { cwd: root, on, timeout: 30000 });
         } catch (error) {
           next.error = error;
         } finally {

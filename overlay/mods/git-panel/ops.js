@@ -118,7 +118,7 @@ export async function around(root, on) {
   for (let i = 0; i < 3; i++) {
     const up = pathParent(dir);
     if (!up || up === dir || tooWide(up)) break;
-    const r = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd: up, on }).catch(() => null);
+    const r = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd: up, on, timeout: 15000 }).catch(() => null);
     const top = r?.code === 0 ? normSlash(r.stdout.trim()).replace(/\/+$/, "") : "";
     if (!top || top === dir || out.includes(top)) break;
     out.unshift(top);
@@ -260,7 +260,7 @@ export async function remoteTip({ root, on, remote, branch }) {
 // Runs a request. Resolves with { error }, or with {} or { note } (something to say). An error
 // may have `confirm`: the question to ask (confirm.js) whose yes makes the request run.
 export async function perform(r) {
-  const at = { cwd: r.root, on: r.on };
+  const at = { cwd: r.root, on: r.on, timeout: 30000 };
   const git = (args) => exec("git", [...READ, ...args], at);
   // A path is that file and no other: without this git reads `*`, `[` and a first `:` in a
   // name as a pattern, and "x*" would be every file that starts with x.
