@@ -12,10 +12,13 @@
 //
 // Usage: node session-restart.mjs <lockFilePath> <action> <payloadFilePath>
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { boxText } from "./agent-draft.js";
 import {
   isConfirmedShell,
   isLiveBackAtShell,
@@ -43,6 +46,24 @@ import {
 } from "./restart-core.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+const execFileAsync = promisify(execFile);
+const TYPED_SCREEN_SCRIPT = fileURLToPath(new URL("./typed-screen.mjs", import.meta.url));
+
+async function readTypedScreen({ addr, hcBin, mockBinDir, env }) {
+  if (!fs.existsSync(TYPED_SCREEN_SCRIPT)) return null;
+  try {
+    const bin = resolveBin(hcBin, mockBinDir);
+    const { stdout } = await execFileAsync(process.execPath, [TYPED_SCREEN_SCRIPT, bin, addr], {
+      env,
+      encoding: "utf8",
+      timeout: addr.includes("/") ? 12000 : 5000,
+      windowsHide: true,
+    });
+    return String(stdout ?? "");
+  } catch {
+    return null;
+  }
+}
 
 function resolveBin(bin, mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "") {
   if (!mockBinDir) return bin;
@@ -235,7 +256,7 @@ export async function runPreflightAction({
   ]);
   const screenText = inlineScreen || readScreen;
   exactSessionId ||= claudePidSid;
-  const verdict = classifyRestartPreflight({
+  let verdict = classifyRestartPreflight({
     termInfo: info,
     machineConnected: payload.machineConnected !== false,
     isRestarting: false,
@@ -243,6 +264,19 @@ export async function runPreflightAction({
     exactSessionId,
     screenText,
   });
+  if (verdict.allowed && verdict.hasDraft && info?.state === "live") {
+    const typedScreen = await readTypedScreen({ addr, hcBin, mockBinDir, env: runEnv });
+    if (typedScreen !== null && boxText(typedScreen) === "") {
+      verdict = classifyRestartPreflight({
+        termInfo: info,
+        machineConnected: payload.machineConnected !== false,
+        isRestarting: false,
+        requestedMode: payload.requestedMode || "resume",
+        exactSessionId,
+        screenText: typedScreen,
+      });
+    }
+  }
   if (verdict.allowed && verdict.agent && !verdict.needsConfirm && !screenText.trim()) {
     verdict.needsConfirm = true;
     verdict.confirmReason = "没能读到屏幕，无法确认有没有未发送草稿，3 秒内再点确认重启";
@@ -425,7 +459,7 @@ export async function runShellWrappedRestart({
     }
 
     const isRemote = addr.includes("/");
-    const sendTimeoutMs = isRemote ? 12000 : 6000;
+    const sendTimeoutMs = isRemote ? 20000 : 6000;
     const keyTimeoutMs = isRemote ? 8000 : 3000;
 
     // Stage 6: Build target-shell-specific clear + cd + launch command, flush any residual mouse/Kitty
@@ -708,7 +742,7 @@ export async function runRetryLaunchAction({
       pollMs: timings.verifyPollMs ?? null,
       settleVerifyMs: timings.settleVerifyMs ?? 450,
       maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
-    }, isRemote ? 12000 : 6000);
+    }, isRemote ? 20000 : 6000);
     if (sent) return { ok: false, verified: false, code: "send-failed", reason: sent.stderr.trim() || "重试发送命令失败" };
     return {
       ok: Boolean(readback.ok),

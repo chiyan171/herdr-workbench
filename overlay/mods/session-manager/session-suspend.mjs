@@ -118,7 +118,7 @@ export async function terminateAgentTerminal(
   const pollSchedule = isRemote ? [60, 100, 150, 200] : [15, 25, 40, 60, 80];
 
   const t = {
-    ctrlC2: timings.ctrlC2 ?? (isRemote ? 1500 : 1200),
+    ctrlC2: timings.ctrlC2 ?? (isRemote ? 2500 : 1200),
     sigIntWait: timings.sigIntWait ?? (isRemote ? 800 : 450),
     sigTermWait: timings.sigTermWait ?? (isRemote ? 950 : 650),
     sigKillWait: timings.sigKillWait ?? (isRemote ? 600 : 300),
@@ -130,12 +130,16 @@ export async function terminateAgentTerminal(
     settleMaxAttempts: timings.settleMaxAttempts ?? 40,
   };
 
-  // Tolerate a single transient SSH jitter (`hcGet === null`) on remote machines.
+  // Tolerate transient SSH jitter (`hcGet === null`) on remote machines.
   const hcGetRetry = async (targetAddr) => {
-    const first = await hcGet(targetAddr);
-    if (first || !isRemote) return first;
-    await sleep(Math.min(250, t.settleWait || 100));
-    return await hcGet(targetAddr);
+    let res = await hcGet(targetAddr);
+    if (res || !isRemote) return res;
+    for (const delay of [Math.min(150, t.settleWait || 100), Math.min(350, (t.settleWait || 100) * 3)]) {
+      await sleep(delay);
+      res = await hcGet(targetAddr);
+      if (res) return res;
+    }
+    return res;
   };
 
   let info = (initialInfo && typeof initialInfo === "object" && initialInfo.state)

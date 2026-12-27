@@ -31,13 +31,15 @@ for (const key of ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"]) delete e
 const child = spawn(hc, ["attach", "--observe", terminal], { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
 const chunks = [];
 const end = () => child.kill();
-const latest = setTimeout(end, terminal.includes("/") ? 10000 : 4000);
-let quiet;
+const isRemote = terminal.includes("/");
+const latest = setTimeout(end, isRemote ? 10000 : 4000);
+let quiet, sawCursor = false;
 child.on("error", () => process.exit(1));
 child.stdout.on("data", (chunk) => {
   chunks.push(chunk);
+  if (!sawCursor && /\x1b\[\d+;\d+H/.test(Buffer.concat(chunks).toString("utf8"))) sawCursor = true;
   clearTimeout(quiet);
-  quiet = setTimeout(end, 100);
+  quiet = setTimeout(end, isRemote ? (sawCursor ? 150 : 800) : 100);
 });
 child.on("close", () => {
   clearTimeout(latest);

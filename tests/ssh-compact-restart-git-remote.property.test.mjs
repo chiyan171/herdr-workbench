@@ -71,7 +71,7 @@ exec sleep 5
   try {
     const script = path.join(REPO_ROOT, "overlay/mods/agent-orchestrator/typed-screen.mjs");
     const res = await new Promise((resolve) => {
-      execFile(process.execPath, [script, fakeHc, "tw-1222/t7"], { timeout: 6000 }, (err, stdout, stderr) => {
+      execFile(process.execPath, [script, fakeHc, "ssh-box-a/t7"], { timeout: 6000 }, (err, stdout, stderr) => {
         resolve({ code: err ? (err.code ?? 1) : 0, stdout, stderr });
       });
     });
@@ -95,7 +95,7 @@ exit 1
   try {
     const runner = {
       hcGet: async () => ({
-        address: "tw-1222/t7",
+        address: "ssh-box-a/t7",
         state: "live",
         pid: 83138,
         argv: ["sh", "-c", "exec zsh -li"],
@@ -109,7 +109,7 @@ exit 1
       lockPath: path.join(dir, "restarting.json"),
       hcBin: fakeHc,
       runner,
-      payload: { address: "tw-1222/t7", machineConnected: true, requestedMode: "resume" },
+      payload: { address: "ssh-box-a/t7", machineConnected: true, requestedMode: "resume" },
     });
     assert.equal(res.ok, true);
     assert.equal(res.allowed, true);
@@ -123,11 +123,11 @@ exit 1
 test("SR-SSH2: expired SH_RESTARTING lock entries do not permanently block restart", () => {
   assert.equal(typeof restartUi.isRestartLockActive, "function", "restart-ui must export isRestartLockActive");
   const locks = {
-    "tw-1222/t7": { token: "tok-expired", expiresAt: 1000 },
-    "tw-2222/t10": { token: "tok-live", expiresAt: 5000 },
+    "ssh-box-a/t7": { token: "tok-expired", expiresAt: 1000 },
+    "ssh-box-b/t10": { token: "tok-live", expiresAt: 5000 },
   };
-  assert.equal(restartUi.isRestartLockActive(locks, "tw-1222/t7", 2000), false, "expired lock must not block");
-  assert.equal(restartUi.isRestartLockActive(locks, "tw-2222/t10", 2000), true, "active lock must still block");
+  assert.equal(restartUi.isRestartLockActive(locks, "ssh-box-a/t7", 2000), false, "expired lock must not block");
+  assert.equal(restartUi.isRestartLockActive(locks, "ssh-box-b/t10", 2000), true, "active lock must still block");
   assert.equal(restartUi.isRestartLockActive(locks, "t99", 2000), false);
 });
 
@@ -141,7 +141,7 @@ test("SR-SSH3: pane-names honors 2nd click confirmation even when click 2 SSH pr
       now: 10_000,
       notifications: [],
       sharedMap: new Map([
-        ["session-manager.restarting", { "tw-1222/t7": { token: "stale-old", expiresAt: 1000 } }],
+        ["session-manager.restarting", { "ssh-box-a/t7": { token: "stale-old", expiresAt: 1000 } }],
       ]),
       restartActions: [],
       timers: [],
@@ -173,17 +173,17 @@ test("SR-SSH3: pane-names honors 2nd click confirmation even when click 2 SSH pr
               export const focused = () => null;
               export const hc = async () => ({ code: 0, stdout: "", stderr: "" });
               export const layout = () => null;
-              export const machines = () => [{ name: "tw-1222", layout: "ready" }];
+              export const machines = () => [{ name: "ssh-box-a", layout: "ready" }];
               export const notify = (n) => S().notifications.push(n);
-              export const panes = () => [{ pane: "p1", terminal: "tw-1222/t7", tab: "tb1", cwd: "/tmp/repo", status: "working", program: { key: "claude", agent: true, shell: false } }];
+              export const panes = () => [{ pane: "p1", terminal: "ssh-box-a/t7", tab: "tb1", cwd: "/tmp/repo", status: "working", program: { key: "claude", agent: true, shell: false } }];
               export const props = () => ({});
               export const readTextFile = async () => null;
               export const run = () => {};
               export const shared = (k) => S().sharedMap.get(k);
               export const setShared = (k, v) => S().sharedMap.set(k, v);
-              export const spaces = () => [{ id: "sp1", machine: "tw-1222", folder: "/tmp/repo", tabs: [{ id: "tb1" }] }];
+              export const spaces = () => [{ id: "sp1", machine: "ssh-box-a", folder: "/tmp/repo", tabs: [{ id: "tb1" }] }];
               export const terminals = () => [{
-                address: "tw-1222/t7",
+                address: "ssh-box-a/t7",
                 state: "live",
                 pid: 83138,
                 argv: ["sh", "-c", "exec zsh -li"],
@@ -228,8 +228,8 @@ test("SR-SSH3: pane-names honors 2nd click confirmation even when click 2 SSH pr
       return { ok: true, verified: true, mode: "resume", agent: "claude", newFgPid: 99999 };
     };
 
-    const paneObj = { pane: "p1", terminal: "tw-1222/t7", tab: "tb1", cwd: "/tmp/repo", status: "working", program: { key: "claude", agent: true, shell: false } };
-    const spaceObj = { id: "sp1", machine: "tw-1222", folder: "/tmp/repo" };
+    const paneObj = { pane: "p1", terminal: "ssh-box-a/t7", tab: "tb1", cwd: "/tmp/repo", status: "working", program: { key: "claude", agent: true, shell: false } };
+    const spaceObj = { id: "sp1", machine: "ssh-box-a", folder: "/tmp/repo" };
 
     // Click 1: stale expired SH_RESTARTING lock must NOT block, and busy status arms confirmation
     view.triggerSessionRestart(paneObj, spaceObj, "resume", cx);
@@ -263,7 +263,7 @@ test("AC-SSH1: draftState retries once on transient SSH hc read failure", async 
     if (calls === 1) return { code: 1, stdout: "", stderr: "ssh jitter" };
     return { code: 0, stdout: "done\n❯ \n", stderr: "" };
   };
-  const why = await draftState(hc, "tw-2222/t10", async () => {});
+  const why = await draftState(hc, "ssh-box-b/t10", async () => {});
   assert.equal(calls, 2, "remote draftState should retry once on transient read failure");
   assert.equal(why, "", "second read succeeded with empty box");
 });
@@ -308,12 +308,12 @@ test("AC-SSH2: executeCompactOp uses >=10s hc get timeout on SSH and survives de
               export const run = () => {};
               export const nextCommand = () => new Promise(() => {});
               export const keys = () => [];
-              export const focused = () => ({ pane: "p1", terminal: "tw-2222/t10", cwd: "/tmp" });
+              export const focused = () => ({ pane: "p1", terminal: "ssh-box-b/t10", cwd: "/tmp" });
               export const props = () => ({});
-              export const spaces = () => [{ id: "sp1", machine: "tw-2222", active: true, folder: "/tmp", tabs: [{ id: "tb1", active: true }] }];
-              export const terminals = () => [{ address: "tw-2222/t10", state: "live", status: "done", program: { key: "claude", agent: true, shell: false } }];
-              export const panes = () => [{ pane: "p1", terminal: "tw-2222/t10", status: "done", program: { key: "claude", agent: true, shell: false } }];
-              export const machines = () => [{ name: "tw-2222", layout: "ready" }];
+              export const spaces = () => [{ id: "sp1", machine: "ssh-box-b", active: true, folder: "/tmp", tabs: [{ id: "tb1", active: true }] }];
+              export const terminals = () => [{ address: "ssh-box-b/t10", state: "live", status: "done", program: { key: "claude", agent: true, shell: false } }];
+              export const panes = () => [{ pane: "p1", terminal: "ssh-box-b/t10", status: "done", program: { key: "claude", agent: true, shell: false } }];
+              export const machines = () => [{ name: "ssh-box-b", layout: "ready" }];
               export const theme = () => ({});
               export const window = () => ({ platform: "macos" });
               export const shared = (k) => S().sharedMap.get(k);
@@ -340,10 +340,10 @@ test("AC-SSH2: executeCompactOp uses >=10s hc get timeout on SSH and survives de
                   // Poll 3 (reportCompact #2): working, turn 10
                   // Poll 4 (reportCompact #3): done, turn 11
                   const payload = s.getCount <= 2
-                    ? { address: "tw-2222/t10", state: "live", status: { app: "claude-code", state: "done" }, turn: 10, program: { key: "claude", agent: true, shell: false } }
+                    ? { address: "ssh-box-b/t10", state: "live", status: { app: "claude-code", state: "done" }, turn: 10, program: { key: "claude", agent: true, shell: false } }
                     : s.getCount === 3
-                      ? { address: "tw-2222/t10", state: "live", status: { app: "claude-code", state: "working" }, turn: 10, program: { key: "claude", agent: true, shell: false } }
-                      : { address: "tw-2222/t10", state: "live", status: { app: "claude-code", state: "done" }, turn: 11, program: { key: "claude", agent: true, shell: false } };
+                      ? { address: "ssh-box-b/t10", state: "live", status: { app: "claude-code", state: "working" }, turn: 10, program: { key: "claude", agent: true, shell: false } }
+                      : { address: "ssh-box-b/t10", state: "live", status: { app: "claude-code", state: "done" }, turn: 11, program: { key: "claude", agent: true, shell: false } };
                   return { code: 0, stdout: JSON.stringify(payload), stderr: "" };
                 }
                 return { code: 0, stdout: "hc", stderr: "" };
@@ -374,7 +374,7 @@ test("AC-SSH2: executeCompactOp uses >=10s hc get timeout on SSH and survives de
     await mod.loaded;
     captureSpawns = true;
 
-    mod.executeCompactOp({ kind: "compact", terminal: "tw-2222/t10", preset: "default" }, cx);
+    mod.executeCompactOp({ kind: "compact", terminal: "ssh-box-b/t10", preset: "default" }, cx);
     await Promise.all(pending.splice(0));
 
     const getCalls = state.execCalls.filter((c) => [c.cmd, ...c.args].join(" ").includes("hc get"));

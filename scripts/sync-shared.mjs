@@ -32,6 +32,7 @@ const SHARED = {
   "pr-store.js": "git-panel",
   "agent-targets.js": "git-diff",
   "agent-send.mjs": "agent-orchestrator",
+  "typed-screen.mjs": "agent-orchestrator",
   "send-to-agent.js": "agent-orchestrator",
   "limit-read.js": "agent-usage",
   "platform-runtime.js": "file-editor",

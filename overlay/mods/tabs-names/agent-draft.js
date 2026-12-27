@@ -45,11 +45,20 @@ export function detectUnsentDraftHeuristic(_agent, screenText = "") {
 // Why an agent must not be stopped without asking: "draft", "unread" (its screen could not be read, so nobody
 // knows), or "" when its input box is empty. `hc` is Herdr's own, `sleep` the view's.
 export async function draftState(hc, address, sleep, holds = (screen) => detectUnsentDraftHeuristic("", screen).hasDraft) {
-  const r = await Promise.race([
-    hc(["read", address]).catch(() => null),
-    sleep(String(address).includes("/") ? 10000 : 4000).then(() => null),
-  ]);
-  const screen = r?.code === 0 ? String(r.stdout ?? "") : "";
+  const isRemote = String(address).includes("/");
+  const timeoutMs = isRemote ? 10000 : 4000;
+  const readOnce = async () => {
+    const r = await Promise.race([
+      hc(["read", address]).catch(() => null),
+      sleep(timeoutMs).then(() => null),
+    ]);
+    return r?.code === 0 ? String(r.stdout ?? "") : "";
+  };
+  let screen = await readOnce();
+  if (!screen.trim() && isRemote) {
+    await sleep(250);
+    screen = await readOnce();
+  }
   if (!screen.trim()) return "unread";
   return holds(screen) ? "draft" : "";
 }

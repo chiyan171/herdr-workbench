@@ -17,16 +17,17 @@ import { h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, focused, hc, home, layout, machines, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import { mkdir, unlink, writeFile } from "fs/promises";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
-import { draftState } from "./agent-draft.js";
+import { boxText, draftState } from "./agent-draft.js";
 import * as alias from "./alias.js";
 import { path as aliasPath } from "./alias-path.js";
 import { activeHtmlForTab, activeWebUrlForTab, computeRelativePath, extractWebMatchHint, isWebTab } from "./active-page.js";
 import { daemonFetch } from "./daemon-fetch.js";
 import { findNodeBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 import { normSlash } from "./paths.js";
 import { openExternalTarget } from "./open-external.js";
 import {
-  buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
+  buildRestartMenuItems, CONFIRM_TTL_MS, createArmedConfirm, isRestartLockActive, matchesArmedConfirm, REMOTE_CONFIRM_TTL_MS, resolveRestartButtonPresentation,
 } from "./restart-ui.js";
 import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
 import { extractSessionIdFromArgv, resolveLiveSessionId } from "./session-ref.js";
@@ -263,7 +264,7 @@ export default class Pane extends View {
   _inMemoryRestartPreflight(paneObj, spaceObj, requestedMode, machineConnected) {
     const addr = String(paneObj?.terminal || "").trim();
     if (!addr || !machineConnected) return null;
-    if (shared(SH_RESTARTING)?.[addr]?.token) {
+    if (isRestartLockActive(shared(SH_RESTARTING), addr)) {
       return { ok: true, allowed: false, code: "already-restarting", reason: "该会话正在重启中，请稍候" };
     }
     const term = (terminals() ?? []).find((t) => String(t.address ?? t.id) === addr);
@@ -328,15 +329,29 @@ export default class Pane extends View {
     if (!pre?.allowed || pre.tier === "shell") return pre;
     const why = await draftState(hc, pre.address, (ms) => cx.sleep(ms));
     if (!why) return pre;
+    if (why === "draft") {
+      const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
+      const r = await exec(
+        (await findNodeBin(at)) || "node",
+        [`${appHome()}/mods/session-manager/typed-screen.mjs`, (await findToolBin("hc", at)) || "hc", pre.address],
+        { timeout: pre.address.includes("/") ? 12000 : 5000 },
+      ).catch(() => null);
+      if (r?.code === 0 && boxText(r.stdout) === "") return pre;
+    }
     const said = why === "draft" ? "检测到未发送草稿" : "没能读到屏幕，无法确认有没有未发送草稿";
     return { ...pre, hasDraft: why === "draft", needsConfirm: true, confirmReason: pre.confirmReason ? `${said}；${pre.confirmReason}` : `${said}，3 秒内再点确认重启` };
   }
 
   _setRestartLockMirror(addr, entry) {
     const cur = shared(SH_RESTARTING);
-    const next = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+    const now = Date.now();
+    const next = {};
+    if (cur && typeof cur === "object" && !Array.isArray(cur)) {
+      for (const [k, v] of Object.entries(cur)) {
+        if (k !== addr && isRestartLockActive(cur, k, now)) next[k] = v;
+      }
+    }
     if (entry) next[addr] = entry;
-    else delete next[addr];
     setShared(SH_RESTARTING, next);
   }
 
@@ -620,7 +635,7 @@ export default class Pane extends View {
           machine: spaceObj?.machine ?? null,
           isShell,
           hasRetry: Boolean(this.retrySpecByTerm.get(addr)),
-          isRestarting: this.restartingTerminals.has(addr) || Boolean(shared(SH_RESTARTING)?.[addr]),
+          isRestarting: this.restartingTerminals.has(addr) || isRestartLockActive(shared(SH_RESTARTING), addr),
         },
       },
     });
@@ -732,7 +747,7 @@ export default class Pane extends View {
   triggerSessionRestart(paneObj, spaceObj, requestedMode, cx) {
     const addr = paneObj?.terminal;
     if (!addr || checking()) return;
-    if (this.restartingTerminals.has(addr) || shared(SH_RESTARTING)?.[addr]?.token) {
+    if (this.restartingTerminals.has(addr) || isRestartLockActive(shared(SH_RESTARTING), addr)) {
       notify({ title: "会话重启", body: "该会话正在重启中，请稍候。", level: "info", timeout: 2200 });
       return;
     }
@@ -749,6 +764,8 @@ export default class Pane extends View {
     const isRemote = Boolean(machineName || addr.includes("/"));
     const machineInfo = machineName ? (machines() ?? []).find((m) => m.name === machineName) : null;
     const machineConnected = !machineName || !machineInfo || machineInfo.layout === "ready";
+    const clickAt = Date.now();
+    const armedAtClick = this.armedConfirmByTerm.get(addr) ?? null;
 
     // Acquire immediate local in-flight lock to prevent double-clicks racing through preflight!
     this.restartingTerminals.add(addr);
@@ -777,14 +794,14 @@ export default class Pane extends View {
           return;
         }
 
-        // Stage 2: Process-bound 3-second inline confirmation for Working / Blocked / Draft / Tier B
+        // Stage 2: Process-bound inline confirmation for Working / Blocked / Draft / Tier B
         if (pre.needsConfirm) {
-          const existingArm = this.armedConfirmByTerm.get(addr);
-          if (!matchesArmedConfirm(existingArm, pre, Date.now())) {
-            const arm = createArmedConfirm(pre, Date.now());
+          if (!matchesArmedConfirm(armedAtClick, pre, clickAt)) {
+            const ttlMs = isRemote ? REMOTE_CONFIRM_TTL_MS : CONFIRM_TTL_MS;
+            const arm = createArmedConfirm(pre, Date.now(), ttlMs);
             this.armedConfirmByTerm.set(addr, arm);
-            notify({ title: "再点一次确认重启", body: arm.reason, level: "warning", timeout: 3200 });
-            cx.timer.after(3200, (cx) => {
+            notify({ title: "再点一次确认重启", body: arm.reason, level: "warning", timeout: ttlMs + 200 });
+            cx.timer.after(ttlMs + 200, (cx) => {
               if (this.armedConfirmByTerm.get(addr) === arm) {
                 this.armedConfirmByTerm.delete(addr);
                 cx.notify();
@@ -1302,7 +1319,7 @@ export default class Pane extends View {
               : st === "working"
                 ? "运行中：左键插入队首（本轮结束后自动压缩）· 右键更多选项"
                 : `一键压缩上下文 (${shortcutHint}) · 右键更多压缩预设`;
-        const isRestarting = this.restartingTerminals.has(p.terminal) || Boolean(shared(SH_RESTARTING)?.[p.terminal]?.token);
+        const isRestarting = this.restartingTerminals.has(p.terminal) || isRestartLockActive(shared(SH_RESTARTING), p.terminal);
         const armed = this.armedConfirmByTerm.get(p.terminal) ?? null;
         const retrySpec = this.retrySpecByTerm.get(p.terminal) ?? null;
         const rp = resolveRestartButtonPresentation({ isRestarting, armed, retrySpec, status: st, now: Date.now() });

@@ -202,15 +202,16 @@ async function hcSendClean(addr, text, cx, states = "idle,done,none") {
 }
 
 async function hcGetJson(addr) {
+  const timeout = String(addr ?? "").includes("/") ? 12000 : 5000;
   const plat = app()?.platform;
   if (isWinPlatform(plat)) {
     const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: plat })) || "hc";
-    return exec(hcBin, ["get", addr, "--json"], { timeout: 5000 });
+    return exec(hcBin, ["get", addr, "--json"], { timeout });
   }
   return exec("sh", [
     "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc get "$1" --json',
     "hc-get", addr,
-  ], { timeout: 5000 });
+  ], { timeout });
 }
 
 export default class AgentOrchestrator extends View {
@@ -776,6 +777,9 @@ export default class AgentOrchestrator extends View {
   async reportCompact(addr, text, sent, cx) {
     let before = {};
     try { before = JSON.parse(sent.stdout); } catch {}
+    const isRemote = String(addr ?? "").includes("/");
+    const quietLimit = isRemote ? 12 : 6;
+    const minBeforeUnstarted = isRemote ? 4 : 0;
     let info = null, lost = 0, quiet = 0, ran = false;
     for (let i = 0; i < 1200; i++) { // about 15 minutes
       try { info = JSON.parse((await hcGetJson(addr)).stdout); } catch { info = null; }
@@ -783,7 +787,7 @@ export default class AgentOrchestrator extends View {
       if (info) {
         lost = 0;
         ran = Number(info.turn) > Number(before.turn);
-        if (extractTerminalStatus(info) !== "working" && (ran || before.started === false || ++quiet > 6)) break;
+        if (extractTerminalStatus(info) !== "working" && (ran || (before.started === false && i >= minBeforeUnstarted) || ++quiet > quietLimit)) break;
       }
       await cx.sleep(700);
     }
@@ -948,7 +952,7 @@ export default class AgentOrchestrator extends View {
         const hcBin = isWinPlatform(app()?.platform)
           ? ((await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc")
           : "hc";
-        const probe = await exec(hcBin, ["get", addr, "--json"], { timeout: 5000 });
+        const probe = await exec(hcBin, ["get", addr, "--json"], { timeout: String(addr ?? "").includes("/") ? 12000 : 5000 });
         if (probe.code !== 0) throw new Error((probe.stderr || "terminal unavailable").trim());
         let info = null;
         try { info = JSON.parse(probe.stdout); } catch { info = null; }
