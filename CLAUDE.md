@@ -39,6 +39,9 @@
 | mod 调用 `draftState()` 必须过 `typed-screen.mjs` 滤除灰色提示 | `./agent-draft.js` 内置校验 + `LINT-DRAFT-CHECK-1` |
 | SSH 远端 `hc get`、首屏静默定时与重启二次确认不得沿用本地短超时或异步后判 TTL | `LINT-SSH-TIMEOUT-1` |
 | 远端 Git 错误解析必须剥离空白 `remote:` 与分隔行 | `./git-remote-err.js` 单一真源 + `LINT-GIT-REMOTE-ERR-1` + `LINT-SSOT-1` |
+| 远端轮询面板（`git-panel` / `git-diff` / `file-explorer`）刷新超时与瞬断须经统一格式化与首次静默降噪，恢复后自动清除刷新提示且不抹掉用户操作报错 | `./remote-refresh-err.js` 单一真源 + `LINT-REMOTE-REFRESH-1` + `LINT-SSOT-1` + `GIT-27`/`GIT-28` |
+| 后台轮询 `cost` 退避必须经 `pollThrottleMs()` 封顶（30s），禁止裸写 `this.cost * 4` 导致超时后锁死 120s | `./remote-refresh-err.js` `pollThrottleMs` + `LINT-POLL-BACKOFF-1` |
+| QuickJS mod 远端 `exec(..., { on })` 调用必须显式传入 `timeout`，禁止静默继承默认 30s | `LINT-REMOTE-EXEC-TIMEOUT-1` |
 | 失败复跑与基线对比先定向跑失败顶层用例，遇 R1/R2 失败增减/取消或 R3 命中目标用例（含通过或 `skip`/`todo`）升级整文件并逐例校验（正文须有 `test` 事件，全跳过下同键 `filehook` 重现亦认可；R2 整文件确认则 R3 直跑整文件；区分包装/文件钩子/用例钩子/正文；`skip`/`todo` 存在即过滤，子例与同名实例按序号区分防互换，Node 24.22+/26+ `entryFile` 定位分片），R3 干净 0 命中按新增失败拦截 | `finish-work.mjs` `planReruns` / `runReruns` + `FIN13` |
 | `tests/finish-work.property.test.mjs` `lab()` 隔离不受外层 Agent 会话 ID 变量污染 | `finish-work.mjs` `ID_ENV_VARS` + `tests/finish-work.property.test.mjs` `FIN13` |
 | 收尾不轮询日志、先定向测再全量、小分支合批、高水位先 `/compact` | 靠自觉 |

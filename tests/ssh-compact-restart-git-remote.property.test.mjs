@@ -461,3 +461,52 @@ test("CORRECT1: restart-lock.js prunes expired locks, draftState filters grey hi
     fs.rmSync(badRoot, { recursive: true, force: true });
   }
 });
+
+test("CORRECT2: remote-refresh-err SSOT, pollThrottleMs cap, and LINT-REMOTE-REFRESH-1 / LINT-POLL-BACKOFF-1 / LINT-REMOTE-EXEC-TIMEOUT-1 catch bad code and pass on HEAD", async () => {
+  const {
+    checkRemoteRefreshErrorHandling,
+    checkPollThrottleBackoff,
+    checkRemoteExecTimeouts,
+  } = await import("../scripts/lint-invariants.mjs");
+  const {
+    isTransientRefreshError,
+    formatRefreshError,
+    pollThrottleMs,
+  } = await import("../overlay/mods/git-panel/remote-refresh-err.js");
+
+  // 1. Behavioral contracts of remote-refresh-err.js SSOT
+  assert.equal(isTransientRefreshError("`herdr.exec`: sh took longer than 30 s on ssh-box and was stopped"), true);
+  assert.equal(isTransientRefreshError("core: ssh-box sent nothing for 45 s: line given up"), true);
+  assert.equal(isTransientRefreshError("fatal: Permission denied"), false);
+  assert.equal(
+    formatRefreshError("`herdr.exec`: sh took longer than 30 s on ssh-box and was stopped", "ssh-box"),
+    "远程机 ssh-box 响应超时（>30s），恢复连接后会自动刷新",
+  );
+  assert.equal(formatRefreshError("fatal: Permission denied", "ssh-box"), "fatal: Permission denied");
+  assert.equal(pollThrottleMs(0), 0);
+  assert.equal(pollThrottleMs(500), 2000);
+  assert.equal(pollThrottleMs(30000), 30000, "30s timeout must cap poll backoff at 30s instead of 120s");
+
+  // 2. Synthetic bad fixtures prove all 3 new lint gates catch violations and HEAD has 0 violations
+  const badRoot = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-correct2-lint-"));
+  try {
+    const mk = (rel, content) => {
+      const full = path.join(badRoot, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    mk("overlay/mods/git-panel/main.js", "if (now - this.last < this.cost * 4) return;\nif (this.root) { this.note = { error: String(err?.message ?? err), at: Date.now() }; }\n");
+    mk("overlay/mods/git-diff/main.js", "if (Date.now() - this.listedAt < (this.cost ?? 0) * 4) return;\nif (this.req === req) this.error = String(e?.message ?? e);\nexec('sh', ['-c', 'true'], { cwd: req.root, on: req.on });\n");
+    mk("overlay/mods/file-explorer/main.js", "if (!this.entries.size || force) this.error = String(e?.message ?? e);\nexec('sh', ['-c', 'ls'], { on });\n");
+
+    assert.ok(checkRemoteRefreshErrorHandling(badRoot).length >= 6, "LINT-REMOTE-REFRESH-1 must fail on bad fixture");
+    assert.ok(checkPollThrottleBackoff(badRoot).length >= 4, "LINT-POLL-BACKOFF-1 must fail on bad fixture");
+    assert.ok(checkRemoteExecTimeouts(badRoot).length >= 2, "LINT-REMOTE-EXEC-TIMEOUT-1 must fail on bad fixture");
+
+    assert.deepEqual(checkRemoteRefreshErrorHandling(REPO_ROOT), []);
+    assert.deepEqual(checkPollThrottleBackoff(REPO_ROOT), []);
+    assert.deepEqual(checkRemoteExecTimeouts(REPO_ROOT), []);
+  } finally {
+    fs.rmSync(badRoot, { recursive: true, force: true });
+  }
+});
