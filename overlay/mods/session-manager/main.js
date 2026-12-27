@@ -1605,7 +1605,7 @@ export default class SessionManager extends View {
           abortIfEscalatedFromIdle: true,
           timings,
         };
-        let res = await this.runRestartWorker("restart-shell-wrapped", payload, 30000);
+        let res = await this.runRestartWorker("restart-shell-wrapped", payload, m ? 90000 : 45000);
         // Verification failed while the terminal is safely back at its shell: retry once automatically
         // instead of leaving the user stuck at a bare prompt (the exact symptom this path must prevent).
         if (!res?.ok && res?.code !== "exit-id-missing" && res?.retryAvailable && res?.retrySpec) {

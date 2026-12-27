@@ -1133,6 +1133,11 @@ for (const v of checkDraftTypedUsage(REPO_ROOT)) {
   fail(v.file, v.line, v.rule, v.msg);
 }
 
+// LINT-SSH-TIMEOUT-1: Guard SSH-sensitive timeouts and pre-await confirmation timestamps
+for (const v of checkSshTimeoutsAndConfirm(REPO_ROOT)) {
+  fail(v.file, v.line, v.rule, v.msg);
+}
+
   return { violations: [...violations], modCount: mods.length };
 }
 
@@ -1200,6 +1205,54 @@ export function checkDraftTypedUsage(repoRoot = REPO_ROOT) {
             rule: "LINT-DRAFT-CHECK-1",
             msg: 'draftState() called without typed-screen verification (5th arg); pass { exec, home, appHome, platform, findNodeBin, findToolBin } from "./agent-draft.js" so grey prompt hints never false-positive',
           });
+        }
+      }
+    }
+  }
+  return found;
+}
+
+export function checkSshTimeoutsAndConfirm(repoRoot = REPO_ROOT) {
+  const found = [];
+  const modsDir = path.join(repoRoot, "overlay", "mods");
+  if (!fs.existsSync(modsDir)) return found;
+  for (const mod of fs.readdirSync(modsDir).sort()) {
+    const dir = path.join(modsDir, mod);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const file of fs.readdirSync(dir).filter((f) => /\.m?js$/.test(f)).sort()) {
+      const rel = `overlay/mods/${mod}/${file}`;
+      const src = fs.readFileSync(path.join(dir, file), "utf8");
+      // 1. `hc get` via exec() must not hardcode a numeric timeout < 10000ms (SSH RTT + jitter breaks 5s timeouts)
+      for (const m of src.matchAll(/\bexec\s*\([\s\S]{0,260}?(?:\[\s*["']get["']|hc\s+get\b)[\s\S]{0,220}?timeout\s*:\s*(\d+)\b/g)) {
+        if (Number(m[1]) < 10000) {
+          found.push({
+            file: rel,
+            line: lineAt(src, m.index),
+            rule: "LINT-SSH-TIMEOUT-1",
+            msg: `Hardcoded hc get timeout (${m[1]}ms < 10000ms) fails on SSH terminals; use String(addr).includes("/") ? 12000 : 5000 (or hc-rpc.mjs hcGet)`,
+          });
+        }
+      }
+      // 2. matchesArmedConfirm must evaluate against clickAt snapshotted before async preflight, never post-await Date.now()
+      for (const m of src.matchAll(/\bmatchesArmedConfirm\s*\([^,\n]+,[^,\n]+,\s*Date\.now\s*\(\s*\)\s*\)/g)) {
+        found.push({
+          file: rel,
+          line: lineAt(src, m.index),
+          rule: "LINT-SSH-TIMEOUT-1",
+          msg: "matchesArmedConfirm(..., Date.now()) expires during slow SSH preflight; snapshot clickAt = Date.now() before await and pass clickAt",
+        });
+      }
+      // 3. typed-screen.mjs quiet timer must branch on remote address, never a bare <=200ms constant
+      if (file === "typed-screen.mjs") {
+        for (const m of src.matchAll(/\bsetTimeout\s*\(\s*end\s*,\s*(\d+)\s*\)/g)) {
+          if (Number(m[1]) <= 200) {
+            found.push({
+              file: rel,
+              line: lineAt(src, m.index),
+              rule: "LINT-SSH-TIMEOUT-1",
+              msg: `typed-screen.mjs quiet timer hardcoded to ${m[1]}ms cuts off multi-packet SSH paints; branch on isRemote (terminal.includes("/"))`,
+            });
+          }
         }
       }
     }
