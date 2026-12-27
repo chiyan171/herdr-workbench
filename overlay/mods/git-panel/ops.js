@@ -40,6 +40,7 @@ import { exec, shared, setShared, home, window as app } from "herdr";
 import { readdir } from "fs/promises";
 import { isOwnPlace, READ, parseStatus, parseWorktrees } from "./git.js";
 import { guard, probe } from "./git-guard.js";
+import { formatGitError } from "./git-remote-err.js";
 import { isBroadDir } from "./git-state.js";
 import { fileExists, isWinPlatform } from "./platform-runtime.js";
 import { normSlash, pathParent } from "./paths.js";
@@ -194,18 +195,9 @@ async function refused(r, git) {
   return null;
 }
 
-// What git said went wrong, without the hints it adds for someone at a terminal.
+// What git said went wrong, without the hints or blank remote: banner lines it adds for a terminal.
 function complaint(r, fallback) {
-  const lines = `${r.stderr}\n${r.stdout}`.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("hint:"));
-  if (lines.some((l) => l.includes("would be overwritten"))) return "Uncommitted changes would be overwritten: commit or stash them first";
-  // These say only that it failed. What the server or ssh said of it is in the lines before them.
-  const isBlankRemote = (l) => /^remote:\s*(?:[=\-*_~#]{4,})?\s*$/.test(l);
-  const why = lines.filter((l) => !/^(error: failed to push some refs|fatal: Could not read from remote repository|To )/.test(l) && !isBlankRemote(l));
-  const rejected = why.find((l) => l.includes("rejected]")), remote = why.filter((l) => /^remote: *\S/.test(l)).map((l) => l.replace(/^remote: */, ""));
-  const nonBlank = lines.find((l) => !isBlankRemote(l));
-  const said = why.find((l) => /^(fatal|error):/.test(l))
-    ?? (rejected ? [rejected.replace(/^! */, ""), ...remote.slice(0, 3)].join(" · ") : (remote.length ? remote.slice(0, 3).join(" · ") : why[0] ?? nonBlank));
-  return said ? said.replace(/^(fatal|error): /, "") : fallback;
+  return formatGitError(r, fallback);
 }
 
 // Stash restores deleted tracked paths. Git can overwrite an untracked or ignored

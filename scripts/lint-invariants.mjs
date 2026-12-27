@@ -1138,6 +1138,11 @@ for (const v of checkSshTimeoutsAndConfirm(REPO_ROOT)) {
   fail(v.file, v.line, v.rule, v.msg);
 }
 
+// LINT-GIT-REMOTE-ERR-1: Remote git error formatting must go through ./git-remote-err.js (strips blank `remote:` banners)
+for (const v of checkGitRemoteErrorParsing(REPO_ROOT)) {
+  fail(v.file, v.line, v.rule, v.msg);
+}
+
   return { violations: [...violations], modCount: mods.length };
 }
 
@@ -1254,6 +1259,48 @@ export function checkSshTimeoutsAndConfirm(repoRoot = REPO_ROOT) {
             });
           }
         }
+      }
+    }
+  }
+  return found;
+}
+
+export function checkGitRemoteErrorParsing(repoRoot = REPO_ROOT) {
+  const found = [];
+  const required = [
+    "overlay/mods/git-panel/ops.js",
+    "overlay/mods/agent-orchestrator/worktree-runs.js",
+  ];
+  for (const rel of required) {
+    const full = path.join(repoRoot, rel);
+    if (!fs.existsSync(full)) continue;
+    const src = fs.readFileSync(full, "utf8");
+    if (!src.includes("./git-remote-err.js") || !src.includes("formatGitError(")) {
+      found.push({
+        file: rel,
+        line: 1,
+        rule: "LINT-GIT-REMOTE-ERR-1",
+        msg: 'Remote git error formatting must import and use formatGitError() from "./git-remote-err.js" so blank `remote:` banners are stripped',
+      });
+    }
+  }
+  const modsDir = path.join(repoRoot, "overlay", "mods");
+  if (!fs.existsSync(modsDir)) return found;
+  for (const mod of fs.readdirSync(modsDir).sort()) {
+    const dir = path.join(modsDir, mod);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const file of fs.readdirSync(dir).filter((f) => /\.m?js$/.test(f)).sort()) {
+      if (file === "git-remote-err.js") continue;
+      const rel = `overlay/mods/${mod}/${file}`;
+      const src = fs.readFileSync(path.join(dir, file), "utf8");
+      const m = /error: failed to push some refs|fatal: Could not read from remote repository/.exec(src);
+      if (m) {
+        found.push({
+          file: rel,
+          line: lineAt(src, m.index),
+          rule: "LINT-GIT-REMOTE-ERR-1",
+          msg: 'Duplicated remote git stderr parser; use formatGitError() from "./git-remote-err.js" instead',
+        });
       }
     }
   }

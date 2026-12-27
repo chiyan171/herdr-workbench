@@ -29,6 +29,7 @@ const SHARED = {
   "turn-ask.js": "git-diff",
   "app-config.js": "powertools-settings",
   "git-guard.js": "git-panel",
+  "git-remote-err.js": "git-panel",
   "worktree-loss.js": "agent-orchestrator",
   "pr-store.js": "git-panel",
   "agent-targets.js": "git-diff",

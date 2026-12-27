@@ -7,6 +7,7 @@ import { exec, machines, notify, setShared, spaces, terminals, window as app } f
 import { buildLaunchArgv, resolveTargetPlatform } from "./profiles-core.js";
 import { isWinPlatform } from "./platform-runtime.js";
 import { FINISH_ARGS, buildSetupArgv, remoteIsRepo } from "./worktree-core.js";
+import { formatGitError } from "./git-remote-err.js";
 
 const MOD = "agent-orchestrator";
 export const SH_WORKTREES = `${MOD}.worktrees`; // what worktrees.json holds, for the dialogs
@@ -27,7 +28,7 @@ export function parseWorktrees(text) {
   return isWholeWorktreeStore(data) ? { v: 1, setups: data.setups, runs: data.runs } : { v: 1, setups: {}, runs: [] };
 }
 
-const said = (r, what) => (r.stderr || r.stdout || "").trim() || what;
+const said = (r, what) => formatGitError(r, what);
 
 /** Runs a command of Herdr and returns what it made: { space, tab, terminal }. run() would not say. */
 export async function herdr(command, args) {
