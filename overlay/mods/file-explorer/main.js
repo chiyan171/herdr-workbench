@@ -38,6 +38,7 @@ import { findNodeBin as resolveNodeBin, isWinPlatform } from "./platform-runtime
 import { openExternalTarget } from "./open-external.js";
 import { pathBase } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
+import { formatRefreshError } from "./remote-refresh-err.js";
 
 const MOD = "file-explorer";
 const DOC_ROW_H = 38;
@@ -1439,7 +1440,7 @@ export default class Files extends View {
             const backoffUntil = recordRemoteFailure(on, e);
             context.pollAt = Math.max(context.pollAt || 0, backoffUntil);
             // Keep cached remote tree visible on transient background sync errors; surface error on cold empty or manual refresh.
-            if (!this.entries.size || force) this.error = String(e?.message ?? e);
+            if (!this.entries.size || force) this.error = formatRefreshError(e, on);
           } else {
             this.error = String(e);
           }

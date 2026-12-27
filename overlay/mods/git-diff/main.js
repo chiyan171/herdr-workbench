@@ -43,6 +43,7 @@ import ReviewNotes from "./notes.js";
 import Turns, { turnSaid, verbOf } from "./turns.js";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import { pathUnder } from "./paths.js";
+import { formatRefreshError, isTransientRefreshError } from "./remote-refresh-err.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "git-diff";
@@ -203,7 +204,7 @@ export default class GitDiff extends View {
     if (o.line && !o.scope && this.pull && this.req.root === o.root && (this.req.on ?? null) === (o.on ?? null) && sourceKey(this.req.source) === sourceKey(o.source)) { this.goTo(o, cx); return; }
     const same = o.source.kind !== "branch" && o.source.kind !== "pr" && this.req && this.req.root === o.root && (this.req.on ?? null) === (o.on ?? null) && sourceKey(this.req.source) === sourceKey(o.source);
     this.req = { root: o.root, on: o.on ?? null, source: o.source };
-    this.scope = o.scope ?? "auto"; this.range = null; this.pull = null; this.error = null;
+    this.scope = o.scope ?? "auto"; this.range = null; this.pull = null; this.error = null; this.refreshFailures = 0;
     this.given = o.pull ?? null; // what was read of the pull request, when only the range changes
     this.actionError = null;
     this.reviewKey = o.source.kind === "branch" || o.source.kind === "pr" ? review.storeKey(this.req) : null;
@@ -241,11 +242,11 @@ export default class GitDiff extends View {
     // A reading that took long is not started again at once: in a big repository an agent at
     // work changes files all the time, and the readings would run back to back.
     if (Date.now() - (this.listedAt ?? 0) < (this.cost ?? 0) * 4) return;
-    if (this.stale || (this.req.on && Date.now() - (this.listedAt ?? 0) > THERE_EVERY)) { this.stale = false; this.lists(cx); }
+    if (this.stale || (this.req.on && Date.now() - (this.listedAt ?? 0) > THERE_EVERY)) { this.stale = false; this.lists(cx, { background: true }); }
   }
 
   // The files of what is shown, in one list or two.
-  lists(cx) {
+  lists(cx, { background = false } = {}) {
     // One at a time: asked again meanwhile, it starts over when this one ends.
     if (this.listing) { this.relist = true; return; }
     const req = this.req, s = req.source;
@@ -253,8 +254,13 @@ export default class GitDiff extends View {
     cx.spawn(async (cx) => {
       try { await this.read(cx, req, s); }
       catch (e) {
-        if (this.req === req) this.error = String(e?.message ?? e);
-        if (s.kind === "pr") setShared(READ_AGAIN, { id: prId(s), at: Date.now(), error: String(e?.message ?? e) });
+        if (this.req === req) {
+          this.refreshFailures = (this.refreshFailures ?? 0) + 1;
+          if (!(background && this.loaded && isTransientRefreshError(e) && this.refreshFailures < 2)) {
+            this.error = formatRefreshError(e, req.on);
+          }
+        }
+        if (s.kind === "pr") setShared(READ_AGAIN, { id: prId(s), at: Date.now(), error: formatRefreshError(e, req.on) });
       }
       this.cost = Date.now() - this.listedAt;
       // Whatever happened above, the next one can start: a request for another commit ends
@@ -324,7 +330,9 @@ printf '\\n%s:END\\n' "$B"`;
             tip = { code: tipc, stdout: sec.get("TIP") ?? "" };
             batchedOk = true;
           }
-        } catch {}
+        } catch (e) {
+          if (isTransientRefreshError(e)) throw e;
+        }
       }
       if (!batchedOk) {
         [staged, unstaged, fresh, branch, tip] = await Promise.all([
@@ -379,7 +387,7 @@ printf '\\n%s:END\\n' "$B"`;
     this.from = from; this.range = range; this.workHead = head; this.pull = pull && this.withMarks(pull);
     this.workHeadOid = head?.refs?.[0]?.[1] ?? "";
     groups = groups.filter((g) => g.files.length);
-    this.groups = groups; this.error = null; this.loaded = true;
+    this.groups = groups; this.error = null; this.refreshFailures = 0; this.loaded = true;
     this.viewedVer++;
     this.prune();
     // The file asked for, else the one shown, else the first.

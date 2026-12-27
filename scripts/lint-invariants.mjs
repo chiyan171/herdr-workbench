@@ -1143,6 +1143,11 @@ for (const v of checkGitRemoteErrorParsing(REPO_ROOT)) {
   fail(v.file, v.line, v.rule, v.msg);
 }
 
+// LINT-REMOTE-REFRESH-1: Remote-polling panels must route refresh errors through ./remote-refresh-err.js and clear stale refresh notes on recovery
+for (const v of checkRemoteRefreshErrorHandling(REPO_ROOT)) {
+  fail(v.file, v.line, v.rule, v.msg);
+}
+
   return { violations: [...violations], modCount: mods.length };
 }
 
@@ -1300,6 +1305,77 @@ export function checkGitRemoteErrorParsing(repoRoot = REPO_ROOT) {
           line: lineAt(src, m.index),
           rule: "LINT-GIT-REMOTE-ERR-1",
           msg: 'Duplicated remote git stderr parser; use formatGitError() from "./git-remote-err.js" instead',
+        });
+      }
+    }
+  }
+  return found;
+}
+
+export function checkRemoteRefreshErrorHandling(repoRoot = REPO_ROOT) {
+  const found = [];
+  const targets = [
+    { rel: "overlay/mods/git-panel/main.js", needTransient: true, needRefreshClear: true },
+    { rel: "overlay/mods/git-diff/main.js", needTransient: true, needRefreshClear: false },
+    { rel: "overlay/mods/file-explorer/main.js", needTransient: false, needRefreshClear: false },
+  ];
+  for (const { rel, needTransient, needRefreshClear } of targets) {
+    const full = path.join(repoRoot, rel);
+    if (!fs.existsSync(full)) continue;
+    const src = fs.readFileSync(full, "utf8");
+    if (!src.includes("./remote-refresh-err.js") || !src.includes("formatRefreshError(")) {
+      found.push({
+        file: rel,
+        line: 1,
+        rule: "LINT-REMOTE-REFRESH-1",
+        msg: 'Remote-polling refresh error handling must import and use formatRefreshError() from "./remote-refresh-err.js" so transient herdr.exec 30s timeouts never leak raw English banners',
+      });
+    }
+    if (needTransient && !src.includes("isTransientRefreshError(")) {
+      found.push({
+        file: rel,
+        line: 1,
+        rule: "LINT-REMOTE-REFRESH-1",
+        msg: 'Background remote refresh must check isTransientRefreshError() from "./remote-refresh-err.js" before surfacing a 1st transient timeout',
+      });
+    }
+    if (needRefreshClear && !src.includes('this.note?.source === "refresh"')) {
+      found.push({
+        file: rel,
+        line: 1,
+        rule: "LINT-REMOTE-REFRESH-1",
+        msg: 'git-panel/main.js must tag refresh notes with source: "refresh" and clear them on successful read() without wiping unrelated user action errors',
+      });
+    }
+    // Catch regressions back to raw `String(err?.message ?? err)` in remote refresh error paths
+    if (rel === "overlay/mods/git-panel/main.js") {
+      const m = /if\s*\(\s*this\.root\s*\)\s*\{\s*this\.note\s*=\s*\{\s*error:\s*String\(err\?\.message/.exec(src);
+      if (m) {
+        found.push({
+          file: rel,
+          line: lineAt(src, m.index),
+          rule: "LINT-REMOTE-REFRESH-1",
+          msg: 'Route refresh failures through noteRefreshError() using formatRefreshError() from "./remote-refresh-err.js", never raw String(err?.message ?? err)',
+        });
+      }
+    } else if (rel === "overlay/mods/git-diff/main.js") {
+      const m = /if\s*\(\s*this\.req\s*===\s*req\s*\)\s*this\.error\s*=\s*String\(e\?\.message/.exec(src);
+      if (m) {
+        found.push({
+          file: rel,
+          line: lineAt(src, m.index),
+          rule: "LINT-REMOTE-REFRESH-1",
+          msg: 'Route git-diff refresh failures through isTransientRefreshError() + formatRefreshError() from "./remote-refresh-err.js", never raw String(e?.message ?? e)',
+        });
+      }
+    } else if (rel === "overlay/mods/file-explorer/main.js") {
+      const m = /if\s*\(\s*!this\.entries\.size\s*\|\|\s*force\s*\)\s*this\.error\s*=\s*String\(e\?\.message/.exec(src);
+      if (m) {
+        found.push({
+          file: rel,
+          line: lineAt(src, m.index),
+          rule: "LINT-REMOTE-REFRESH-1",
+          msg: 'Route file-explorer remote refresh errors through formatRefreshError(e, on) from "./remote-refresh-err.js", never raw String(e?.message ?? e)',
         });
       }
     }
