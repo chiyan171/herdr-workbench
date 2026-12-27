@@ -74,18 +74,23 @@ test("SQ2: closing one agent or many ends none that works, has unsent text or ca
       if (known) for (const x of items) s.catalog.links[x.t.address] = `${x.agent}:${x.id}`;
       const over = (x) => Boolean(!x.t.fg || x.t.closed), bad = items.filter((x) => x.t.fate), many = d.chance(0.5), keepShell = !many && d.chance(0.3), x = d.pick(items);
       const told = `seed ${seed}: ${items.map((y) => `${y.agent} ${y.t.fate || "idle"}`).join(", ")}; ${many ? "all" : `${items.indexOf(x)}${keepShell ? " to its shell" : ""}`}${known ? "" : ", sessions not known"}`;
+      const settle = async () => {
+        await wait(60000);
+        for (let n = 0; n < 500 && (s.closing.size > 0 || s.batchBusy); n++) await new Promise((r) => setImmediate(r));
+        await wait(60000);
+      };
       if (many) s.batchClose(items.map((y) => ({ ...y.a, spaceId: "s1" })), cx); else s.close(x.a, "a title", cx, false, keepShell);
-      await wait(60000);
+      await settle();
       const asked = W.overlays.map((o) => o.props.confirm);
       assert.deepEqual(bad.filter(over).map((y) => y.t.address), [], told);
       if (!many) {
         assert.equal(asked.length, x.t.fate ? 1 : 0, told);
         assert.equal(over(x), !x.t.fate, told);
-        if (x.t.fate) { assert.equal(asked[0].danger, true, told); W.shared[CLOSE_KEY] = { ...asked[0].request, at: Date.now() }; s.takeRequest(cx); await wait(60000); assert.ok(over(x), `${told}: they said yes`); }
+        if (x.t.fate) { assert.equal(asked[0].danger, true, told); W.shared[CLOSE_KEY] = { ...asked[0].request, at: Date.now() }; s.takeRequest(cx); await settle(); assert.ok(over(x), `${told}: they said yes`); }
       } else if (asked.length && asked[0].button.startsWith("仅")) {
         W.shared[BATCH_CLOSE_KEY] = { ...asked[0].request, at: Date.now() };
         s.takeRequest(cx);
-        await wait(60000);
+        await settle();
         assert.deepEqual(bad.filter(over).map((y) => y.t.address), [], `${told}: only the safe ones`);
       }
     }

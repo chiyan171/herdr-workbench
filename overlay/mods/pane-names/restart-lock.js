@@ -18,7 +18,11 @@ export function activeRestartAddresses(locks, now = Date.now()) {
   const out = new Set();
   if (!locks || typeof locks !== "object" || Array.isArray(locks)) return out;
   for (const [addr, entry] of Object.entries(locks)) {
-    if (isRestartLockEntryActive(entry, now)) out.add(addr);
+    if (!entry || typeof entry !== "object") continue;
+    const exp = Number(entry.expiresAt);
+    if (isRestartLockEntryActive(entry, now) || (!entry.token && Number.isFinite(exp) && exp > now)) {
+      out.add(addr);
+    }
   }
   return out;
 }

@@ -1984,7 +1984,7 @@ test("SM28: rename auto-restart uses the verified same-tab restart worker with o
   assert.ok(body.includes("abortIfEscalatedFromIdle: true"), "restart must abort safely if the idle session becomes busy");
   assert.ok(body.includes("sessionId: exactId"), "restart must pass the exact session id for readback verification");
   assert.ok(body.includes("parseResumeFromArgv(s.resume_command)"), "exact session id must prefer the resume command's id");
-  assert.ok(body.includes("setShared(\"session-manager.restarting\""), "cross-mod restart mirror must mark in-flight restarts");
+  assert.ok(body.includes("setRestartLockMirror("), "cross-mod restart mirror must mark in-flight restarts");
   assert.ok(body.includes("timings = { verifyPollMs: 150, settleVerifyMs: 350 }"), "rename restart polls and settles faster while keeping verified readback");
   const commit = smSrc.slice(smSrc.indexOf("commitRename("), smSrc.indexOf("getPlan(", smSrc.indexOf("commitRename(")));
   assert.ok(commit.includes("this.reconnectLiveSession(s, cx, { fromRename: true, title: updatedTitle })"), "commitRename must restart the current tab automatically after title persistence");

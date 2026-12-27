@@ -810,7 +810,7 @@ const kit = js(`const el = () => new Proxy({ kids: [], props: {}, on: {} }, { ge
   export const ScrollHandle = { new: () => ({ scroll_to_item() { globalThis.__tabBar.scrolled++; } }) };`);
 // The width of the sidebar is written while drawing by Herdr's own title bar too.
 const app = js(`const H = globalThis.__tabBar;
-  export const appHome = () => "/app", home = () => "/home/me", checking = () => false, keys = () => [], notify = () => {}, readTextFile = async () => null;
+  export const appHome = () => "/tmp/herdr-tab-app", home = () => "/tmp/herdr-tab-home", checking = () => false, keys = () => [], notify = () => {}, readTextFile = async () => null, exec = async () => ({ code: 1, stdout: "", stderr: "" });
   export const theme = () => new Proxy({}, { get: () => "#112233" }), window = () => ({ platform: H.platform, titlebar: "none" }), app = window, settings = () => H.settings, layoutOptions = () => ({ sidebar_button: "hide" });
   export const spaces = () => H.world.spaces(), panes = () => H.world.panes(), terminals = () => H.world.terminals(), focused = () => H.world.focused(), layout = () => H.world.layout();
   export const run = (...a) => H.world.run(...a), hc = (a) => H.world.hc(a), nextCommand = () => H.world.nextCommand(), openOverlay = (o) => { H.world.overlays.push(o); };
@@ -997,6 +997,10 @@ test("TT18: whatever is clicked, however fast, a module is open once, the dock i
           const it = w.pick(tabs), sole = tabs.length === 1, danger = it.agent && it.state !== "empty", asked = w.overlays.length;
           if (it.active) await (rng() < 0.5 ? press(`close-${it.id}`) : command(w.pick(["close-tab", "close-pane"]))); else H.shared["tabs-names.safeClose"] = { kind: "tab", tabId: it.id }, view.drainSharedSafeClose(cx);
           await rest(9000);
+          for (let n = 0; n < 50 && view._safeClosing; n++) {
+            await new Promise((r) => setTimeout(r, 1));
+            await rest(9000);
+          }
           const there = () => w.space.tabs.includes(it);
           if (danger) {
             assert.ok(there() && w.overlays.length === asked + 1, said(`a tab with an agent (${it.state}) closes unasked`));
@@ -1004,6 +1008,10 @@ test("TT18: whatever is clicked, however fast, a module is open once, the dock i
             if (rng() < 0.5) return;
             H.shared[q.key] = q.request;
             await rest(9000);
+            for (let n = 0; n < 50 && view._safeClosing; n++) {
+              await new Promise((r) => setTimeout(r, 1));
+              await rest(9000);
+            }
           } else assert.equal(w.overlays.length, asked, said("it asks although nothing would be lost"));
           if (there() && sole && tabs.length > 1) return; // no new terminal came in time: it stays, as the space would go with it
           assert.equal(there(), sole && !it.mod && !it.agent && !it.named, said(there() ? "it was closed and stays" : "the only empty terminal of a space goes"));

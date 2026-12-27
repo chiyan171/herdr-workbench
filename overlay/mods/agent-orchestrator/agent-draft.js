@@ -64,8 +64,10 @@ export async function draftState(hc, address, sleep, holds = (screen) => detectU
   if (!holds(screen)) return "";
   if (typed?.exec) {
     const at = { exec: typed.exec, home: typed.home, appHome: typed.appHome, platform: typed.platform };
-    const nodeBin = typed.findNodeBin ? ((await typed.findNodeBin(at)) || "node") : "node";
-    const hcBin = typed.findToolBin ? ((await typed.findToolBin("hc", at)) || "hc") : "hc";
+    const [nodeBin, hcBin] = await Promise.all([
+      typed.findNodeBin ? typed.findNodeBin(at).then((b) => b || "node") : "node",
+      typed.findToolBin ? typed.findToolBin("hc", at).then((b) => b || "hc") : "hc",
+    ]);
     const script = typed.script || `${typed.appHome}/mods/session-manager/typed-screen.mjs`;
     const r = await typed.exec(nodeBin, [script, hcBin, address], { timeout: isRemote ? 12000 : 5000 }).catch(() => null);
     if (r?.code === 0 && boxText(r.stdout) === "") return "";

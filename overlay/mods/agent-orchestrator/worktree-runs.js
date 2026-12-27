@@ -28,7 +28,7 @@ export function parseWorktrees(text) {
   return isWholeWorktreeStore(data) ? { v: 1, setups: data.setups, runs: data.runs } : { v: 1, setups: {}, runs: [] };
 }
 
-const said = (r, what) => formatGitError(r, what);
+const said = (r, what) => (r.stderr || r.stdout || "").trim() || what;
 
 /** Runs a command of Herdr and returns what it made: { space, tab, terminal }. run() would not say. */
 export async function herdr(command, args) {
@@ -161,7 +161,7 @@ export class WorktreeRuns {
       const { remote, repo, refspec } = run.pr;
       if (repo && !remoteIsRepo((await git(["remote", "get-url", "--", remote])).stdout, repo)) throw new Error(`远端 ${remote} 已经不是 ${repo}，请刷新 Git 面板后再打开`);
       const got = await git(["fetch", "--", remote, refspec]);
-      if (got.code !== 0) throw new Error(said(got, "git fetch PR/MR failed"));
+      if (got.code !== 0) throw new Error(formatGitError(got, "git fetch PR/MR failed"));
     }
     const commit = async (ref) => { const r = await git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]); return r.code === 0 ? r.stdout.trim() : ""; };
     if (run.group && !run.from) {
