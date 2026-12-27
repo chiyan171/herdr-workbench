@@ -29,7 +29,7 @@ After editing `overlay/mods`, run `node $V sync`; Herdr reloads the mod. After e
 
 ## Repo gates and landing
 
-Per `AGENTS.md` and `CLAUDE.md`, run `node scripts/lint-invariants.mjs && node scripts/check-privacy.mjs` (which includes `LINT-DESIGN-1`, `LINT-RESTART-LOCK-1`, `LINT-DRAFT-CHECK-1`, `LINT-SSH-TIMEOUT-1`, `LINT-GIT-REMOTE-ERR-1`, and `LINT-SSOT-1`), the affected targeted test files, and `bash install.sh --skip-tests`. After committing on an isolated branch/worktree, `CLAUDE.md` uses `node scripts/finish-work.mjs <branch...>` (targeted top-level reruns via `planReruns`/`runReruns`, `ID_ENV_VARS` lab isolation tested by `FIN13`, optional `HERDR_FINISH_CONCURRENCY`, no log polling). Do not run `finish-work.mjs` when asked to leave a branch unmerged.
+Per `AGENTS.md` and `CLAUDE.md`, run `node scripts/lint-invariants.mjs && node scripts/check-privacy.mjs` (which includes `LINT-DESIGN-1`, `LINT-RESTART-LOCK-1`, `LINT-DRAFT-CHECK-1`, `LINT-SSH-TIMEOUT-1`, `LINT-GIT-REMOTE-ERR-1`, and `LINT-SSOT-1`) and the affected targeted test files. For isolated verification, use `node $V up` (it runs `install.sh --skip-tests --target "$APP"` with isolated `HOME`, `HERDR_APP_HOME`, and `HERDR_SKIP_CHECK=1`). Repo-level default `bash install.sh --skip-tests` writes to `${HERDR_APP_HOME:-$HOME/.config/herdr-app}` and may stop running background daemons when `HERDR_SKIP_CHECK!=1`; run it separately only after explicit authorization, and do not mark it passed when skipped. After committing on an isolated branch/worktree, `CLAUDE.md` uses `node scripts/finish-work.mjs <branch...>` (targeted top-level reruns via `planReruns`/`runReruns`, `ID_ENV_VARS` lab isolation tested by `FIN13`, optional `HERDR_FINISH_CONCURRENCY`, no log polling). Do not run `finish-work.mjs` when asked to leave a branch unmerged.
 
 ## Doctor
 
@@ -72,7 +72,7 @@ Text recognition misreads small marks (`···`, `×`, full-width punctuation) a
 
 ## What is replaced
 
-- `claude` is `stub-agent.c`. It reports idle and working, echoes messages, and quits on ctrl+c. No other agent CLI is on the path, so nothing can use the person's accounts. It shows how the mods treat an agent, not how Claude Code itself behaves.
+- `claude` is `stub-agent.c`. It reports idle and working, echoes messages, answers `-p`/`--print` with `feat: message from the stub`, and quits on ctrl+c. `verify.mjs` puts no other agent CLI in `$WBV_DIR/bin`, **but** `git-panel` (`models.js`/`writer.js`/`write.js`) appends system directories (and pinned NVM bin) when probing and running writer CLIs, so selecting any writer other than the stubbed `claude` may invoke a real host CLI and send diffs. It shows how the mods treat an agent, not how Claude Code itself behaves.
 - `rg`, `node`, `hc`, `herdr-app`, `pdftoppm`, and `soffice` are symlinked into `$WBV_DIR/bin` when present on the host.
 - `stub-forge.mjs` is still used by PR tests (`tests/pr-watch.property.test.mjs`, `tests/space-prs.property.test.mjs`) and list flows in `pull-requests.md`; `land.sh` wires `tests/forge-stub.mjs` for `gh api`/`glab api`, create, merge, and revert.
 - `launchctl` is blocked. The scheduler's login agent has one label per user, so its toggle would unload the person's real one.
