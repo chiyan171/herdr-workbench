@@ -13,6 +13,7 @@ import { draftState } from "./agent-draft.js";
 import { setRestartLockMirror } from "./restart-lock.js";
 import { runRemotePython } from "./remote-exec.js";
 import { fileExists, findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
 import { resolveLiveSessionId } from "./session-ref.js";
 import {
@@ -1580,7 +1581,8 @@ export default class SessionManager extends View {
         setRestartLockMirror(shared, setShared, address, null, { matchToken: token });
       };
       try {
-        const unsent = await draftState(hc, address, (ms) => cx.sleep(ms));
+        const typed = { exec, home: home(), appHome: appHome(), platform: app()?.platform, findNodeBin, findToolBin };
+        const unsent = await draftState(hc, address, (ms) => cx.sleep(ms), undefined, typed);
         if (unsent) {
           notify({
             title: fromRename ? "标题已改，会话没有重连" : "会话没有重连",
@@ -1785,7 +1787,8 @@ export default class SessionManager extends View {
       cacheState.suspendBusy.set(m, { phase: "checking", done: 0, total: 0 });
       this.bumpSuspendRev();
       cx.notify();
-      const drafts = await Promise.all(captured.candidates.map((c) => draftState(hc, c.address, (ms) => cx.sleep(ms))));
+      const typed = { exec, home: home(), appHome: appHome(), platform: app()?.platform, findNodeBin, findToolBin };
+      const drafts = await Promise.all(captured.candidates.map((c) => draftState(hc, c.address, (ms) => cx.sleep(ms), undefined, typed)));
       this.suspendModal = {
         machine: m,
         candidates: captured.candidates,

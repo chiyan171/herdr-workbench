@@ -13,6 +13,7 @@ import * as model from "./model.js";
 import * as names from "./names.js";
 import { daemonFetch } from "./daemon-fetch.js";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 import {
   AGENT_FOLD_KEY, agentLabel, runningTokens, setAgentFold, unfiledId,
 } from "./space-agents.js";
@@ -520,7 +521,9 @@ export class SpaceSessions {
           && (force || (a.status !== "working" && a.status !== "blocked"));
         if (canOptimisticClose) {
           if (!force) {
-            const unsent = await draftState(hc, address, (ms) => cx.sleep(ms));
+            const unsent = await draftState(hc, address, (ms) => cx.sleep(ms), undefined, {
+              exec, home: home(), appHome: appHome(), platform: window()?.platform, findNodeBin, findToolBin,
+            });
             const status = agents().find((x) => x.address === address)?.status;
             const why = status === "working" || status === "blocked" ? "busy" : unsent;
             if (why) { this.confirm(a, title, why); return; }

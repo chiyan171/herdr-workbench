@@ -17,7 +17,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, focused, hc, home, layout, machines, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import { mkdir, unlink, writeFile } from "fs/promises";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
-import { boxText, draftState } from "./agent-draft.js";
+import { draftState } from "./agent-draft.js";
 import * as alias from "./alias.js";
 import { path as aliasPath } from "./alias-path.js";
 import { activeHtmlForTab, activeWebUrlForTab, computeRelativePath, extractWebMatchHint, isWebTab } from "./active-page.js";
@@ -327,17 +327,10 @@ export default class Pane extends View {
   // The in-memory preflight cannot see the input box.
   async _askAboutDraft(pre, cx) {
     if (!pre?.allowed || pre.tier === "shell") return pre;
-    const why = await draftState(hc, pre.address, (ms) => cx.sleep(ms));
+    const why = await draftState(hc, pre.address, (ms) => cx.sleep(ms), undefined, {
+      exec, home: home(), appHome: appHome(), platform: app()?.platform, findNodeBin, findToolBin,
+    });
     if (!why) return pre;
-    if (why === "draft") {
-      const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
-      const r = await exec(
-        (await findNodeBin(at)) || "node",
-        [`${appHome()}/mods/session-manager/typed-screen.mjs`, (await findToolBin("hc", at)) || "hc", pre.address],
-        { timeout: pre.address.includes("/") ? 12000 : 5000 },
-      ).catch(() => null);
-      if (r?.code === 0 && boxText(r.stdout) === "") return pre;
-    }
     const said = why === "draft" ? "检测到未发送草稿" : "没能读到屏幕，无法确认有没有未发送草稿";
     return { ...pre, hasDraft: why === "draft", needsConfirm: true, confirmReason: pre.confirmReason ? `${said}；${pre.confirmReason}` : `${said}，3 秒内再点确认重启` };
   }

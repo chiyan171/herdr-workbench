@@ -43,8 +43,9 @@ export function detectUnsentDraftHeuristic(_agent, screenText = "") {
 }
 
 // Why an agent must not be stopped without asking: "draft", "unread" (its screen could not be read, so nobody
-// knows), or "" when its input box is empty. `hc` is Herdr's own, `sleep` the view's.
-export async function draftState(hc, address, sleep, holds = (screen) => detectUnsentDraftHeuristic("", screen).hasDraft) {
+// knows), or "" when its input box is empty. `hc` is Herdr's own, `sleep` the view's. When `typed` runtime is
+// supplied, a suspected draft is verified against `typed-screen.mjs` so grey prompt suggestions never false-positive.
+export async function draftState(hc, address, sleep, holds = (screen) => detectUnsentDraftHeuristic("", screen).hasDraft, typed = null) {
   const isRemote = String(address).includes("/");
   const timeoutMs = isRemote ? 10000 : 4000;
   const readOnce = async () => {
@@ -60,5 +61,14 @@ export async function draftState(hc, address, sleep, holds = (screen) => detectU
     screen = await readOnce();
   }
   if (!screen.trim()) return "unread";
-  return holds(screen) ? "draft" : "";
+  if (!holds(screen)) return "";
+  if (typed?.exec) {
+    const at = { exec: typed.exec, home: typed.home, appHome: typed.appHome, platform: typed.platform };
+    const nodeBin = typed.findNodeBin ? ((await typed.findNodeBin(at)) || "node") : "node";
+    const hcBin = typed.findToolBin ? ((await typed.findToolBin("hc", at)) || "hc") : "hc";
+    const script = typed.script || `${typed.appHome}/mods/session-manager/typed-screen.mjs`;
+    const r = await typed.exec(nodeBin, [script, hcBin, address], { timeout: isRemote ? 12000 : 5000 }).catch(() => null);
+    if (r?.code === 0 && boxText(r.stdout) === "") return "";
+  }
+  return "draft";
 }

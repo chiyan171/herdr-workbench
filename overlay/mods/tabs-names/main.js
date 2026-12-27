@@ -4,10 +4,12 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, ScrollHandle } from "gpui-base";
 // names: appHome, readTextFile, focused, nextCommand and notify serve the Editor button and the key commands.
-import { focused, hc, nextCommand, notify, spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { appHome, exec, focused, hc, home, nextCommand, notify, spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 // names: made-up tab names while shared `names.hidden` is on.
 import { draftState } from "./agent-draft.js";
+import { findNodeBin } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 import { isConfirmedShell } from "./agent-state.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
@@ -195,8 +197,9 @@ export default class Tabs extends View {
     const held = panes().filter((p) => p.terminal && (p.status || p.program?.agent)
       && (dec.kind === "pane" ? p.pane === dec.paneId : p.tab === dec.tabId)
       && !isConfirmedShell(terminals().find((t) => t.address === p.terminal)));
+    const typed = { exec, home: home(), appHome: appHome(), platform: window()?.platform, findNodeBin, findToolBin };
     const why = await Promise.all(held.map((p) => (p.status === "working" || p.status === "blocked"
-      ? "busy" : draftState(hc, p.terminal, (ms) => cx.sleep(ms)))));
+      ? "busy" : draftState(hc, p.terminal, (ms) => cx.sleep(ms), undefined, typed))));
     const said = Object.keys(CLOSE_WHY).filter((k) => why.includes(k));
     if (!said.length) return true;
     const lead = held[why.indexOf(said[0])];

@@ -178,12 +178,10 @@ const LATER = { draft: "发出或清空后会自动投递", unread: "读到后�
 
 /** What keeps a text out of the agent's box now: { why, said }, or null. The grey text an agent puts into an empty box itself is no draft. */
 async function inTheWay(addr, cx) {
-  const why = await draftState(hc, addr, (ms) => cx.sleep(ms), boxText);
+  const typed = { exec, home: home(), appHome: appHome(), platform: app()?.platform, findNodeBin, findToolBin, script: `${appHome()}/mods/${MOD}/typed-screen.mjs` };
+  const why = await draftState(hc, addr, (ms) => cx.sleep(ms), boxText, typed);
   if (!why) return null;
   if (why === "unread") return { why, said: "没能读到它的屏幕" };
-  const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
-  const r = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/typed-screen.mjs`, (await findToolBin("hc", at)) || "hc", addr], { timeout: 12000 }).catch(() => null);
-  if (r?.code === 0 && boxText(r.stdout) === "") return null;
   // What stands at the prompt of a shell or of python is no draft: nobody will send it.
   const { kind, said } = await sendToAgent(MOD, addr, null, { states: "idle,done,working,blocked,error,none", ms: 10000 });
   return kind === "status_mismatch" ? { why: "away", said } : { why, said: "输入框里还有没发送的内容" };

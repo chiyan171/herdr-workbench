@@ -1128,6 +1128,11 @@ for (const v of checkRestartLockUsage(REPO_ROOT)) {
   fail(v.file, v.line, v.rule, v.msg);
 }
 
+// LINT-DRAFT-CHECK-1: Every mod call to draftState() must pass the typed-screen runtime option so grey prompt hints never false-positive
+for (const v of checkDraftTypedUsage(REPO_ROOT)) {
+  fail(v.file, v.line, v.rule, v.msg);
+}
+
   return { violations: [...violations], modCount: mods.length };
 }
 
@@ -1157,6 +1162,45 @@ export function checkRestartLockUsage(repoRoot = REPO_ROOT) {
           rule: "LINT-RESTART-LOCK-1",
           msg: 'Direct indexing of shared(SH_RESTARTING) skips expiresAt check; use isRestartLockActive(shared(SH_RESTARTING), addr) from "./restart-lock.js"',
         });
+      }
+    }
+  }
+  return found;
+}
+
+export function checkDraftTypedUsage(repoRoot = REPO_ROOT) {
+  const found = [];
+  const modsDir = path.join(repoRoot, "overlay", "mods");
+  if (!fs.existsSync(modsDir)) return found;
+  for (const mod of fs.readdirSync(modsDir).sort()) {
+    const dir = path.join(modsDir, mod);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const file of fs.readdirSync(dir).filter((f) => /\.m?js$/.test(f)).sort()) {
+      if (file === "agent-draft.js") continue;
+      const rel = `overlay/mods/${mod}/${file}`;
+      const src = fs.readFileSync(path.join(dir, file), "utf8");
+      for (const m of src.matchAll(/\bdraftState\s*\(/g)) {
+        const prefix = src.slice(Math.max(0, m.index - 24), m.index);
+        if (/\bfunction\s+$/.test(prefix) || /^\s*\/\//.test(src.slice(src.lastIndexOf("\n", m.index) + 1, m.index))) continue;
+        let depth = 0, args = 1, i = m.index + m[0].length, inStr = "";
+        for (; i < src.length; i++) {
+          const ch = src[i];
+          if (inStr) { if (ch === "\\") { i++; continue; } if (ch === inStr) inStr = ""; continue; }
+          if (ch === "'" || ch === '"' || ch === "`") { inStr = ch; continue; }
+          if (ch === "(" || ch === "{" || ch === "[") depth++;
+          else if (ch === ")" || ch === "}" || ch === "]") {
+            if (depth === 0 && ch === ")") break;
+            depth = Math.max(0, depth - 1);
+          } else if (ch === "," && depth === 0) args++;
+        }
+        if (args < 5) {
+          found.push({
+            file: rel,
+            line: lineAt(src, m.index),
+            rule: "LINT-DRAFT-CHECK-1",
+            msg: 'draftState() called without typed-screen verification (5th arg); pass { exec, home, appHome, platform, findNodeBin, findToolBin } from "./agent-draft.js" so grey prompt hints never false-positive',
+          });
+        }
       }
     }
   }
