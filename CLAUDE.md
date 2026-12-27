@@ -34,5 +34,9 @@
 | 两台机器不同时收尾 | `.git/herdr-finish.lock` |
 | 做完要收尾 | Claude 的 Stop 钩子会提醒一次；其他 agent 靠自觉 |
 | 机器分工、「待总机验收」、不要反复问 | 靠自觉 |
+| 读写 `session-manager.restarting` 锁必须校验 `expiresAt` 并清理过期锁 | `./restart-lock.js` 单一真源 + `LINT-RESTART-LOCK-1` + `LINT-SSOT-1` |
+| mod 调用 `draftState()` 必须过 `typed-screen.mjs` 滤除灰色提示 | `./agent-draft.js` 内置校验 + `LINT-DRAFT-CHECK-1` |
+| SSH 远端 `hc get`、首屏静默定时与重启二次确认不得沿用本地短超时或异步后判 TTL | `LINT-SSH-TIMEOUT-1` |
+| 远端 Git 错误解析必须剥离空白 `remote:` 与分隔行 | `./git-remote-err.js` 单一真源 + `LINT-GIT-REMOTE-ERR-1` + `LINT-SSOT-1` |
 
 钩子靠 `git config core.hooksPath .githooks` 启用，新克隆的仓库要运行一次。以后被用户纠正时，先看能不能做成检查，再更新这张表。

@@ -389,3 +389,75 @@ test("AC-SSH2: executeCompactOp uses >=10s hc get timeout on SSH and survives de
   });
   assert.equal(res.code, 0, `AC-SSH2 failed:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
 });
+
+test("CORRECT1: restart-lock.js prunes expired locks, draftState filters grey hints natively, and all 4 new lint gates reject broken fixtures", async () => {
+  const { setRestartLockMirror, isRestartLockActive, activeRestartAddresses, SH_RESTARTING } = await import("../overlay/mods/session-manager/restart-lock.js");
+  const { formatGitError } = await import("../overlay/mods/agent-orchestrator/git-remote-err.js");
+  const {
+    checkRestartLockUsage,
+    checkDraftTypedUsage,
+    checkSshTimeoutsAndConfirm,
+    checkGitRemoteErrorParsing,
+  } = await import("../scripts/lint-invariants.mjs");
+
+  // 1. setRestartLockMirror prunes expired entries on write and protects token mismatch on clear
+  const store = new Map([[SH_RESTARTING, { stale: { token: "old", expiresAt: 100 }, live: { token: "ok", expiresAt: 9000 } }]]);
+  const shared = (k) => store.get(k);
+  const setShared = (k, v) => store.set(k, v);
+  setRestartLockMirror(shared, setShared, "new", { token: "t1", expiresAt: 9000 }, { now: 5000 });
+  assert.equal(isRestartLockActive(shared(SH_RESTARTING), "stale", 5000), false);
+  assert.equal(shared(SH_RESTARTING).stale, undefined, "expired lock must be pruned on write");
+  assert.deepEqual([...activeRestartAddresses(shared(SH_RESTARTING), 5000)].sort(), ["live", "new"]);
+  setRestartLockMirror(shared, setShared, "new", null, { matchToken: "wrong", now: 5000 });
+  assert.equal(isRestartLockActive(shared(SH_RESTARTING), "new", 5000), true, "wrong matchToken must not clear lock");
+  setRestartLockMirror(shared, setShared, "new", null, { matchToken: "t1", now: 5000 });
+  assert.equal(isRestartLockActive(shared(SH_RESTARTING), "new", 5000), false);
+
+  // 2. formatGitError shared into agent-orchestrator strips blank remote: lines
+  assert.equal(
+    formatGitError({ stderr: "remote:   \nremote: ========\nremote: denied by hook\nfatal: Could not read from remote repository.\n", stdout: "" }, "fallback"),
+    "denied by hook",
+  );
+
+  // 3. draftState with typed runtime clears grey hint directly without caller boilerplate
+  const why = await draftState(
+    async () => ({ code: 0, stdout: "❯ grey suggestion text\n", stderr: "" }),
+    "ssh-box-a/t7",
+    async () => {},
+    undefined,
+    {
+      exec: async () => ({ code: 0, stdout: "❯ \n", stderr: "" }),
+      home: "/tmp",
+      appHome: "/tmp",
+      platform: "macos",
+    },
+  );
+  assert.equal(why, "", "draftState with typed runtime must clear grey hints");
+
+  // 4. Synthetic fixture proves all 4 new lint gates catch violations and HEAD has 0 violations
+  const badRoot = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-correct-lint-"));
+  try {
+    const mk = (rel, content) => {
+      const full = path.join(badRoot, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    mk("overlay/mods/pane-names/main.js", 'const x = shared("session-manager.restarting")?.["t1"]; matchesArmedConfirm(arm, pre, Date.now()); draftState(hc, addr, sleep);');
+    mk("overlay/mods/agent-orchestrator/main.js", 'exec("hc", ["get", addr, "--json"], { timeout: 5000 });');
+    mk("overlay/mods/agent-orchestrator/typed-screen.mjs", 'quiet = setTimeout(end, 100);');
+    mk("overlay/mods/git-panel/ops.js", 'const why = lines.filter((l) => !/^error: failed to push some refs/.test(l));');
+    mk("overlay/mods/agent-orchestrator/worktree-runs.js", 'const said = (r, w) => r.stderr || w;');
+
+    assert.ok(checkRestartLockUsage(badRoot).length >= 1, "LINT-RESTART-LOCK-1 must fail on bad fixture");
+    assert.ok(checkDraftTypedUsage(badRoot).length >= 1, "LINT-DRAFT-CHECK-1 must fail on bad fixture");
+    assert.ok(checkSshTimeoutsAndConfirm(badRoot).length >= 3, "LINT-SSH-TIMEOUT-1 must fail on bad fixture");
+    assert.ok(checkGitRemoteErrorParsing(badRoot).length >= 2, "LINT-GIT-REMOTE-ERR-1 must fail on bad fixture");
+
+    assert.deepEqual(checkRestartLockUsage(REPO_ROOT), []);
+    assert.deepEqual(checkDraftTypedUsage(REPO_ROOT), []);
+    assert.deepEqual(checkSshTimeoutsAndConfirm(REPO_ROOT), []);
+    assert.deepEqual(checkGitRemoteErrorParsing(REPO_ROOT), []);
+  } finally {
+    fs.rmSync(badRoot, { recursive: true, force: true });
+  }
+});
