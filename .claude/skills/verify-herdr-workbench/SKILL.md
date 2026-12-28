@@ -29,7 +29,7 @@ After editing `overlay/mods`, run `node $V sync`; Herdr reloads the mod. After e
 
 ## Repo gates and landing
 
-Per `AGENTS.md` and `CLAUDE.md`, run `node scripts/lint-invariants.mjs && node scripts/check-privacy.mjs` (which includes `LINT-DESIGN-1`, `LINT-RESTART-LOCK-1`, `LINT-DRAFT-CHECK-1`, `LINT-SSH-TIMEOUT-1`, `LINT-GIT-REMOTE-ERR-1`, and `LINT-SSOT-1`) and the affected targeted test files. For isolated verification, use `node $V up` (it runs `install.sh --skip-tests --target "$APP"` with isolated `HOME`, `HERDR_APP_HOME`, and `HERDR_SKIP_CHECK=1`). Repo-level default `bash install.sh --skip-tests` writes to `${HERDR_APP_HOME:-$HOME/.config/herdr-app}` and may stop running background daemons when `HERDR_SKIP_CHECK!=1`; run it separately only after explicit authorization, and do not mark it passed when skipped. After committing on an isolated branch/worktree, `CLAUDE.md` uses `node scripts/finish-work.mjs <branch...>` (targeted top-level reruns via `planReruns`/`runReruns`, `ID_ENV_VARS` lab isolation tested by `FIN13`, optional `HERDR_FINISH_CONCURRENCY`, no log polling). Do not run `finish-work.mjs` when asked to leave a branch unmerged.
+See `AGENTS.md` and `CLAUDE.md` for required checks, branching, and `node scripts/finish-work.mjs <branch...>`. Note one isolation difference: `node $V up` runs `install.sh --skip-tests --target "$APP"` with isolated `HOME`, `HERDR_APP_HOME`, and `HERDR_SKIP_CHECK=1`, whereas default `bash install.sh --skip-tests` writes to `${HERDR_APP_HOME:-$HOME/.config/herdr-app}` and may stop running daemons. Do not mark repo-level install passed when skipped.
 
 ## Doctor
 

@@ -1,148 +1,38 @@
 # Herdr Workbench DESIGN.md
 
-Single source of truth for UI layout, tokens, GPUI invariants, and cross-surface visual verification in `git-herdr-workbench`.
+Judgment guide for UI layout and visual quality across the three rendering surfaces of `git-herdr-workbench`:
+1. **Native GPUI mods** (`overlay/mods/*/main.js`, laid out by `overlay/layouts/herdr-powertools.json`).
+2. **Browser-injected Shadow DOM overlay** (`overlay/mods/browser-annotator/annotator-overlay.js`).
+3. **Local HTML / DocView previews** (`overlay/mods/docview/`, `overlay/mods/file-editor/html-daemon.mjs`).
 
-`git-herdr-workbench` is a **multi-surface desktop overlay**, not a standalone web app:
-1. **Primary surface — Native GPUI mods** (`overlay/mods/*/main.js`, typed against `gpui-kit.d.ts` + `gpui-base`, laid out by `overlay/layouts/herdr-powertools.json`).
-2. **Secondary surface — Browser-injected Shadow DOM overlay** (`overlay/mods/browser-annotator/annotator-overlay.js`).
-3. **Tertiary surface — Local HTML / DocView previews** (`overlay/mods/docview/`, `overlay/mods/file-editor/html-daemon.mjs`).
+Mechanical token scales (`text_size`, `rounded`, `h`, spacing, hex allowlist, overlay radii/type, HTML palette) live in `scripts/check-design-tokens.mjs`. Structural GPUI/overlay/backdrop invariants live in `scripts/lint-invariants.mjs`. Layout dimensions live in `overlay/layouts/herdr-powertools.json`. Do not duplicate those numbers here.
 
-> Rules already enforced by `scripts/lint-invariants.mjs` are cited by rule ID (`LINT-*`), never duplicated in `AGENTS.md` (which stays `<= 600 B` per `LINT-DOC-1`).
+## 1. Design System Roles
 
-## 1. Design System Choice
-
-| System | Role in Herdr Workbench | Concrete Rule Adopted |
+| System | Role | Concrete Judgment Rule |
 | :--- | :--- | :--- |
-| **Microsoft Fluent 2** | Desktop tool density & `4px` grid | Strict `4px` spacing/height rhythm (aligned with `pane_gaps: off / 4 / 8 / 12`), calm bordered hierarchy, clear focus/active/disabled states |
-| **IBM Carbon** | High-density lists & virtualized rows | Compact consistent row heights, monospace tabular metrics, clear keylines across `session-manager`, `git-panel`, `file-explorer`, `agent-usage` |
-| **Apple HIG** | Native macOS window chrome & restraint | Titlebar-free layout with `traffic_lights: [12, 16]`, progressive disclosure (details in side panel/popover, not crammed into rows), crisp hierarchy |
-| **Google Material Design 3** | Adaptive pane behavior | Adapt by **pane width** (`on_size_change` / compact checks), not assumptions about full-screen width; keep `List-Detail` and `Supporting Pane` resilient when panes shrink |
+| **Fluent 2** | Desktop density | Strict `4px` rhythm, calm bordered hierarchy, distinct focus/active/disabled states |
+| **Carbon** | High-density lists | Compact consistent rows, monospace tabular metrics for SHAs, counts, latencies, ports, line numbers |
+| **Apple HIG** | Native macOS chrome | Titlebar-free layout, progressive disclosure in side panel/popover rather than crammed rows |
+| **Material 3** | Adaptive panes | Adapt by pane width (`on_size_change` / compact flags), never full-screen width assumptions |
 
-## 2. GPUI Surface Tokens (`overlay/mods/*/main.js`)
+## 2. Color & State Semantics
 
-### 2.1 Color — Always Theme-Driven (Zero Hardcoded Palette Hexes)
+- Always read theme roles (`t.foreground`, `t.accent`, `t.dim`, `t.muted`, `t.border`, `t.hover`, `t.selected`, `t.background`, `t.popover`, `t.solid_foreground`) so light and dark themes stay coherent.
+- Never signal state by color alone; pair status dots with short text labels or distinct icons (`running`, `waiting`, `unread`, `failed`, `suspended`).
+- Use whitespace and `t.border` hairlines before adding nested bordered boxes; keep inter-group gap `>= 2x` intra-group gap.
 
-GPUI mods must read colors from `cx.theme().colors` / `Theme` (`gpui-kit.d.ts`) so both light and dark Herdr themes stay coherent.
+## 3. Narrow-Pane Adaptation
 
-- **`gpui-base` `ColorToken` roles:** `background`, `foreground`, `surface`, `surface_foreground`, `primary`, `primary_foreground`, `secondary`, `secondary_foreground`, `muted`, `muted_foreground`, `accent`, `accent_foreground`, `destructive`, `destructive_foreground`, `border`, `input`, `ring`, `selection`.
-- **Host theme properties currently used across mods:** `t.foreground`, `t.accent`, `t.dim`, `t.muted`, `t.border`, `t.hover`, `t.selected`, `t.background`, `t.popover`.
+- Keep root containers `.size_full().min_w(0).min_h(0).overflow_hidden()` so narrow panes clip instead of overflowing siblings.
+- Hide secondary metadata/labels first and preserve identifying name, status, and primary affordance with ellipsis truncation.
+- Preserve fixed toolbar height across compact and wide modes (reference: `overlay/mods/web-viewer/main.js`).
 
-Hard color invariants:
-- **No raw hex alpha concatenation** (`t.xxx + "22"` or `color + "33"`): enforced by `LINT-GPUI-3`. Use the repo's `tint()` helper with valid concrete hex strings.
-- **No tinting `t.selected` or `t.hover`**: enforced by `LINT-GPUI-TINT-SELECTED` (use `t.selected` directly or `tint(t.accent, "16")`).
-- **Translucent modal scrims** (`#00000028` / `#00000038`) are the only acceptable neutral hex literals inside GPUI modal backdrops.
-- **Never signal state by color alone**: pair status dots with short text labels or distinct icons (`running`, `waiting`, `unread`, `failed`, `suspended`).
+## 4. Secondary & Tertiary Surface Rationale
 
-### 2.2 Typography (`TypographyTokens`)
+- **Shadow DOM overlay (`annotator-overlay.js`):** Injected into arbitrary third-party pages, so isolation is mandatory: Shadow DOM + `adoptedStyleSheets` (no inline `style` attrs), no `window.prompt`/`window.alert`, deterministic light panel tokens, system font stack, idempotent re-injection.
+- **HTML / DocView previews:** Bright neutral canvas, single teal accent, zero external CDN loads, responsive from narrow side panels (`>= 320px`) to full browser width (`>= 1200px`).
 
-Read `TypographyTokens` (`sans`, `mono`, `xs`, `sm`, `md`, `lg`, `xl`, `mono_md`) whenever the host API provides them. When explicit sizes are required inside compact GPUI mods, snap to these **5 steps** (stop adding half-pixel steps like `9.5`, `10.5`, `11.5`, `12.5`):
+## 5. Verification
 
-| Step | Size | Line Height | Weight | Usage |
-| :--- | :--- | :--- | :--- | :--- |
-| `xs` | `10px` | `14px` | `500` | Micro badges, keyboard hints, compact counters |
-| `sm` | `11px` | `15px` | `400–500` | Dense sidebar rows, timestamps, metadata |
-| `md` (base) | `12px` | `17px` | `400–500` | Primary list rows, buttons, inputs, diff/panel body |
-| `lg` | `13px` | `18px` | `600` | Panel section headers, card titles, dialog headings |
-| `xl` | `15px` | `20px` | `600` | Empty-state titles, primary modal headings |
-
-Use `mono` + tabular alignment for branch names, SHAs, token counts, latencies, ports, and line numbers.
-
-### 2.3 Spacing Scale (`SpacingTokens`, `4px` Base)
-
-- Core scale: `0 · 2 (micro) · 4 · 6 (tight icon-label only) · 8 · 12 · 16 · 20 · 24 px`.
-- Layout `pane_gaps` choice in `overlay/layouts/herdr-powertools.json`: `"off" | "4" | "8" | "12"` (strictly `4px` multiples).
-- Inter-group gap should be `>= 2x` intra-group gap; prefer whitespace and `t.border` hairlines over nested bordered boxes.
-
-### 2.4 Border Radius (`RadiusTokens`)
-
-| Role | Target px | Usage |
-| :--- | :--- | :--- |
-| `none` | `0px` | Flush split dividers, full-bleed rows |
-| `sm` | `4px` | Micro badges, inline tags, code chips, hover highlights |
-| `md` | `6px` | Buttons, inputs, list row selections, compact cards |
-| `lg` | `8px` | Popovers, menus, dialogs, embedded cards |
-| `pane` | `11px` | Outer split pane/panel corners (locked in `herdr-powertools.json`) |
-| `full` | `9999px` | Status dots, avatars |
-
-Avoid introducing ad-hoc `3px`, `5px`, `7px`, or `9px` radii in new GPUI components.
-
-### 2.5 Chrome & Pane Layout Metrics (`overlay/layouts/herdr-powertools.json`)
-
-| Region | Default Size | Min / Max | Notes |
-| :--- | :--- | :--- | :--- |
-| `sidebar` | `268px` | `44 – 480px` | Folds to rail (`44px`) or hides per `sidebar_button` option |
-| `sidebar-top` / `tabs` | `46px` | fixed | `window_drag: true` on macOS with `traffic_lights: [12, 16]` |
-| `sidebar-footer` | `32px` | fixed | Quiet utility actions |
-| `wide-files-panel` | `348px` | `200 – 680px` | File explorer + project search |
-| `panel` | `368px` | `280 – 1800px` | Secondary inspector / Git / DocView / Web panel |
-| `status-row` | `28px` | fixed | Status strip + `back-and-forward` (`76px`) + `quick-actions` (`34px`) |
-| `terminal_padding` | `[6, 18]` | fixed | Vertical `6px`, horizontal `18px` |
-| `sheet-left/right-margin` | `8px` | fixed | Outer sheet breathing room |
-
-Control & row heights (snap new controls to `4px` grid):
-- Compact badge / icon chip: `16px` or `20px`
-- Dense list row / toolbar icon button: `24px` or `28px`
-- Standard button / input / tab item: `28px` or `32px`
-- Primary modal action / prominent header row: `36px`
-
-### 2.6 Narrow-Pane Adaptation (In Place of Viewport Breakpoints)
-
-Resizable Herdr panes must respond to **their own container width**, not the OS window width:
-- Keep root containers `.size_full().min_w(0).min_h(0).overflow_hidden()` so narrow panes clip gracefully instead of overflowing sibling panels.
-- Example standard (`overlay/mods/web-viewer/main.js:720`): collapse horizontal padding (`8px -> 6px`) and gap (`6px -> 4px`) when `narrow` is true, and always preserve toolbar height (`TOOLBAR_HEIGHT`).
-- Hide secondary metadata/labels first, keep identifying name + status + primary affordance visible; truncate with ellipsis and offer full text via tooltip or detail view.
-
-## 3. Secondary Surface: Browser-Injected Overlay (`annotator-overlay.js`)
-
-Because this overlay injects into arbitrary third-party web pages, strict isolation rules apply:
-- **100% Shadow DOM + `adoptedStyleSheets`** (zero inline `style="..."` attrs; CSP/sandbox-proof — `LINT-OVERLAY-1`).
-- **Frame & shadow piercing:** maintain `CHILD_FRAME_PICKER` (`LINT-OVERLAY-2`).
-- **No native blocking popups:** forbid `window.prompt` / `window.alert` (`LINT-OVERLAY-1`).
-- **Deterministic light panel tokens:** crisp `#ffffff` panel, `#f8fafc` cards, `#cbd5e1` / `#e2e8f0` hairlines, `#0f172a` ink, `#64748b` muted copy, `#2563eb` selection/focus highlight, `#ef4444` pin badge; snap new radii to `4 / 6 / 8 / 12px` and keep fonts on the system stack (`-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif`).
-- **Idempotent re-injection** and bounded DOM/list growth (`LINT-OVERLAY-1`).
-
-## 4. Tertiary Surface: HTML / DocView Previews
-
-For any standalone HTML generated inside `overlay/mods/docview/` or `overlay/mods/file-editor/`:
-- Bright crisp canvas (`#f7f8fa`), white surface cards (`#ffffff`), `1px` border (`#e6e9ef`), single teal accent (`#0f766e`), zero external CDN loads.
-- Responsive across narrow side panels (`>= 320px`) and full browser width (`>= 1200px`).
-- Align NSPanel/backdrop frames to `panel.backingScaleFactor` rather than integer `.rounded()` (`LINT-OV-1`), and use `computeAlignedBackdropBox()` instead of unaligned `image(...).size_full()` (`LINT-OV-1`).
-
-## 5. Hard GPUI & UI Invariants (Enforced by `scripts/lint-invariants.mjs`)
-
-Do not bypass these; check `scripts/lint-invariants.mjs` for full patterns:
-- `LINT-GPUI-1`: `v_virtual_list()` must pass all 5 required arguments.
-- `LINT-GPUI-2` / `LINT-GPUI-5`: No nonexistent `.track` on `Scrollbar`; never pair `.overflow_y_scrollbar()` with sibling `Scrollbar.vertical()`.
-- `LINT-GPUI-3`: Zero raw hex alpha concatenation on color tokens.
-- `LINT-GPUI-4`: No inline event handlers inside `v_virtual_list` renderers.
-- `LINT-GPUI-6`: No `InputState.new()` / `TextareaState.new()` inside render paths; scroll containers must use stable constant IDs (prevents tree flicker and scroll jump).
-- `LINT-GPUI-TINT-SELECTED`: Never pass `t.selected` or `t.hover` to `tint()`.
-- `LINT-OVERLAY-1/2`: CSP-safe `adoptedStyleSheets`, idempotent injection, iframe piercing.
-- `LINT-OV-1`: Backing-scale snapping and aligned backdrop geometry.
-- `LINT-DOC-1`: Root `AGENTS.md` must stay `<= 600` bytes.
-
-## 6. Design Token Enforcement Status
-
-All 31 mods across GPUI (`overlay/mods/*/`), Secondary Shadow DOM (`annotator-overlay.js`), and Tertiary HTML/Mermaid (`html-daemon.mjs`) have converged to 0 token violations and are permanently enforced by `scripts/check-design-tokens.mjs` (wired into `scripts/lint-invariants.mjs` as `LINT-DESIGN-1`).
-
-| Category | Enforced Standard | Gate Rule |
-| :--- | :--- | :--- |
-| `text_size(...)` steps | `10 / 11 / 12 / 13 / 15px` | `DESIGN-TYPE-1` |
-| `rounded*(...)` values | `0 / 4 / 6 / 8 / 11 / 9999px` | `DESIGN-RADIUS-1` |
-| Control `h(12..44)` heights | `16 / 20 / 24 / 28 / 32 / 36px` | `DESIGN-HEIGHT-1` |
-| Spacing `gap* / p* (<=32)` | `0 / 2 / 4 / 6 / 8 / 12 / 16 / 20 / 24px` | `DESIGN-SPACE-1` |
-| Hardcoded Hex & Secondary/Tertiary | Theme tokens + documented allowlist, §3 Shadow DOM, §4 Teal/Neutral HTML | `DESIGN-COLOR-1`, `DESIGN-OVERLAY-*`, `DESIGN-HTML-*` |
-
-## 7. Design → Build → Verify Workflow
-
-1. **Read** `DESIGN.md`, `CLAUDE.md`, and `AGENTS.md` before changing any mod, layout, or overlay surface.
-2. **Branch & worktree** per `CLAUDE.md` (check `git status`, `git log -3`, `git worktree list`; Mutagen syncs `.git` with remote mac).
-3. **Run mandatory local checks** after edits:
-   ```bash
-   node scripts/lint-invariants.mjs && node scripts/check-privacy.mjs && node --test --test-concurrency=4 tests/*.test.mjs && bash install.sh --skip-tests
-   ```
-4. **Live GUI + SSH verification** (never run foreground GUI tests on the user's primary local desktop; verify macOS on remote mac and Windows on win test host via SSH from main machine):
-   - Reload Herdr and confirm `herdr-app status` returns `errors: []`.
-   - Exercise real interactions: reload, trigger, feedback, switch pane/tab and return, narrow/wide resize, light & dark theme readability, zero clipping or flicker.
-   - Mark any Windows step not yet executed from remote mac as `待总机验收`.
-5. **Finish** in the background via `node scripts/finish-work.mjs <branch...>` (agents do not push).
+Run the checks in `AGENTS.md` (which invoke `scripts/check-design-tokens.mjs` via `scripts/lint-invariants.mjs`), then follow `CLAUDE.md` for live macOS/Windows verification (reload, trigger, feedback, switch/return, narrow/wide resize, light/dark readability, zero clipping or flicker).

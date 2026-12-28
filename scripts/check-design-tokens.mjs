@@ -16,7 +16,7 @@ export const VALID_RADII = new Set([0, 4, 6, 8, 11, 9999]);
 export const VALID_HEIGHTS = new Set([16, 20, 24, 28, 32, 36]);
 export const VALID_SPACING = new Set([0, 2, 4, 6, 8, 12, 16, 20, 24]);
 
-// Explicitly approved semantic/functional hex allowlist (see DESIGN.md & docs/ui-refactor-log.md).
+// Explicitly approved semantic/functional hex allowlist (see DESIGN.md).
 const GLOBAL_SCRIM_HEX = new Set(["#00000028", "#00000038", "#00000000"]);
 const MOD_HEX_ALLOWLIST = {
   // Windows 11 Fluent close-button hover red & WCAG contrast-pick fallback

@@ -28,7 +28,7 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-重启 Herdr 后按 `Ctrl+Shift+L` 或执行 `herdr-app.exe do layout.switch --name herdr-powertools` 切换至 **Power Tools**。
+重启 Herdr 后执行 `herdr-app.exe do layout.switch --name herdr-powertools` 切换至 **Power Tools**；`Ctrl+Shift+L` 用于确认当前布局已锁定。
 
 ### macOS
 
@@ -79,7 +79,7 @@ flowchart LR
 
 ### 2. Files 统一文件树与 DocView 多格式预览（`file-explorer` / `file-editor` / `docview`）
 
-- **44 种格式即点即看**：覆盖 PDF、Word/PPT、Excel/CSV、Markdown、HTML 与多格式图片，Docs 标签页自动按类型聚合项目文档。
+- **43 种格式即点即看**：覆盖 PDF、Word/PPT、Excel/CSV、Markdown、HTML 与多格式图片，Docs 标签页自动按类型聚合项目文档。
 - **进入此目录与手动刷新**：本地与 SSH 任意子目录均可通过行尾 `进入 ›`、双击、右键 `进入此目录` 或 `⌘↓`（Windows/Linux `Ctrl+↓`）临时置顶为目录树根；`⌘↑` / `↑` 返回上级，`重置` 回到 Space 根目录。工具栏提供手动 `↻` 刷新，远端文件读取启用 SWR 缓存与条件树同步，SSH 大文件（>8 MB）完整流式传输。
 - **零 `sh` 原生加速**：Windows 11 下文件浏览、中文路径检索、大小写重命名与回收站恢复全程原生 Node 执行；PDF 与 Office 由 Poppler + LibreOffice 后台高 DPI 渲染并缓存复开，底部 **`Ask agent`** 可写一句问题，选一个运行中的 Agent 来解读文档。
 
@@ -159,7 +159,7 @@ flowchart LR
 
 | 场景 | macOS | Windows 11 | 功能 |
 | :--- | :--- | :--- | :--- |
-| **切换布局** | `Cmd+Shift+L` | `Ctrl+Shift+L` | 切换 `herdr-powertools` 布局 |
+| **布局锁定提示** | `Cmd+Shift+L` | `Ctrl+Shift+L` | 提示 `herdr-powertools` 布局已锁定（切换请用 `herdr-app do layout.switch --name herdr-powertools`） |
 | **命令面板** | `Cmd+Shift+P` | `Ctrl+Shift+P` | 打开命令面板（含 `Agent Launch Profiles`） |
 | **工作台宽屏标签** | `Ctrl+Cmd+G/S/K/T/B` | `Ctrl+Alt+G/S/K/T/B` | 独立宽屏 Git / 会话 / Prompt / 定时 / 网页 |
 | **右侧抽屉面板** | `Cmd+Shift+G/S/K/T/B` | `Ctrl+Shift+G/S` · `Alt+Shift+K/T/B` | 开关右侧 Git / 会话 / Prompt / 定时 / 网页面板 |
@@ -187,7 +187,7 @@ flowchart LR
 
 ---
 
-## 支持的文档格式（44 种扩展名，6 大分类）
+## 支持的文档格式（43 种扩展名，6 大分类）
 
 | 分类标签 | 支持扩展名 |
 | :--- | :--- |
@@ -212,11 +212,11 @@ flowchart LR
 | 工具 | 级别 | 用途 |
 | :--- | :---: | :--- |
 | **`node` (>= 22.5)** | 必需 | 渲染 / 索引 / 定时 / 标注守护进程与内置 `node:sqlite` |
+| **`herdr-app`** | 必需 | Herdr Desktop CLI 与 Mod 校验 |
 | **`ripgrep` (`rg`)** | 推荐 | Docs 索引、Go to File、Project Search |
 | **`libreoffice` (`soffice`)** + **`poppler` (`pdftoppm`)** | 推荐 | Office / PDF 高清逐页预览（DocView） |
-| **Chrome / Chromium / Brave / Edge**（任一） | 推荐 | HTML 快照与 Mermaid 图预览 |
 | **`gh` / `glab`** | 推荐 | GitHub PR / GitLab MR 工作台 |
-| **`terminal-browser`** | 可选 | 内置浏览器降级兜底（macOS 默认 `WKWebView`，Windows 默认 Chrome/Edge 画面，缺失自动降级系统浏览器） |
+| **`terminal-browser`** | 推荐 | 内置浏览器降级兜底（macOS 默认 `WKWebView`，Windows 默认 Chrome/Edge 画面，缺失自动降级系统浏览器） |
 | **`sips` / `imagemagick`** | 可选 | `heic / avif / ico / tiff` 转码预览 |
 | **`hopback` (`hb`)** | 可选 | 跨 Agent 会话搜索与恢复兜底 |
 

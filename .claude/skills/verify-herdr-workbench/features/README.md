@@ -8,7 +8,7 @@ How to reach and prove each user-facing feature. Read the matching file before d
 - `V`, the seed data and the evidence folder are described in [SKILL.md](../SKILL.md).
 - `D=~/.cache/wb-verify/run/home/demo` is the fixture repo.
 - Never drive a window that this run did not start.
-- UI layout and tokens follow `DESIGN.md`, enforced by `node scripts/check-design-tokens.mjs` (wired into `scripts/lint-invariants.mjs` as `LINT-DESIGN-1`). Check narrow minimum widths where noted: `sidebar` (`44px`), `wide-files-panel` (`200px`), and right `panel` (`280px`).
+- UI layout and tokens follow `DESIGN.md`, enforced by `scripts/check-design-tokens.mjs` (via `scripts/lint-invariants.mjs`). Check narrow minimum widths where noted: `sidebar` (`44px`), `wide-files-panel` (`200px`), and right `panel` (`280px`).
 
 ## Driving conventions
 

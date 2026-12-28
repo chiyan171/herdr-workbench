@@ -958,17 +958,18 @@ if (/\bthis\.hovered\b|\bhovered\s*\?\s*this\.button/.test(pnMainSrc)) {
   fail(pnMainRel, 1, "LINT-UI-PANE-CONTROLS", "pane-names/main.js must not gate split/zoom/close buttons on hover state (causes layout shift)");
 }
 
-// LINT-DOC-1: Keep root AGENTS.md minimal (<= 600 bytes) — enforce invariants in lints/tests, not prose
-const agentsPath = path.join(REPO_ROOT, "AGENTS.md");
-if (fs.existsSync(agentsPath)) {
-  const agentsBytes = fs.statSync(agentsPath).size;
-  if (agentsBytes > 600) {
-    fail("AGENTS.md", 1, "LINT-DOC-1", `AGENTS.md is ${agentsBytes} B (> 600 B budget); convert enforceable rules into lints/tests instead of adding prose`);
+// LINT-DOC-1: Keep root/core instructions compact — enforce invariants in lints/tests, not prose
+for (const [rel, maxBytes] of [["AGENTS.md", 600], ["CLAUDE.md", 3200], ["DESIGN.md", 7200]]) {
+  const abs = path.join(REPO_ROOT, rel);
+  if (!fs.existsSync(abs)) continue;
+  const bytes = fs.statSync(abs).size;
+  if (bytes > maxBytes) {
+    fail(rel, 1, "LINT-DOC-1", `${rel} is ${bytes} B (> ${maxBytes} B budget); convert enforceable rules into lints/tests instead of adding prose`);
   }
 }
 
 // LINT-DOC-2: what docs claim about checks is itself checked — protected guards still exist, every invariant
-// a doc cites exists, and the README's mod count is the real one.
+// a doc cites exists, skill map links resolve, and README counts/bindings match source.
 {
   const testsDir = path.join(REPO_ROOT, "tests");
   const sources = [fs.readFileSync(fileURLToPath(import.meta.url), "utf8")];
@@ -978,18 +979,50 @@ if (fs.existsSync(agentsPath)) {
   for (const id of missingInvariantIds(PROTECTED_INVARIANT_IDS, sources)) {
     fail("scripts/lint-invariants.mjs", 1, "LINT-DOC-2", `protected invariant ${id} no longer exists as a lint rule or test; restore it instead of deleting the guard`);
   }
-  for (const doc of ["AGENTS.md", "README.md"]) {
+  const checkedDocs = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "DESIGN.md",
+    "README.md",
+    ".claude/skills/verify-herdr-workbench/SKILL.md",
+    ".claude/skills/verify-herdr-workbench/features/README.md",
+  ];
+  for (const doc of checkedDocs) {
     const abs = path.join(REPO_ROOT, doc);
     if (!fs.existsSync(abs)) continue;
     const text = fs.readFileSync(abs, "utf8");
     for (const id of missingInvariantIds(citedInvariantIds(text), sources)) {
       fail(doc, 1, "LINT-DOC-2", `${doc} cites ${id}, which no lint rule or test defines`);
     }
+    if (doc.endsWith("features/README.md")) {
+      const base = path.dirname(abs);
+      for (const m of text.matchAll(/\[[^\]]+\]\(([^)#]+\.md)\)/g)) {
+        if (!fs.existsSync(path.resolve(base, m[1]))) {
+          fail(doc, lineAt(text, m.index), "LINT-DOC-2", `broken feature map link: ${m[1]}`);
+        }
+      }
+    }
     if (doc === "README.md") {
       const claimed = /(\d+) 个 Mod/.exec(text);
       if (claimed && Number(claimed[1]) !== mods.length) fail(doc, lineAt(text, claimed.index), "LINT-DOC-2", `README says ${claimed[1]} mods; overlay/mods has ${mods.length}`);
       const count = /全部 (\d+) 项/.exec(text);
       if (count) fail(doc, lineAt(text, count.index), "LINT-DOC-2", "README hardcodes a test count that goes stale; say what the command runs instead");
+      const extTable = /## 支持的文档格式[\s\S]*?(?=\n## )/.exec(text);
+      if (extTable) {
+        const uniqueExts = new Set([...extTable[0].matchAll(/`(\.[a-z0-9]+)`/gi)].map((m) => m[1].toLowerCase()));
+        for (const m of text.matchAll(/(\d+) 种(?:格式|扩展名)/g)) {
+          if (Number(m[1]) !== uniqueExts.size) {
+            fail(doc, lineAt(text, m.index), "LINT-DOC-2", `README claims ${m[1]} formats/extensions; table lists ${uniqueExts.size} unique extensions`);
+          }
+        }
+      }
+      const keysPath = path.join(REPO_ROOT, "overlay/keys.json");
+      if (fs.existsSync(keysPath) && /切换布局.*(?:Cmd|Ctrl)\+Shift\+L/.test(text)) {
+        const keys = JSON.parse(fs.readFileSync(keysPath, "utf8"));
+        if (keys.global?.["cmd-shift-l"] === "spaces-sidebar.layout-locked") {
+          fail(doc, 1, "LINT-DOC-2", "README says Cmd/Ctrl+Shift+L switches layout, but overlay/keys.json binds cmd-shift-l to spaces-sidebar.layout-locked");
+        }
+      }
     }
   }
 }
