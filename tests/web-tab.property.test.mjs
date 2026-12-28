@@ -121,7 +121,7 @@ async function world(rnd) {
     t.on.on_size_change({ width, height }, cx);
   };
   const { default: WebViewer } = await import(`../overlay/mods/web-viewer/main.js?world=${run += 1}`);
-  W.VERSION = 12;
+  W.VERSION = Number(/DAEMON_VERSION = (\d+)/.exec((await import("node:fs")).readFileSync(new URL("../overlay/mods/web-viewer/native/herdr-webview.swift", import.meta.url), "utf8"))[1]);
   W.open = (space, to) => {
     W.props = { url: to };
     const t = { id: `t${W.tabs.length + 1}`, space, view: new WebViewer(), want: to, pressed: 0 };

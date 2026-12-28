@@ -298,7 +298,7 @@ export function createFastHcRunner({
       return {
         code: typeof e?.code === "number" ? e.code : (e?.code === "ENOENT" ? 127 : 1),
         stdout: String(e?.stdout ?? ""),
-        stderr: String(e?.stderr ?? e?.message ?? ""),
+        stderr: String(e?.stderr || e?.message || ""),
       };
     }
   };
