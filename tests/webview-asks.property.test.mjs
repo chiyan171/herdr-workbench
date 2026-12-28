@@ -1835,8 +1835,9 @@ test("agent 19: only the person opens the file chooser, and 停止 also ends wha
   await js("f.click(); return 1"); // still after the agent's click
   await probe({ do: "click", ...await spot("pick") });
   await until("the person's file", async () => (await title("z")) === "mine.txt");
-  // The agent's click asks a server first, and the chooser would come in the person's turn.
-  const late = `<input type=file id=f hidden onchange="document.title = this.files[0].name"><button onclick="window.went = true; fetch('/wait?ms=1200&then=/plain').then(() => f.click())">Attach</button><button id=own onclick="f.click()">Own</button><button id=slow onclick="fetch('/wait?ms=1500&then=/plain').then(() => f.click())">Slowly</button><textarea id=t style="display:block"></textarea>`;
+  // The agent's click triggers a delayed chooser, which arrives in the person's turn.
+  // macOS 26.2 WebKit drops file-chooser activation across fetch() and past ~1s, so use setTimeout(800).
+  const late = `<input type=file id=f hidden onchange="document.title = this.files[0].name"><button onclick="window.went = true; setTimeout(() => f.click(), 800)">Attach</button><button id=own onclick="f.click()">Own</button><button id=slow onclick="setTimeout(() => f.click(), 800)">Slowly</button><textarea id=t style="display:block"></textarea>`;
   for (const end of ["a press", "停止"]) {
     await given(late, "z");
     const attach = press1("Attach");

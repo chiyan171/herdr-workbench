@@ -13,21 +13,21 @@ const AT_ONCE = 32;
 const normSlash = (p) => String(p ?? "").replace(/\\/g, "/");
 
 function findRg() {
-  const h = os.homedir();
-  const cands = process.platform === "win32"
-    ? [
-      path.join(h, "AppData", "Local", "Programs", "ripgrep", "rg.exe"),
-      path.join(h, "scoop", "shims", "rg.exe"),
-      path.join(h, ".cargo", "bin", "rg.exe"),
-      "C:\\Program Files\\ripgrep\\rg.exe",
-      "rg.exe",
-      "rg",
-    ]
-    : ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "rg"];
-  for (const c of cands) {
-    if (c === "rg" || c === "rg.exe") return c;
-    if (fs.existsSync(c)) return c;
+  if (process.platform !== "win32") return "rg";
+  for (const dir of (process.env.PATH || "").split(path.delimiter).filter(Boolean)) {
+    for (const exe of ["rg.exe", "rg"]) {
+      const full = path.join(dir, exe);
+      if (fs.existsSync(full)) return full;
+    }
   }
+  const h = os.homedir();
+  const cands = [
+    path.join(h, "AppData", "Local", "Programs", "ripgrep", "rg.exe"),
+    path.join(h, "scoop", "shims", "rg.exe"),
+    path.join(h, ".cargo", "bin", "rg.exe"),
+    "C:\\Program Files\\ripgrep\\rg.exe",
+  ];
+  for (const c of cands) if (fs.existsSync(c)) return c;
   return "rg";
 }
 

@@ -9,7 +9,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 12
+let DAEMON_VERSION = 13
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -1164,6 +1164,25 @@ final class Downloads: NSObject, WKDownloadDelegate {
     var mark = URLResourceValues(), file = url
     mark.quarantineProperties = [kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload as String, kLSQuarantineAgentNameKey as String: "Herdr"]
     try? file.setResourceValues(mark)
+    // macOS 26.2 drops kLSQuarantineAgentNameKey via URLResourceValues; fill field 3 directly when empty.
+    url.path.withCString { cPath in
+      let name = "com.apple.quarantine"
+      let len = getxattr(cPath, name, nil, 0, 0, 0)
+      var fields = ["0081", String(Int(Date().timeIntervalSince1970), radix: 16), "", UUID().uuidString]
+      if len > 0 {
+        var buf = [UInt8](repeating: 0, count: len)
+        if getxattr(cPath, name, &buf, len, 0, 0) == len,
+           let cur = String(bytes: buf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+          let parts = cur.split(separator: ";", omittingEmptySubsequences: false).map(String.init)
+          if parts.count == 4 { fields = parts }
+        }
+      }
+      if fields[2].isEmpty {
+        fields[2] = "Herdr"
+        let out = fields.joined(separator: ";")
+        out.withCString { _ = setxattr(cPath, name, $0, out.utf8.count, 0, 0) }
+      }
+    }
     at?.say("已下载到“下载”文件夹：\(url.lastPathComponent)", buttons: ["关闭", "在访达中显示"]) { if $0 == "在访达中显示" { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
   }
 
@@ -1496,7 +1515,12 @@ final class TabSlot: Page, WKScriptMessageHandler {
     webView.callAsyncJavaScript(AGENT_JS, arguments: given, in: frame, in: ANNOTATOR_WORLD) { answer in
       switch answer {
       case .success(let value): then(value as? [String: Any] ?? no("The page gave no answer."))
-      case .failure(let error): then(["error": "The page gave no answer.", "gone": (error as? WKError)?.code == .javaScriptInvalidFrameTarget])
+      case .failure(let error):
+        let ns = error as NSError
+        let unscripted = frame != nil
+          && ns.code == WKError.javaScriptExceptionOccurred.rawValue
+          && (ns.userInfo["WKJavaScriptExceptionMessage"] as? String) == "Cannot execute JavaScript in this document"
+        then(["error": "The page gave no answer.", "gone": (error as? WKError)?.code == .javaScriptInvalidFrameTarget, "unscripted": unscripted])
       }
     }
   }
@@ -1564,7 +1588,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
     guard let sites = frameSites else { done(no("This page came back from the history, so it is not known what the frames in it show. Open its address again, then take the picture.")); return }
     let page = pages
     everywhere("sights") { [weak self] sights in
-      if let bad = sights.first(where: { $0["error"] != nil }) { done(bad); return }
+      if let bad = sights.first(where: { $0["error"] != nil && $0["unscripted"] as? Bool != true }) { done(bad); return }
       func next(_ left: [String]) {
         guard let self = self else { return }
         if let one = left.first {
@@ -1574,7 +1598,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
         self.picture { image, why in
           // What was looked at before the person's answers must still be what the picture shows.
           self.everywhere("sights") { after in
-            if let bad = after.first(where: { $0["error"] != nil }) { done(bad); return }
+            if let bad = after.first(where: { $0["error"] != nil && $0["unscripted"] as? Bool != true }) { done(bad); return }
             guard self.pages == page, self.frameSites == sites, sitesIn(after) == sitesIn(sights) else { done(no(AGENT_MOVED)); return }
             if let why = go() { done(why); return }
             done(self.noted(savePicture(image.map { NSImage(cgImage: $0, size: .zero) }, to: body["path"] as? String ?? "") ?? no(image == nil ? why : "The picture could not be saved.")))
@@ -1604,8 +1628,8 @@ final class TabSlot: Page, WKScriptMessageHandler {
   /// Where the page and its frames show what an agent may not see, or nil when one of them does not say.
   private func covers(_ then: @escaping ([CGRect]?) -> Void) {
     everywhere("cover") { all in
-      if all.contains(where: { $0["cover"] == nil }) { then(nil); return }
-      let lost = all.contains { $0["lost"] as? Bool == true }
+      if all.contains(where: { $0["cover"] == nil && $0["unscripted"] as? Bool != true }) { then(nil); return }
+      let lost = all.contains { $0["lost"] as? Bool == true || $0["unscripted"] as? Bool == true }
       let places = all.flatMap { one in (lost ? ["cover", "frames"] : ["cover"]).flatMap { one[$0] as? [[Double]] ?? [] } }
       then(places.filter { $0.count == 4 }.map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) })
     }

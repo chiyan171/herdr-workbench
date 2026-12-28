@@ -767,7 +767,7 @@ export default class Files extends View {
     const bin = `${appHome()}/data/web-viewer/herdr-webview`;
     const root = `${appHome()}/data/web-viewer`;
     const sf = `${root}/daemon.json`;
-    const HOST_VERSION = 12; // DAEMON_VERSION in herdr-webview.swift
+    const HOST_VERSION = 13; // DAEMON_VERSION in herdr-webview.swift
     cx.spawn(async (cx) => {
       const readWv = async () => {
         try {
