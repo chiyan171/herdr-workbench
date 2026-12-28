@@ -325,7 +325,7 @@ function runTests(dir, files, concurrency, log, { pattern = "" } = {}) {
   const started = Date.now();
   const r = spawnSync(process.execPath, args, { cwd: dir, env: cleanEnv(), stdio: ["ignore", log, log], timeout: 5_400_000 });
   const elapsedSec = (Date.now() - started) / 1000;
-  const rawFails = [], executedCounts = new Map(), pathTotals = new Map(), idOkByRel = new Map();
+  const rawFails = [], executedCounts = new Map(), pathTotals = new Map(), idOkByRel = new Map(), ranByRel = new Map();
   let fileRan = 0, globalRan = 0, sawFileSum = false, sawGlobal = false, cancelled = 0;
   const stripDir = (s) => String(s).replaceAll(dir + path.sep, "");
   for (const line of fs.readFileSync(out, "utf8").split("\n").filter(Boolean)) {
@@ -355,7 +355,9 @@ function runTests(dir, files, concurrency, log, { pattern = "" } = {}) {
       }
     } else if (kind === "sum") {
       sawFileSum = true;
-      fileRan += Number(a) || 0;
+      const n = Number(a) || 0;
+      fileRan += n;
+      if (rel) ranByRel.set(rel, (ranByRel.get(rel) || 0) + n);
       cancelled += Number(c) || 0;
     } else if (kind === "gsum") {
       sawGlobal = true;
@@ -376,19 +378,21 @@ function runTests(dir, files, concurrency, log, { pattern = "" } = {}) {
   if (r.signal || !sawGlobal || (r.status !== 0 && !entries.length)) {
     stop(`the test run did not finish (${r.error?.message || r.signal || `exit ${r.status}`})`);
   }
-  return { entries, failedCounts: countKeys(entries), executedCounts, pathTotals, idOkByRel, ranCount, cancelled, elapsedSec, status: r.status };
+  return { entries, failedCounts: countKeys(entries), executedCounts, pathTotals, idOkByRel, ranByRel, ranCount, cancelled, elapsedSec, status: r.status };
 }
 
 const missingTargets = (item, res) => {
   const miss = [];
   const relOk = res.idOkByRel.get(item.rel) ?? true;
+  const relRan = res.ranByRel?.get(item.rel) ?? res.ranCount;
+  const relHasFail = res.entries.some((e) => e.rel === item.rel);
   for (const [idKey, info] of item.targetCounts) {
     if (info.role === "wrap") {
-      if (res.entries.length === 0 && res.ranCount === 0) miss.push(info.label);
+      if (!relHasFail && relRan === 0) miss.push(info.label);
       continue;
     }
     if (info.role === "filehook") {
-      if (res.ranCount === 0 && (res.failedCounts.get(idKey) || 0) < info.need) miss.push(info.label);
+      if (relRan === 0 && (res.failedCounts.get(idKey) || 0) < info.need) miss.push(info.label);
       continue;
     }
     const prevTotal = item.pathTotals.get(`${item.rel}\0${info.pathKey}`) || 1;
@@ -413,9 +417,9 @@ const missingTargets = (item, res) => {
 // - R3 (`onBase: true`): files in `forceFullFiles` (confirmed full-file in R2) go straight to full file;
 //   missing file stays fresh; clean 0-hit stays fresh (fail closed, no full rerun); cancelled full-file stops;
 //   any targeted hit on base (pass or fail) escalates to full file to rule out order/init dependencies.
-function runReruns(dir, plan, log, { onBase = false, forceFullFiles = new Set() } = {}) {
-  const entries = [], fullFileSet = new Set(), pathTotals = new Map(), idOkByRel = new Map(), metaByKey = new Map();
-  let elapsedSec = 0, targeted = 0, fullFiles = 0;
+function runReruns(dir, plan, log, { onBase = false, forceFullFiles = new Set(), concurrency = defaultConcurrency() } = {}) {
+  const entries = [], fullFileSet = new Set(), fullItems = [], pathTotals = new Map(), idOkByRel = new Map(), metaByKey = new Map();
+  let elapsedSec = 0, targeted = 0;
   const mergeRun = (res) => {
     for (const [k, v] of res.pathTotals) pathTotals.set(k, v);
     for (const [k, v] of res.idOkByRel) idOkByRel.set(k, (idOkByRel.get(k) ?? true) && v);
@@ -432,9 +436,8 @@ function runReruns(dir, plan, log, { onBase = false, forceFullFiles = new Set() 
       continue;
     }
     const forceFull = forceFullFiles.has(item.rel);
-    let res, usedFull = false;
     if (item.pattern && !forceFull) {
-      res = runTests(dir, [item.rel], 1, log, { pattern: item.pattern });
+      const res = runTests(dir, [item.rel], 1, log, { pattern: item.pattern });
       elapsedSec += res.elapsedSec;
       const got = res.failedCounts;
       const miss = missingTargets(item, res);
@@ -448,27 +451,25 @@ function runReruns(dir, plan, log, { onBase = false, forceFullFiles = new Set() 
       const needFull = res.cancelled > 0
         || (!onBase && (res.ranCount === 0 || miss.length > 0 || mismatch))
         || (onBase && (res.ranCount > 0 || res.status !== 0 || res.entries.length > 0 || hitTarget));
-      if (needFull) {
-        usedFull = true;
-        fullFiles++;
-        fullFileSet.add(item.rel);
-        res = runTests(dir, [item.rel], 1, log);
-        elapsedSec += res.elapsedSec;
-      } else {
+      if (!needFull) {
         targeted += item.names.length;
+        mergeRun(res);
+        entries.push(...res.entries);
+        continue;
       }
-    } else {
-      usedFull = true;
-      fullFiles++;
-      fullFileSet.add(item.rel);
-      res = runTests(dir, [item.rel], 1, log);
-      elapsedSec += res.elapsedSec;
     }
-    if (usedFull) {
-      if (res.cancelled > 0) {
-        stop(`rerun was cancelled in ${item.rel} (${onBase ? "base" : "merged"})`);
-      }
-      if (!onBase) {
+    fullFileSet.add(item.rel);
+    fullItems.push(item);
+  }
+  if (fullItems.length) {
+    const files = fullItems.map((it) => it.rel);
+    const res = runTests(dir, files, Math.min(concurrency, files.length), log);
+    elapsedSec += res.elapsedSec;
+    if (res.cancelled > 0) {
+      stop(`rerun was cancelled in ${files.join(", ")} (${onBase ? "base" : "merged"})`);
+    }
+    if (!onBase) {
+      for (const item of fullItems) {
         const stillMissing = missingTargets(item, res);
         if (stillMissing.length > 0) {
           stop(`rerun did not execute original failing test(s) in ${item.rel}: ${stillMissing.join(", ")}`);
@@ -478,7 +479,7 @@ function runReruns(dir, plan, log, { onBase = false, forceFullFiles = new Set() 
     mergeRun(res);
     entries.push(...res.entries);
   }
-  return { failedCounts: countKeys(entries), entries, pathTotals, idOkByRel, metaByKey, fullFileSet, elapsedSec, targeted, fullFiles };
+  return { failedCounts: countKeys(entries), entries, pathTotals, idOkByRel, metaByKey, fullFileSet, elapsedSec, targeted, fullFiles: fullItems.length };
 }
 
 // Tests `sha` in the clone. A failure counts if it is still there when verified alone and the base does not have it.
@@ -515,6 +516,7 @@ function check(clone, sha, baseTip, log) {
       }
     }
     if (fresh.length) stop(`the merged result fails ${fresh.length} test(s) that pass on the base:\n  ${fresh.join("\n  ")}\n${timing.join("\n")}`);
+    notes.push(`WARNING: base (${baseTip.slice(0, 7)}) has ${r2.failedCounts.size} persistently failing test(s) costing +${(r2.elapsedSec + r3.elapsedSec).toFixed(1)}s of rerun time; fix them on main to keep finish-work 1 pass`);
     notes.push(...[...r2.failedCounts.keys()].map((k) => `fails on the base too, not from this merge: ${r2.metaByKey.get(k)?.label || k}`));
   }
   return [`${files.length} test files run, nothing new fails`, ...timing, ...notes];
