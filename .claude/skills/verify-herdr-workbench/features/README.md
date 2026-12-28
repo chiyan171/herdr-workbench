@@ -8,6 +8,7 @@ How to reach and prove each user-facing feature. Read the matching file before d
 - `V`, the seed data and the evidence folder are described in [SKILL.md](../SKILL.md).
 - `D=~/.cache/wb-verify/run/home/demo` is the fixture repo.
 - Never drive a window that this run did not start.
+- UI layout and tokens follow `DESIGN.md`, enforced by `node scripts/check-design-tokens.mjs` (wired into `scripts/lint-invariants.mjs` as `LINT-DESIGN-1`). Check narrow minimum widths where noted: `sidebar` (`44px`), `wide-files-panel` (`200px`), and right `panel` (`280px`).
 
 ## Driving conventions
 
@@ -46,3 +47,7 @@ One H1 and a paragraph, then `Sub-features`, `How to get to it (user POV)`, `Dri
 - [Pull requests](pull-requests.md)
 - [Sidebar, tabs and panes](sidebar.md)
 - [SSH machines](ssh.md)
+
+## Known unmapped minor surfaces
+
+Secondary controls noted inline in their nearest feature file rather than split into standalone docs: `agent-usage` glance/charts/heatmaps and `agent-orchestrator.worktree-close` / `worktree-runs` (`agents.md`), `editor-links/link.js` terminal links and `browser-annotator` panel chrome (`browser.md`), global sidebar nav / `pane-names` / `hide-names` / `toast-names` / `back-and-forward` / `menu-names` / `workbench-new-menu` (`sidebar.md`), and `session-manager` batch delete / rename / origin banners (`sessions.md`).

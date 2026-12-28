@@ -34,7 +34,7 @@ Preconditions:
   - A click opens the page in the person's own browser: `open` is replaced, `cx.open_url` is not. So don't click one with the shipped mod. To drive it, change that one call in `$H/.config/herdr-app/mods/spaces-sidebar/space-prs.js` to write the address to a file. The space that is open stays open.
 - **No space.** Close each space with `node $V do space.close '{"id":"<id>","confirmed":true}'`, `node $V see "No space open"`. `node $V key cmd-t` makes a space.
 - **Names.** `node $V do tab.rename '{"id":"<id>","name":"长名字🎉"}'`, `node $V restart`. The name and the tab order are kept.
-- **Add a machine.** `node $V do mod.open '{"name":"machine-add-isolated"}'`, wait 2 s, `node $V type "nobody@wbv-no-such-host.invalid"`, `node $V key enter`, `node $V see "cannot reach"`. Nothing is added.
+- **Add a machine.** `node $V do mod.open '{"name":"machine-add-isolated"}'`, wait 2 s, `node $V type "nobody@wbv-no-such-host.invalid"`, `node $V key enter`, `node $V see "cannot reach"`. The mod surfaces `hc machine add`'s raw error (which emits `cannot reach ...` on DNS failure) or wraps other errors with `Couldn't add <target> here: …`. Nothing is added.
 - **Menus, dragging, batch select, the pane's buttons.** **Not driven yet**: they need an unlocked screen.
 
 ## Gotchas
@@ -44,3 +44,6 @@ Preconditions:
 - Dangerous questions need a click: Enter there means cancel.
 - With the screen locked frames are drawn only when asked for. Take a `shot` or two after a key before you judge the result.
 - `node $V ls` lists the spaces of every machine.
+- `side-names` renders only the `top` fold toggle and `footer` machine-switcher/Settings chrome; `spaces-sidebar` owns the global nav (`会话`, `Prompt`, `定时`), spaces, folders, and batch bar. Dev-server port menus are documented in [browser.md](browser.md) and [ssh.md](ssh.md).
+- Narrow-pane cutoffs: `spaces-sidebar` skips `prs.look` and `mark-agents-unread` shrinks below `160px`; `tabs-names` compacts below `145px`; `pane-names` drops `Done`/`Queue`/`Handoff` labels below `440px`.
+- Companion chrome mods share this surface: `hide-names` (`cmd-shift-h`), `toast-names`, `back-and-forward` (`cmd-shift-left`/`right`), `menu-names`, and `workbench-new-menu` (incl. `打开网页 / URL…`). Known product quirk: `spaces-sidebar/main.js` `layout-locked` notify payload passes `message:` instead of `body:`.

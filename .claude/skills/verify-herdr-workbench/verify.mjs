@@ -206,7 +206,7 @@ const refuseLocked = (t) => { if (isLocked(readWindow(t))) die("the screen is lo
 async function click(where, flags) {
   const t = target(), at = await locate(where, flags);
   refuseLocked(t);
-  const r = cua(flags.right ? "right_click" : flags.double ? "double_click" : "click", { ...t, x: at[0], y: at[1] });
+  const r = cua("click", { ...t, x: at[0], y: at[1], ...(flags.right ? { button: "right" } : flags.double ? { count: 2 } : {}) });
   sent("click", { where, point: at }, r);
   await sleep(400);
 }

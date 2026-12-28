@@ -15,7 +15,7 @@ A person sees what an agent changed in one turn, and takes one turn back without
 
 ## How to get to it (user POV)
 
-- `每轮改动` in the head of the Git Diff Viewer, or the palette's `Turns: 查看并撤回 Agent 每一轮的改动` from a terminal.
+- `每轮改动` in the head of the Git Diff Viewer (icon-only below `490px`), or the palette's `Turns: 查看并撤回 Agent 每一轮的改动` from a terminal.
 - A click on a turn opens its files. `撤回…` in the list and `撤回这一轮…` over the files open the page that lists what changes.
 - `停止记录` in the list turns the recording off, for every folder.
 
@@ -25,7 +25,7 @@ Preconditions:
 
 - Fresh `up`, `D=~/.cache/wb-verify/run/home/demo`, `node $V agent`. Its terminal is `t2`.
 - `T() { git --git-dir=$1/.git/herdr-turns for-each-ref --format='%(refname:short) %(contents:subject)'; }` prints what is recorded. In a linked worktree the folder is `$(git rev-parse --absolute-git-dir)/herdr-turns`.
-- The stand-in agent changes no files. Do it for it: `node $V hc send t2 'work 7'`, wait 2.5 s, edit in `$D`, wait 8 s. An edit in the first 1.5 s can count as made before the turn.
+- The stand-in agent changes no files. Do it for it: `node $V hc send t2 'work 7'`, wait 2.5 s, edit in `$D`, wait 8 s. An edit in the first 1.5 s can count as made before the turn (code windows: `JUST = 5000 ms`, `LONG = 3000 ms`, `start` timeout `15000 ms`).
 
 - **Record.** Two turns, each with an edit. `T $D` has two lines with `"kind":"turn"`. `git -C $D log --all`, `status` and `stash list` show nothing of them.
 - **List.** `node $V do agent-orchestrator.turns`, wait 2 s, `node $V shot list`.
@@ -46,11 +46,11 @@ Preconditions:
 
 - Herdr's `terminals()` gives the time of a status from when the list was read, not from the last change.
 - The box shares this disk, so `t2` here and `box/t2` in one folder are in one record. They are told apart by when each terminal was made, which is in the name of the turn.
-- What a taking back takes away lies in `herdr-turns/back/<id>/old`, by the SHA-1 of its name. In a worktree on another disk than its repository that is `.herdr-turns-<letters>` in the worktree. The letters are in `herdr-turns/beside`.
+- What a taking back takes away lies in `herdr-turns/back/<id>/old`, by the SHA-1 of its name. In a worktree on another disk than its repository that is `.herdr-turns-<uuid>` (hex digits and hyphens) in the worktree; the uuid is in `herdr-turns/beside`. Filter rules (such as Git LFS) are saved in `meta.filters` at turn end so removing `.gitattributes` or running `git gc --prune=now` later still blocks writing pointer text. Concurrent `back` calls serialize via an atomic `wx` lock (`herdr-turns/busy`).
 - A button is on each row that is not undone, and on one with something new in it. `恢复…` undoes a taking back, `撤回…` a turn or a `恢复`.
 - A name that only changed its upper and lower case is left out of a turn. The turn says so when the new name was staged; otherwise it is silent, as `git status` is. Taking the turn back leaves the name.
 - A start that takes more than 15 s is given up, and its folder is left alone for ten minutes. The list says so. All the rest has three minutes: 20,000 new files took 33 s to record and 53 s to take back, and more on a busy Mac. A new worktree on a busy Mac can get there: Git reads most of its files the first time.
-- After seven days a turn is no more in the list, and a day later no more on the disk. What only it had goes with it, or an hour later.
+- Turns are retained for 7 days and capped at 50 (`KEEP = 50`, `KEEP_FOR = 7 * DAY`); a day later they are gone from disk. What only a pruned turn had goes with it, or an hour later.
 - `Esc` closes the whole dialog, also from the page of one turn.
 - Codex, and a Windows computer, are **Not driven yet**. `tests/turns.property.test.mjs` and `tests/turns-view.property.test.mjs` run the Windows branches with a faked platform.
 - `tests/turns-odd.property.test.mjs` has the names, modes and settings that make Git go wrong. `tests/turns-safe.property.test.mjs` stops and disturbs a taking back at each step. `tests/turns-after.property.test.mjs` has what lies around it: later writes, two computers, clocks, damaged records. `TURN_STEPS=all` takes every step and every way to save, `TURN_ATTACK=300` so many random rounds: minutes on four cores.

@@ -15,7 +15,7 @@ node $V see "answer = 41" && node $V shot opened
 node $V down
 ```
 
-Needs: macOS, Herdr Desktop opened once, Node 22.5+, Xcode command line tools, `cua-driver` with Accessibility and Screen Recording on (`cua-driver permissions status`). Windows is not covered. For an SSH machine, `sshbox.sh up` starts a loopback one with its own home; see [features/ssh.md](features/ssh.md).
+Needs: macOS, Herdr Desktop opened once, Node 22.5+, Xcode command line tools, `cua-driver` with Accessibility and Screen Recording on (`cua-driver permissions status`). Windows is not covered (mark Windows-only items `待总机验收` per `CLAUDE.md`). Per `CLAUDE.md`, run live window verification on `远程机-mac`, not on the operator's workstation when foreground GUI use is disallowed. For an SSH machine, `sshbox.sh up` starts a loopback one with its own home; see [features/ssh.md](features/ssh.md).
 
 ## Launch
 
@@ -26,6 +26,10 @@ The seed data is a git repo with one commit (`README.md`, `src/app.js`), one pas
 It refuses to start over an existing run. For two at once, give each its own short path: `WBV_DIR=~/.cache/wb-verify/b node $V up`, with the same variable on every later command.
 
 After editing `overlay/mods`, run `node $V sync`; Herdr reloads the mod. After editing layouts, keys or settings, run `down` and `up`. `node $V restart` reopens the window on the same home, to prove that something was saved.
+
+## Repo gates and landing
+
+Per `AGENTS.md` and `CLAUDE.md`, run `node scripts/lint-invariants.mjs && node scripts/check-privacy.mjs` (which includes `LINT-DESIGN-1`, `LINT-RESTART-LOCK-1`, `LINT-DRAFT-CHECK-1`, `LINT-SSH-TIMEOUT-1`, `LINT-GIT-REMOTE-ERR-1`, and `LINT-SSOT-1`) and the affected targeted test files. For isolated verification, use `node $V up` (it runs `install.sh --skip-tests --target "$APP"` with isolated `HOME`, `HERDR_APP_HOME`, and `HERDR_SKIP_CHECK=1`). Repo-level default `bash install.sh --skip-tests` writes to `${HERDR_APP_HOME:-$HOME/.config/herdr-app}` and may stop running background daemons when `HERDR_SKIP_CHECK!=1`; run it separately only after explicit authorization, and do not mark it passed when skipped. After committing on an isolated branch/worktree, `CLAUDE.md` uses `node scripts/finish-work.mjs <branch...>` (targeted top-level reruns via `planReruns`/`runReruns`, `ID_ENV_VARS` lab isolation tested by `FIN13`, optional `HERDR_FINISH_CONCURRENCY`, no log polling). Do not run `finish-work.mjs` when asked to leave a branch unmerged.
 
 ## Doctor
 
@@ -64,11 +68,13 @@ A proof has:
 - `status` with `errors: []`;
 - for a bug fix, the same steps failing before the change and passing after it.
 
-Text recognition misreads small marks (`···`, `×`, full-width punctuation) and sometimes a small Chinese word: `恢复` can come back as `懷复`. Match a few plain words, and look at the screenshot before calling a miss a bug.
+Text recognition misreads small marks (`···`, `×`, full-width punctuation) and sometimes Chinese glyphs or spacing: `恢复` can come back as `懷复`, `全暂存` as `全暫存`, and `+ 新建` / `Agent 指南` without spaces (`+新建` / `Agent指南`). Match a few plain words, and look at the screenshot before calling a miss a bug.
 
 ## What is replaced
 
-- `claude` is `stub-agent.c`. It reports idle and working, echoes messages, and quits on ctrl+c. No other agent CLI is on the path, so nothing can use the person's accounts. It shows how the mods treat an agent, not how Claude Code itself behaves.
+- `claude` is `stub-agent.c`. It reports idle and working, echoes messages, answers `-p`/`--print` with `feat: message from the stub`, and quits on ctrl+c. `verify.mjs` puts no other agent CLI in `$WBV_DIR/bin`, **but** `git-panel` (`models.js`/`writer.js`/`write.js`) appends system directories (and pinned NVM bin) when probing and running writer CLIs, so selecting any writer other than the stubbed `claude` may invoke a real host CLI and send diffs. It shows how the mods treat an agent, not how Claude Code itself behaves.
+- `rg`, `node`, `hc`, `herdr-app`, `pdftoppm`, and `soffice` are symlinked into `$WBV_DIR/bin` when present on the host.
+- `stub-forge.mjs` is still used by PR tests (`tests/pr-watch.property.test.mjs`, `tests/space-prs.property.test.mjs`) and list flows in `pull-requests.md`; `land.sh` wires `tests/forge-stub.mjs` for `gh api`/`glab api`, create, merge, and revert.
 - `launchctl` is blocked. The scheduler's login agent has one label per user, so its toggle would unload the person's real one.
 - `open` is logged and not run, so links do not open the person's browser.
 - The clipboard and `/usr/bin/trash` are real and shared. Copy buttons overwrite the person's clipboard; deleting in Files puts the fixture file in their Trash.
@@ -79,4 +85,4 @@ Text recognition misreads small marks (`···`, `×`, full-width punctuation) a
 
 ## Features
 
-Start from [features/README.md](features/README.md). When the app and the map disagree, fix the map with `/pstack:maintain-verification-skill`.
+Start from [features/README.md](features/README.md). When the app and the map disagree, fix the map with `/maintain-verification-skill`.
