@@ -69,7 +69,8 @@ test("OB2: an unknown backdrop mode or format falls back to the default", () => 
   assert.equal(resolveBackdropMode("hide-only"), BACKDROP_MODES.HIDE_ONLY);
   assert.equal(resolveBackdropMode("bogus"), BACKDROP_MODES.EXACT);
   assert.equal(resolveBackdropFormat("jpg"), BACKDROP_FORMATS.JPG);
-  assert.equal(resolveBackdropFormat("bogus"), BACKDROP_FORMATS.TIFF);
+  assert.equal(resolveBackdropFormat("tiff"), BACKDROP_FORMATS.PNG);
+  assert.equal(resolveBackdropFormat("bogus"), BACKDROP_FORMATS.PNG);
 
 });
 

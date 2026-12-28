@@ -474,7 +474,7 @@ test("a menu opens within 60 ms over a page that has left, and the picture of th
     assert.equal(await there, false, "not over the page");
     assert.ok(after < 60, `${after} ms`);
     await until("the picture", () => v.backdropRel, 2000);
-    assert.equal(fs.readFileSync(path.join(tmp, v.backdropRel)).subarray(0, 2).toString("latin1"), "MM", "a picture that is not packed");
+    assert.deepEqual([...fs.readFileSync(path.join(tmp, v.backdropRel)).subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], "PNG backdrop decodes reliably at Retina sizes");
     over = []; guard.leaveOverlay("o1", shared, setShared);
     await until("the picture to go", () => !v.backdropRel);
     assert.equal(await visible(), true, "only once the page is back");

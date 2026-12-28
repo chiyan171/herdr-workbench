@@ -1728,6 +1728,13 @@ export function checkOverlayBackdropInvariants(repoRoot, swiftSrc = "", wvMainSr
       found.push({ file: relSwift, line: 1, rule: "LINT-OV-1", msg: "Expose transitionSeq, backingScale, and panelFrameBackingPx in /health for live observability" });
     }
   }
+  const bdCorePath = path.join(repoRoot, "overlay/mods/web-viewer/backdrop-core.js");
+  if (fs.existsSync(bdCorePath)) {
+    const bdCoreCode = fs.readFileSync(bdCorePath, "utf8").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+    if (/\bTIFF\b|:\s*"tiff"/.test(bdCoreCode) || !/return raw === BACKDROP_FORMATS\.JPG \? BACKDROP_FORMATS\.JPG : BACKDROP_FORMATS\.PNG;/.test(bdCoreCode)) {
+      found.push({ file: "overlay/mods/web-viewer/backdrop-core.js", line: 1, rule: "LINT-OV-1", msg: "Default resolveBackdropFormat() to PNG and avoid uncompressed TIFF (44.6 MB at 4396x2534 Retina fails in Herdr image() loader)" });
+    }
+  }
   for (const [rel, src] of [
     ["overlay/mods/web-viewer/main.js", wvMainSrc],
     ["overlay/mods/file-editor/main.js", feMainSrc],

@@ -7,7 +7,6 @@ export const BACKDROP_MODES = Object.freeze({
 });
 
 export const BACKDROP_FORMATS = Object.freeze({
-  TIFF: "tiff",
   PNG: "png",
   JPG: "jpg",
 });
@@ -16,9 +15,9 @@ export function resolveBackdropMode(raw) {
   return raw === BACKDROP_MODES.HIDE_ONLY ? BACKDROP_MODES.HIDE_ONLY : BACKDROP_MODES.EXACT;
 }
 
-// TIFF is not packed: written in 7 ms where PNG takes 43 (2004 x 1358 pixels). Until it is there, the place of the page is empty.
+// Uncompressed TIFF hits 44.6 MB at 4396x2534 (2x Retina) and fails to render in Herdr's GPUI image() loader.
 export function resolveBackdropFormat(raw) {
-  return Object.values(BACKDROP_FORMATS).includes(raw) ? raw : BACKDROP_FORMATS.TIFF;
+  return raw === BACKDROP_FORMATS.JPG ? BACKDROP_FORMATS.JPG : BACKDROP_FORMATS.PNG;
 }
 
 export function normalizeBackingScale(raw) {
