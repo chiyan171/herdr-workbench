@@ -1027,6 +1027,21 @@ for (const [rel, maxBytes] of [["AGENTS.md", 600], ["CLAUDE.md", 3200], ["DESIGN
   }
 }
 
+// LINT-NOTIFY-1: Herdr notify() expects `body`, not `message` (passing `message` renders an empty notification body).
+for (const modName of mods) {
+  const modDir = path.join(MODS_DIR, modName);
+  for (const entry of fs.readdirSync(modDir)) {
+    if (!entry.endsWith(".js")) continue;
+    const rel = `overlay/mods/${modName}/${entry}`;
+    const src = fs.readFileSync(path.join(modDir, entry), "utf8");
+    for (const m of src.matchAll(/\bnotify\s*\(\s*\{([^}]*)\}\s*\)/g)) {
+      if (/\bmessage\s*:/.test(m[1]) && !/\bbody\s*:/.test(m[1])) {
+        fail(rel, lineAt(src, m.index), "LINT-NOTIFY-1", "notify() uses `body`, not `message` (replace `message:` with `body:` so notification text renders)");
+      }
+    }
+  }
+}
+
 // LINT-GPUI-8: InputState/TextareaState/EditorState/ScrollHandle/VirtualListScrollHandle.new() MUST NEVER run synchronously during render()
 for (const modName of mods) {
   const modDir = path.join(MODS_DIR, modName);

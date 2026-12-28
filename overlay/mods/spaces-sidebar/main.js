@@ -1009,7 +1009,7 @@ export default class Spaces extends View {
   command(name) {
     if (name === "new-folder") openTargetDialog({ kind: "folder", machine: here() });
     else if (name === "new-space") openTargetDialog({ kind: "space", machine: here() });
-    else if (name === "layout-locked") notify({ title: "Layout locked", message: "Herdr stays on the Power Tools layout.", level: "info" });
+    else if (name === "layout-locked") notify({ title: "Layout locked", body: "Herdr stays on the Power Tools layout.", level: "info" });
     else if (name === "dev-servers") {
       const s = spaces().find((s) => s.active);
       if (s) this.menu("ports", { id: s.id, on: s.machine ?? null });

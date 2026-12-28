@@ -46,4 +46,4 @@ Preconditions:
 - `node $V ls` lists the spaces of every machine.
 - `side-names` renders only the `top` fold toggle and `footer` machine-switcher/Settings chrome; `spaces-sidebar` owns the global nav (`会话`, `Prompt`, `定时`), spaces, folders, and batch bar. Dev-server port menus are documented in [browser.md](browser.md) and [ssh.md](ssh.md).
 - Narrow-pane cutoffs: `spaces-sidebar` skips `prs.look` and `mark-agents-unread` shrinks below `160px`; `tabs-names` compacts below `145px`; `pane-names` drops `Done`/`Queue`/`Handoff` labels below `440px`.
-- Companion chrome mods share this surface: `hide-names` (`cmd-shift-h`), `toast-names`, `back-and-forward` (`cmd-shift-left`/`right`), `menu-names`, and `workbench-new-menu` (incl. `打开网页 / URL…`). Known product quirk: `spaces-sidebar/main.js` `layout-locked` notify payload passes `message:` instead of `body:`.
+- Companion chrome mods share this surface: `hide-names` (`cmd-shift-h`), `toast-names`, `back-and-forward` (`cmd-shift-left`/`right`), `menu-names`, and `workbench-new-menu` (incl. `打开网页 / URL…`).
