@@ -1,13 +1,13 @@
 // Modified from Herdr's `new-menu` mod (Apache-2.0): adds "打开网页 / URL…" and routes New worktree to agent-orchestrator.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared, checking } from "herdr";
+import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, settings, shared, setShared, checking } from "herdr";
 import {
   ROW_HEIGHT, computeNewMenuHeight, readCachedAgents, resolveNewTabFolder, resolveShortcutAgent,
   selectAgentChoices, writeCachedAgents,
 } from "./menu-core.js";
 import { scrollLane } from "./scroll-lane.js";
-import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
+import { RUN, enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 // The last agents each machine reported, shown at once while knownAgents() checks again.
 const KNOWN = "new-menu.agents";
@@ -66,8 +66,15 @@ function shortcut(name) {
 
 export default class NewMenu extends View {
   init(_props, cx) {
-    this.overlay = props()?.overlay;
-    if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
+    const p = props();
+    this.overlay = p?.overlay;
+    this.cutoutRect = p?._cutout ?? null;
+    this._lastMenuHeight = null;
+    const initZoom = Number(settings()?.zoom) || 1;
+    this._cutoutR = Math.round(8 * initZoom);
+    if (!checking() && this.overlay) {
+      enterOverlay(this.overlay, shared, setShared, this.cutoutRect ? { run: RUN, mod: "workbench-new-menu", rect: this.cutoutRect, r: this.cutoutRect.r ?? this._cutoutR } : RUN);
+    }
     const target = spaces().find(s => s.id === props()?.space);
     const machine = (target ?? spaces().find(s => s.active))?.machine;
     this.agents = readCachedAgents(shared(KNOWN), machine);
@@ -83,6 +90,14 @@ export default class NewMenu extends View {
       catch { this.failed = true; }
       cx.notify();
     });
+  }
+  syncCutout(rect) {
+    if (checking() || !this.overlay || !rect || !(rect.w > 0) || !(rect.h > 0)) return;
+    const next = { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.w), h: Math.round(rect.h) };
+    const prev = this.cutoutRect;
+    if (prev && prev.x === next.x && prev.y === next.y && prev.w === next.w && prev.h === next.h) return;
+    this.cutoutRect = next;
+    enterOverlay(this.overlay, shared, setShared, { run: RUN, mod: "workbench-new-menu", rect: next, r: this._cutoutR ?? 8 });
   }
   close() {
     if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
@@ -102,8 +117,24 @@ export default class NewMenu extends View {
     const startAgent = agent => run("tab.new", { ...tabTarget, argv: agent.run });
     const { installed, choices, statusText } = selectAgentChoices(this.agents, this.failed);
     const { menuHeight } = computeNewMenuHeight(choices.length, Boolean(statusText));
+    const zoom = Number(settings()?.zoom) || 1;
+    this._cutoutR = Math.round(8 * zoom);
+    const scaledH = Math.round(menuHeight * zoom);
+    if (this.cutoutRect && this._lastMenuHeight !== menuHeight && Math.abs(this.cutoutRect.h - scaledH) > 2) {
+      const vp = globalThis.window?.viewport_size?.();
+      const maxY = vp?.height > 40 ? Math.max(8, vp.height - 8 - scaledH) : this.cutoutRect.y;
+      this.syncCutout({ ...this.cutoutRect, y: Math.min(this.cutoutRect.y, maxY), h: scaledH });
+    }
+    this._lastMenuHeight = menuHeight;
     return v_flex().min_h(0).w_full().h(menuHeight).rounded(8).bg(t.popover).p(6).text_size(13)
       .id("new-menu").track_focus(this.handle)
+      .on_window_mouse_move((e) => {
+        const b = e?.bounds;
+        if (!b || !(b.width > 20) || !(b.height > 20)) return;
+        const prev = this.cutoutRect;
+        if (prev && Math.abs(b.x - prev.x) <= 2 && Math.abs(b.y - prev.y) <= 2 && Math.abs(b.width - prev.w) <= 2 && Math.abs(b.height - prev.h) <= 2) return;
+        this.syncCutout({ x: b.x, y: b.y, w: b.width, h: b.height });
+      })
       .on_key_down((e) => {
         const agent = resolveShortcutAgent(e.key, e.modifiers, installed);
         if (!agent) return;

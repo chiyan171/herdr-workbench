@@ -14,20 +14,23 @@ import {
   resolveOwnPane, shouldCaptureOverlayBackdrop, shouldResyncFromDaemonState, shouldRetryWebViewDaemonError,
   shouldShowLiveWebView, shouldSkipWebSync, stageLeft, webTabLabel,
 } from "./core.js";
-import { HOST_GAVE_UP, WIDTH_NAMES, askHost, countHostStart } from "./host-files.js";
+import { HOST_GAVE_UP, WIDTH_NAMES, askHost, countHostStart, tellHost } from "./host-files.js";
 import { openTunnel, tunnelTo } from "./port-tunnel.js";
 import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./open-command.js";
 import { OPEN_OVERLAYS_KEY } from "./overlay-guard.js";
 import {
-  OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, WEB_PANEL_LIVE_KEY, ackOverlayPrep, clearWebPanelLive, hasActiveOverlay,
-  isOverlayPrepPending, modsBeside, prepAckIdForHost, setWebPanelLive,
+  OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, OVERLAY_PREWARM_KEY, WEB_PANEL_LIVE_KEY, ackOverlayPrep, clearWebPanelLive,
+  cutoutsSignature, hasActiveOverlay, isOverlayPrepPending, modsBeside, prepAckIdForHost, prewarmReqIdForHost,
+  resolveOverlayPlan, setWebPanelLive,
 } from "./web-panel-guard.js";
 import {
-  BACKDROP_MODES, computeAlignedBackdropBox, resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
+  BACKDROP_COMMIT_WAIT_MS, BACKDROP_MODES, BACKDROP_SYNC_CAPTURE_BUDGET_MS, computeAlignedBackdropBox,
+  hasCommittedBackdrop, isPrewarmBackdropExpired, remainingCommitWaitMs, resolveBackdropFormat, resolveBackdropMode,
+  snapRectToBackingPixels,
 } from "./backdrop-core.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 13;
+const HOST_VERSION = 17;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -200,6 +203,12 @@ export default class WebViewer extends View {
     this.pendingSync = null;
     this.backdropRel = null;
     this.backdropRect = null;
+    this.prevBackdropRel = null;
+    this.prevBackdropRect = null;
+    this.backdropReadyAt = 0;
+    this._prewarmed = false;
+    this._lastPrewarmReqId = "";
+    this.picturePromise = null;
     this.backingScale = 2;
     this.tunnel = p.tunnel?.on ? p.tunnel : null;
     this.tunnelOrigin = this.tunnel ? new URL(this.targetUrl).origin : "";
@@ -225,9 +234,10 @@ export default class WebViewer extends View {
       this.scheduleSync(cx, false, { allowBind: false });
     }
 
-    // 60ms local signature check (O(1), zero IPC when unchanged) + fast 180ms state sync while loading, 1200ms steady-state
+    // 20ms local signature check (O(1), zero IPC when unchanged) so OVERLAY_PREP_KEY cutout/hide ACKs land in <=25ms;
+    // keep state sync at 180ms while loading and 1200ms steady-state.
     this._tickCount = 0;
-    this._pollTimer = cx.timer.every(60, (cx) => {
+    this._pollTimer = cx.timer.every(20, (cx) => {
       if (this.disposed) return;
       this._tickCount += 1;
       if (app()?.visible === false) {
@@ -239,6 +249,7 @@ export default class WebViewer extends View {
       }
       if (!this.paneId && this._renderedOnce) cx.notify();
       this.scheduleSync(cx, false, { allowBind: false });
+      this.maybePrewarmBackdrop(cx);
       if (this.opened && this.tabId && this.lastSyncSig.includes("|1|")
         && !this.underOverlay()) {
         const now = Date.now();
@@ -247,7 +258,7 @@ export default class WebViewer extends View {
           setWebPanelLive("web-viewer", this.tabId, setShared, now);
         }
       }
-      if (this._tickCount % (this.loading ? 3 : 20) === 0) this.syncStateTick(cx);
+      if (this._tickCount % (this.loading ? 9 : 60) === 0) this.syncStateTick(cx);
     });
 
     cx.spawn(async (cx) => {
@@ -322,22 +333,25 @@ export default class WebViewer extends View {
     this.disposed = true;
     this._webPanelLiveAt = 0;
     clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
+    this.pendingSync = null;
+    this._pollTimer?.cancel?.();
+    const closing = this.closePage(cx);
     if (this.tunnel) {
       const mine = tunnelTabs.get(this.tabId), t = tunnelTo(this.tunnel);
       tunnelTabs.delete(this.tabId);
       if (t && ![...tunnelTabs.values()].includes(mine)) run("terminal.kill", { terminal: t.address });
     }
-    this.pendingSync = null;
-    this._pollTimer?.cancel?.();
     this.urlInput?.release?.();
     this.releaseClaimedPane();
-    await this.closePage(cx);
+    await closing;
   }
 
   async closePage(cx) {
     const tid = this.tabId;
     const sleepFn = cx?.sleep ? (ms) => cx.sleep(ms) : null;
     try {
+      const port = (cachedDaemon ?? shared("web.daemon"))?.port;
+      if (await tellHost(dataRoot(), port, "/close", { tabId: tid })) return;
       const st = cachedDaemon || shared("web.daemon") || await readLiveDaemon(sleepFn);
       if (!st) return;
       await fetchWithTimeout(`http://127.0.0.1:${st.port}/close`, {
@@ -384,27 +398,66 @@ export default class WebViewer extends View {
     });
   }
 
-  // Is a menu or a dialog over the page, or about to be? A window of ours beside it is not.
-  underOverlay(rect = this.rect) {
-    return hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), rect) || isOverlayPrepPending(shared(OVERLAY_PREP_KEY));
+  // Is a menu or a dialog over the page without a known cutout rect? Cutouts keep NSPanel live with 0ms flash.
+  overlayPlan(rect = this.rect) {
+    return resolveOverlayPlan(shared(OPEN_OVERLAYS_KEY), shared(OVERLAY_PREP_KEY), rect);
   }
 
-  // Puts a picture of the page in its place. The page does not wait for it: a menu does, and half of it would open under the page.
-  async takePicture(job, cx) {
+  underOverlay(rect = this.rect) {
+    return this.overlayPlan(rect).mode === "hide";
+  }
+
+  // Captures a static PNG backdrop into GPUI wv-stage (either prewarmed behind opaque NSPanel or on fallback hide).
+  takePicture(job, cx, { prewarm = false } = {}) {
     const mine = this.picture = {};
-    const bd = await askByFile("/backdrop", { tabId: this.tabId, action: "capture", format: job.backdropFormat }, cx);
-    if (this.picture !== mine) return;
-    if (!bd?.backdropRel || this.disposed) { this.picture = null; return; }
-    this.backdropRel = bd.backdropRel;
-    this.backdropRect = job.rect;
-    cx.notify();
+    const runCapture = (async () => {
+      const bd = await askByFile("/backdrop", { tabId: this.tabId, action: "capture", format: job.backdropFormat }, cx);
+      if (this.picture !== mine) return false;
+      this.picture = null;
+      this.picturePromise = null;
+      if (!bd?.backdropRel || this.disposed) return false;
+      if (this.backdropRel && this.backdropRel !== bd.backdropRel) {
+        this.prevBackdropRel = this.backdropRel;
+        this.prevBackdropRect = this.backdropRect;
+      }
+      this.backdropRel = bd.backdropRel;
+      this.backdropRect = job.rect ?? this.rect;
+      this.backdropReadyAt = Date.now();
+      this._prewarmed = Boolean(prewarm && !this.underOverlay());
+      cx.notify();
+      return true;
+    })();
+    this.picturePromise = runCapture;
+    return runCapture;
+  }
+
+  // Pre-captures & decodes a PNG backdrop behind the opaque NSPanel on tab-bar hover, expiring automatically when unused.
+  maybePrewarmBackdrop(cx) {
+    if (this.disposed || checking() || !this.opened || this.syncInFlight || !this.lastSyncSig.includes("|1|")) return;
+    const now = Date.now();
+    if (this._prewarmed && isPrewarmBackdropExpired(true, this.backdropReadyAt, now)) {
+      this.dropPicture(cx);
+    }
+    if (this.overlayPlan().mode !== "live" || app()?.visible === false) return;
+    const reqId = prewarmReqIdForHost(shared(OVERLAY_PREWARM_KEY), "web-viewer", this.tabId, now);
+    if (!reqId || reqId === this._lastPrewarmReqId) return;
+    this._lastPrewarmReqId = reqId;
+    if (this.picture || !this.rect) return;
+    if (resolveBackdropMode(shared("web.overlayBackdropMode")) === BACKDROP_MODES.HIDE_ONLY) return;
+    const backdropFormat = resolveBackdropFormat(shared("web.overlayBackdropFormat"));
+    cx.spawn((cx) => this.takePicture({ rect: this.rect, backdropFormat }, cx, { prewarm: true }));
   }
 
   // The host removes the file when it shows the page again.
   forgetPicture() {
     this.picture = null;
+    this.picturePromise = null;
     this.backdropRel = null;
     this.backdropRect = null;
+    this.prevBackdropRel = null;
+    this.prevBackdropRect = null;
+    this.backdropReadyAt = 0;
+    this._prewarmed = false;
   }
 
   dropPicture(cx) {
@@ -415,13 +468,18 @@ export default class WebViewer extends View {
   scheduleSync(cx, forceOpen = false, { allowBind = true } = {}) {
     if (this.disposed || checking() || (this.cut && !this.opened)) return;
     if (this.error === HOST_GAVE_UP && !forceOpen && !shared("web.daemon")) return;
-    const { inActiveSpace, isActiveTab } = this.findOwnTab(allowBind);
+    const { myTabId, inActiveSpace, isActiveTab } = this.findOwnTab(allowBind);
     const rawRect = this.computeCurrentRect();
     const rect = this.rect = rawRect ? snapRectToBackingPixels(rawRect, this.backingScale || 2) : null;
+    if (this._prewarmed && this.backdropRect && rect && (this.backdropRect.x !== rect.x || this.backdropRect.y !== rect.y || this.backdropRect.w !== rect.w || this.backdropRect.h !== rect.h)) {
+      this.dropPicture(cx);
+    }
     const prep = shared(OVERLAY_PREP_KEY);
     const prepReqId = prepAckIdForHost(prep, "web-viewer", this.tabId);
-    const hiddenByOverlay = this.underOverlay(rect);
-    const beside = modsBeside(shared(OPEN_OVERLAYS_KEY), rect);
+    const plan = resolveOverlayPlan(shared(OPEN_OVERLAYS_KEY), prep, rect);
+    const hiddenByOverlay = plan.mode === "hide";
+    const cutouts = plan.cutouts;
+    const beside = plan.beside;
     const backdropMode = resolveBackdropMode(shared("web.overlayBackdropMode"));
     const backdropFormat = resolveBackdropFormat(shared("web.overlayBackdropFormat"));
     const visible = shouldShowLiveWebView({
@@ -438,11 +496,11 @@ export default class WebViewer extends View {
       hiddenByOverlay,
       hasValidRect: Boolean(rect),
       panelOpened: this.opened,
-      alreadyHasBackdrop: Boolean(this.backdropRel),
+      alreadyHasBackdrop: Boolean(this.backdropRel && !this._prewarmed),
       disposed: this.disposed,
     });
     const keepBackdrop = Boolean(backdropMode !== BACKDROP_MODES.HIDE_ONLY && hiddenByOverlay && inActiveSpace && isActiveTab && this.backdropRel);
-    const sig = `${rectSignature(rect, visible, this.tabId, this.lastAppearance)}|${beside}`;
+    const sig = `${rectSignature(rect, visible, this.tabId, this.lastAppearance)}|${beside}|${cutoutsSignature(cutouts)}`;
     const needsPrepAck = Boolean(prepReqId && prepReqId !== this._lastAckedPrepReqId);
     if (!needsPrepAck && shouldSkipWebSync({
       forceOpen,
@@ -453,7 +511,7 @@ export default class WebViewer extends View {
       lastSyncSig: this.lastSyncSig,
     })) return;
     if (forceOpen) this.going = {};
-    this.pendingSync = { rect, visible, forceOpen: forceOpen || Boolean(this.pendingSync?.forceOpen), sig, captureBackdrop, keepBackdrop, backdropFormat, prepReqId, beside };
+    this.pendingSync = { rect, visible, forceOpen: forceOpen || Boolean(this.pendingSync?.forceOpen), sig, captureBackdrop, keepBackdrop, backdropFormat, prepReqId, beside, cutouts, herdrTabId: myTabId || "" };
     if (this.syncInFlight) return;
     this.flushSync(cx);
   }
@@ -466,8 +524,24 @@ export default class WebViewer extends View {
     cx.spawn(async (cx) => {
       try {
         if (ep === "/sync" && !job.visible) {
-          if (job.captureBackdrop && !this.picture) {
-            cx.spawn((cx) => this.takePicture(job, cx));
+          if (job.captureBackdrop) {
+            const now = Date.now();
+            if (hasCommittedBackdrop(this.backdropRel, this.backdropReadyAt, now, BACKDROP_COMMIT_WAIT_MS)) {
+              // Reuse already-decoded prewarmed backdrop without swapping files mid-overlay (avoids decode white flash).
+              this._prewarmed = false;
+            } else {
+              const budgetEnd = now + BACKDROP_SYNC_CAPTURE_BUDGET_MS;
+              const pendingPic = this.picturePromise || this.takePicture(job, cx);
+              await Promise.race([pendingPic, cx.sleep(BACKDROP_SYNC_CAPTURE_BUDGET_MS)]);
+              if (!this.disposed && !(this.pendingSync?.visible) && this.backdropRel) {
+                this._prewarmed = false;
+                const commitLeft = Math.min(
+                  remainingCommitWaitMs(this.backdropReadyAt, Date.now(), BACKDROP_COMMIT_WAIT_MS),
+                  Math.max(16, budgetEnd - Date.now()),
+                );
+                if (commitLeft > 0) await cx.sleep(commitLeft);
+              }
+            }
           } else if (!job.keepBackdrop && !job.captureBackdrop && this.backdropRel) {
             this.dropPicture(cx);
           }
@@ -483,11 +557,13 @@ export default class WebViewer extends View {
             appearance: this.lastAppearance,
             force: Boolean(job.forceOpen),
             beside: job.beside,
+            cutouts: job.cutouts ?? [],
+            ...(job.visible && job.herdrTabId ? { herdrTabId: job.herdrTabId } : {}),
             agent: this.agent || undefined,
           }
           : {
             tabId: this.tabId,
-            ...(job.visible ? { activeTabId: this.tabId, beside: job.beside } : {}),
+            ...(job.visible ? { activeTabId: this.tabId, beside: job.beside, cutouts: job.cutouts ?? [], ...(job.herdrTabId ? { herdrTabId: job.herdrTabId } : {}) } : {}),
             rect: job.rect || undefined,
             visible: job.visible,
             appearance: this.lastAppearance,
@@ -507,6 +583,10 @@ export default class WebViewer extends View {
         if (job.visible) {
           this._webPanelLiveAt = Date.now();
           setWebPanelLive("web-viewer", this.tabId, setShared, this._webPanelLiveAt);
+          if (job.prepReqId && job.prepReqId !== this._lastAckedPrepReqId && (job.cutouts?.length > 0 || job.beside?.length > 0)) {
+            this._lastAckedPrepReqId = job.prepReqId;
+            ackOverlayPrep(job.prepReqId, "web-viewer", setShared, true);
+          }
         } else {
           this._webPanelLiveAt = 0;
           clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
@@ -520,7 +600,7 @@ export default class WebViewer extends View {
         }
         this.applyRemoteState(res);
         // While something else is open over the page, as the palette of Herdr, the picture stays.
-        if (job.visible && res?.panelVisible !== false) this.forgetPicture();
+        if (job.visible && res?.panelVisible !== false && !this._prewarmed) this.forgetPicture();
       } catch (e) {
         this.error = String(e?.message ?? e);
         this.loading = false;
@@ -580,7 +660,7 @@ export default class WebViewer extends View {
           this.scheduleSync(cx, false);
           return;
         }
-        if (res?.panelVisible && !this.syncInFlight && this.lastSyncSig.includes("|1|")) this.forgetPicture();
+        if (res?.panelVisible && !this.syncInFlight && this.lastSyncSig.includes("|1|") && !this._prewarmed) this.forgetPicture();
         const prevLoading = this.loading, prevTitle = this.title, prevBack = this.canGoBack, prevFwd = this.canGoForward;
         this.applyRemoteState(res);
         if (prevLoading !== this.loading || prevTitle !== this.title || prevBack !== this.canGoBack || prevFwd !== this.canGoForward) {
@@ -599,6 +679,7 @@ export default class WebViewer extends View {
   navigateFromInput(cx) {
     const norm = normalizeWebInput(this.urlInput.value(), focused()?.cwd || home());
     if (!norm) return;
+    if (this._prewarmed) this.dropPicture(cx);
     this.targetUrl = norm.url;
     this.targetFile = norm.file;
     this.agent = "";
@@ -644,6 +725,7 @@ export default class WebViewer extends View {
 
   sendAction(action, cx, extra = {}) {
     if (this.cut) { if (action === "reload" && !this.connecting) this.reconnect(cx); return; }
+    if (this._prewarmed && action !== "focus") this.dropPicture(cx);
     cx.spawn(async (cx) => {
       try {
         this.applyRemoteState(await this.command("/action", { action, ...extra }, cx));
@@ -688,13 +770,16 @@ export default class WebViewer extends View {
     this._renderedOnce = true;
     // Only while it is drawn is the active tab its own: of two tabs opened together, the first would take the pane of the second.
     if (!this.paneId) this.findOwnTab(true);
-    const blockingOverlay = this.underOverlay();
-    if (!checking() && wasRendered && this._lastBlockingOverlay !== blockingOverlay) {
-      this._lastBlockingOverlay = blockingOverlay;
+    const plan = this.overlayPlan();
+    const prepReq = shared(OVERLAY_PREP_KEY)?.reqId || "";
+    const overlaySig = `${plan.mode}:${plan.beside}:${cutoutsSignature(plan.cutouts)}:${prepReq}`;
+    if (!checking() && wasRendered && this._lastOverlaySig !== overlaySig) {
+      this._lastOverlaySig = overlaySig;
       this.scheduleSync(cx, false);
     } else {
-      this._lastBlockingOverlay = blockingOverlay;
+      this._lastOverlaySig = overlaySig;
     }
+    if (!checking() && wasRendered && plan.mode === "live") this.maybePrewarmBackdrop(cx);
     if (this.followTunnel()) this.scheduleSync(cx, true);
     try {
       const vp = globalThis.window?.viewport_size?.();
@@ -781,10 +866,15 @@ export default class WebViewer extends View {
               .child(btn("wv-err-ext", "↗ 外部浏览器打开", (cx) => this.openExternal(cx), { accent: true }))))
           .when(!this.error && !this.cut && Boolean(this.backdropRel), (el) => {
             const z = Number(settings()?.zoom) || 1;
-            const box = computeAlignedBackdropBox(this.backdropRect, this.exactBounds, z);
-            return el.child(box
-              ? image(this.backdropRel).absolute().left(box.left).top(box.top).w(box.width).h(box.height)
-              : image(this.backdropRel).w(this.backdropRect ? this.backdropRect.w / z : "100%").h(this.backdropRect ? this.backdropRect.h / z : "100%"));
+            const renderImg = (rel, rect) => {
+              const box = computeAlignedBackdropBox(rect, this.exactBounds, z);
+              return box
+                ? image(rel).absolute().left(box.left).top(box.top).w(box.width).h(box.height)
+                : image(rel).w(rect ? rect.w / z : "100%").h(rect ? rect.h / z : "100%");
+            };
+            return el
+              .when(Boolean(this.prevBackdropRel), (e) => e.child(renderImg(this.prevBackdropRel, this.prevBackdropRect)))
+              .child(renderImg(this.backdropRel, this.backdropRect));
           })
           .when(!this.error && !this.cut && !this.backdropRel, (el) => el
             .child(div().text_size(12).text_color(t.dim).child(this.loading ? `正在以原生 120 FPS WebView 加载 ${this.title}…` : this.title)))

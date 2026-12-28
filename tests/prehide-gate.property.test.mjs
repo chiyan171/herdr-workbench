@@ -9,13 +9,18 @@ import { OPEN_OVERLAYS_KEY, RUN, enterOverlay, leaveOverlay } from "../overlay/m
 import {
   OVERLAY_PREP_ACK_KEY,
   OVERLAY_PREP_KEY,
+  OVERLAY_PREWARM_KEY,
   WEB_PANEL_LIVE_KEY,
+  computeOverlayCutoutRect,
+  cutoutsSignature,
   hasActiveOverlay,
   isOverlayPrepPending,
   modsBeside,
   prepAckIdForHost,
+  prewarmReqIdForHost,
+  resolveOverlayPlan,
 } from "../overlay/mods/web-viewer/web-panel-guard.js";
-import { OVERLAY_PREP_TIMEOUT_MS, isWebPanelLive, openOverlayAfterWebViewHide } from "../overlay/mods/tabs-names/overlay-gate.js";
+import { OVERLAY_PREP_TIMEOUT_MS, isWebPanelLive, openOverlayAfterWebViewHide, prewarmWebViewBackdrop } from "../overlay/mods/tabs-names/overlay-gate.js";
 import { checkPreHideOverlayGateInvariants } from "../scripts/lint-invariants.mjs";
 import { mulberry32 } from "./fuzz-rng.mjs";
 
@@ -50,9 +55,9 @@ function clock(answers, s = makeStore()) {
   return w;
 }
 
-test("PH1: the menu waits for the page's answer and for the next frame, and not longer than 60 ms", async () => {
-  assert.equal(OVERLAY_PREP_TIMEOUT_MS, 60);
-  for (const [answers, at] of [[0, 12], [20, 28], [44, 52], [500, 60], [null, 60]]) {
+test("PH1: the menu waits for the page's answer and for the next frame, and not longer than OVERLAY_PREP_TIMEOUT_MS", async () => {
+  assert.equal(OVERLAY_PREP_TIMEOUT_MS, 120);
+  for (const [answers, at] of [[0, 12], [20, 28], [44, 52], [96, 104], [500, 120], [null, 120]]) {
     const w = clock(answers);
     w.open({ mod: "menu" });
     assert.deepEqual(w.opened, [], "not at once, over the page");
@@ -160,7 +165,7 @@ test("PH6: two questions at once are both asked, a double click opens one, and a
   // Herdr ends the tasks of a view that goes: the sleep never comes back.
   const v = clock(20);
   v.open(ask("A"), { sleep: () => new Promise(() => {}), spawn: (fn) => { fn({ sleep: () => new Promise(() => {}) }); } });
-  v.t += 100;
+  v.t += OVERLAY_PREP_TIMEOUT_MS + 10;
   v.open(ask("A"));
   await Promise.all(v.tasks);
   assert.equal(v.opened.length, 1);
@@ -236,10 +241,10 @@ test("PH9: whatever is clicked over a page, and however slow its tab is: each qu
         await pass(int(4));
       }
       pointer.x = pointer.y = 5000;
-      await pass(65 - (now - first));
+      await pass(OVERLAY_PREP_TIMEOUT_MS + 5 - (now - first));
       const here = `seed ${seed}, round ${round}, an answer after ${slow} ms: ${log.join("; ")}`, early = opened.splice(0);
-      assert.deepEqual(early.map(([, o]) => JSON.stringify(o)).sort(), [...asked.values()].filter(Boolean).map((o) => JSON.stringify(o)).sort(), `${here}: each opens once, within 65 ms`);
-      for (const [when] of early) assert.ok(when - first >= 60 || (answered && when - answered >= 8), `${here}: after ${when - first} ms, the page left after ${answered ? answered - first : "no answer"}`);
+      assert.deepEqual(early.map(([, o]) => JSON.stringify(o)).sort(), [...asked.values()].filter(Boolean).map((o) => JSON.stringify(o)).sort(), `${here}: each opens once, within ${OVERLAY_PREP_TIMEOUT_MS + 5} ms`);
+      for (const [when] of early) assert.ok(when - first >= OVERLAY_PREP_TIMEOUT_MS || (answered && when - answered >= 8), `${here}: after ${when - first} ms, the page left after ${answered ? answered - first : "no answer"}`);
       await pass(int(60));
       assert.deepEqual(opened, [], `${here}: and not again`);
     }
@@ -263,4 +268,63 @@ test("PH10: only a window of this run of Herdr that lies over the page takes it 
     assert.equal(hasActiveOverlay(raw, stage), over.length > 0, at);
     assert.deepEqual(modsBeside(raw, stage), beside.sort(), at);
   }
+});
+
+test("PH11: prewarmWebViewBackdrop throttles, respects live/overlay state, and isolates by host+tabId", () => {
+  const s = makeStore();
+  let t = 50000;
+  assert.equal(prewarmWebViewBackdrop({ shared: s.shared, setShared: s.setShared, now: () => t }), null, "no-op without live panel");
+  s.setShared(WEB_PANEL_LIVE_KEY, { host: "web-viewer", tabId: "wv-1", at: t, run: RUN });
+  const r1 = prewarmWebViewBackdrop({ shared: s.shared, setShared: s.setShared, now: () => t, throttleMs: 750 });
+  assert.ok(r1, "emits prewarm request when live panel is active");
+  assert.equal(prewarmReqIdForHost(s.shared(OVERLAY_PREWARM_KEY), "web-viewer", "wv-1", t), r1);
+  assert.equal(prewarmReqIdForHost(s.shared(OVERLAY_PREWARM_KEY), "file-editor", "wv-1", t), null);
+  assert.equal(prewarmReqIdForHost(s.shared(OVERLAY_PREWARM_KEY), "web-viewer", "wv-other", t), null);
+  t += 200;
+  assert.equal(prewarmWebViewBackdrop({ shared: s.shared, setShared: s.setShared, now: () => t, throttleMs: 750 }), null, "throttled within window");
+  t += 600;
+  enterOverlay("o1", s.shared, s.setShared);
+  assert.equal(prewarmWebViewBackdrop({ shared: s.shared, setShared: s.setShared, now: () => t, throttleMs: 750 }), null, "suppressed while overlay active");
+  leaveOverlay("o1", s.shared, s.setShared);
+  const r2 = prewarmWebViewBackdrop({ shared: s.shared, setShared: s.setShared, now: () => t, throttleMs: 750 });
+  assert.ok(r2 && r2 !== r1, "fires again after throttle window once overlay closes");
+});
+
+test("PH12: computeOverlayCutoutRect and resolveOverlayPlan route known rects to cutout (0-hide) and unknown rects to hide fallback", () => {
+  const vp = { width: 1920, height: 1079 };
+  const stage = { x: 268, y: 80, w: 1200, h: 900 };
+  // Popup clamping matches Herdr 8px margin
+  assert.deepEqual(computeOverlayCutoutRect({ kind: "popup", width: 250, cutoutHeight: 300, at: { x: 500, y: 40 } }, vp), { x: 500, y: 40, w: 250, h: 300, r: 8 });
+  assert.deepEqual(computeOverlayCutoutRect({ kind: "popup", width: 250, cutoutHeight: 300, at: { x: 1850, y: 40 } }, vp), { x: 1662, y: 40, w: 250, h: 300, r: 8 });
+  assert.deepEqual(computeOverlayCutoutRect({ kind: "popup", width: 250, cutoutHeight: 300, at: { x: 2, y: 950 } }, vp), { x: 8, y: 771, w: 250, h: 300, r: 8 });
+  // Dialog centering
+  assert.deepEqual(computeOverlayCutoutRect({ kind: "dialog", width: 460, height: 152 }, vp), { x: 730, y: 464, w: 460, h: 152, r: 10 });
+  // Zoom scaling (uiZoom = 0.7): `at` stays in window points while width, height, and radius scale by uiZoom
+  const vpZ = { width: 1512, height: 905 };
+  assert.deepEqual(computeOverlayCutoutRect({ kind: "popup", width: 250, cutoutHeight: 389, at: { x: 520, y: 28 } }, vpZ, 0.7), { x: 520, y: 28, w: 175, h: 272, r: 6 });
+  assert.deepEqual(computeOverlayCutoutRect({ kind: "popup", width: 250, cutoutHeight: 389, at: { x: 1450, y: 800 } }, vpZ, 0.7), { x: 1329, y: 625, w: 175, h: 272, r: 6 });
+  assert.deepEqual(computeOverlayCutoutRect({ kind: "dialog", width: 460, height: 152 }, vpZ, 0.7), { x: 595, y: 400, w: 322, h: 106, r: 7 });
+
+  const now = 60000;
+  // Empty -> live
+  assert.deepEqual(resolveOverlayPlan(null, null, stage, now), { mode: "live", cutouts: [], beside: [] });
+  // Beside only -> live (still lists mod in beside)
+  const besideOnly = { o1: { run: RUN, mod: "git-panel", rect: { x: 10, y: 100, w: 200, h: 200 } } };
+  assert.deepEqual(resolveOverlayPlan(besideOnly, null, stage, now), { mode: "live", cutouts: [], beside: ["git-panel"] });
+  // Overlapping known rect -> cutout (includes mod in beside so herdr-app.sock never orderOuts)
+  const popupEntry = { o2: { run: RUN, mod: "workbench-new-menu", rect: { x: 500, y: 40, w: 250, h: 320 }, r: 8 } };
+  const plan = resolveOverlayPlan(popupEntry, null, stage, now);
+  assert.equal(plan.mode, "cutout");
+  assert.deepEqual(plan.beside, ["workbench-new-menu"]);
+  assert.equal(plan.cutouts.length, 1);
+  assert.equal(cutoutsSignature(plan.cutouts), "500,40,250,320,8");
+  // Live OPEN_OVERLAYS_KEY supersedes pending OVERLAY_PREP_KEY for the same mod (no duplicate/stale taller hole during handoff)
+  const stalePrep = { reqId: "p-1", at: now, run: RUN, mod: "workbench-new-menu", rect: { x: 500, y: 40, w: 250, h: 451 }, r: 8 };
+  const handoffPlan = resolveOverlayPlan(popupEntry, stalePrep, stage, now);
+  assert.equal(handoffPlan.mode, "cutout");
+  assert.equal(handoffPlan.cutouts.length, 1);
+  assert.equal(handoffPlan.cutouts[0].h, 320);
+  // Any unknown-rect overlay stacked on top -> must downgrade to hide fallback
+  const mixed = { ...popupEntry, o3: RUN };
+  assert.equal(resolveOverlayPlan(mixed, null, stage, now).mode, "hide");
 });

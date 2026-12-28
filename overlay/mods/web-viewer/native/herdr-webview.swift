@@ -2,6 +2,8 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import ImageIO
+import QuartzCore
 import WebKit
 
 // Native macOS WKWebView host daemon for Herdr Workbench (`web-viewer` mod).
@@ -9,7 +11,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 13
+let DAEMON_VERSION = 17
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -1525,17 +1527,24 @@ final class TabSlot: Page, WKScriptMessageHandler {
     }
   }
 
-  /// The answers of the page and of every frame in it.
+  /// The answers of the page and of every frame in it (dispatched concurrently across frames).
   private func everywhere(_ what: String, _ then: @escaping ([[String: Any]]) -> Void) {
-    var answers: [[String: Any]] = []
-    func next(_ left: ArraySlice<(String, WKFrameInfo?)>) {
-      guard let (name, frame) = left.first else { then(answers); return }
+    let targets: [(String, WKFrameInfo?)] = [("", nil)] + frames.map { ($0.key, $0.value) }
+    var results = Array<[String: Any]?>(repeating: nil, count: targets.count)
+    var remaining = targets.count
+    for (idx, (name, frame)) in targets.enumerated() {
       inPage(what, frame: frame) { [weak self] answer in
-        if answer["gone"] as? Bool == true { self?.frames[name] = nil } else { answers.append(answer) }
-        next(left.dropFirst())
+        if answer["gone"] as? Bool == true {
+          self?.frames[name] = nil
+        } else {
+          results[idx] = answer
+        }
+        remaining -= 1
+        if remaining == 0 {
+          then(results.compactMap { $0 })
+        }
       }
     }
-    next([("", nil)] + frames.map { ($0.key, $0.value) })
   }
 
   /// Which page is here, if the agent may know. It waits for the person's answer, and no script runs in the page before that. The address the web view gives
@@ -1774,6 +1783,16 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var activeTabId: String = ""
   private var desiredVisible: Bool = false
   private var stageRect = StageRect(x: 272, y: 80, w: 1200, h: 800, vpW: 1600, vpH: 960)
+  private struct CutoutRect: Equatable {
+    let x: Double
+    let y: Double
+    let w: Double
+    let h: Double
+    let r: Double
+  }
+  private var cutouts: [CutoutRect] = []
+  private var lastCutoutSig: String = ""
+  private var lastBgColor: NSColor = .windowBackgroundColor
   private var herdrPid: Int32 = 0
   private var herdrWinId: Int = 0
   private var lastHerdrBounds = CGRect.zero
@@ -2077,6 +2096,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var covered = false
   /// The mods with a small window beside the page, as the tab says: Herdr names the mod only, not where its window lies.
   private var beside: [String] = []
+  /// The Herdr tab ID (`tb...`) that owns the currently visible web panel, if reported by JS.
+  private var activeHerdrTabId: String = ""
   private var asking = false
   private var waiting: [() -> Void] = []
   private var heard = Date.distantPast
@@ -2084,16 +2105,24 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     if let then = then { waiting.append(then) }
     if asking { return }
     asking = true
-    let socket = "\(herdrAppHome)/herdr-app.sock", served = waiting, beside = self.beside
+    let socket = "\(herdrAppHome)/herdr-app.sock", served = waiting
     waiting = []
     DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-      var names = overlays(of: socket)
-      for name in beside { if let at = names?.firstIndex(of: name) { names?.remove(at: at) } }
-      // Not for a notice, nor for a terminal in a window of its own ("layout"): that can stay open for hours.
-      let open = names?.contains { !$0.hasPrefix("toast") && $0 != "layout" }
+      let status = herdrStatus(of: socket)
       DispatchQueue.main.async {
         guard let self = self else { return }
         self.asking = false
+        // Filter against LIVE `self.beside` as a Set on main thread so duplicate overlay names
+        // and in-flight /sync updates to `beside` never falsely trigger `covered = true` (panel.orderOut).
+        let allowed = Set(self.beside)
+        // Safety net: if Herdr already switched away from or closed `activeHerdrTabId`, hide immediately (<=50ms)
+        // even if JS teardown was cancelled before `/close` landed.
+        let tabGone = !self.activeHerdrTabId.isEmpty
+          && (status?.tab.map { !$0.isEmpty && $0 != self.activeHerdrTabId } ?? false)
+        // Not for a notice, nor for a terminal in a window of its own ("layout"): that can stay open for hours.
+        let open = status.map { st in
+          tabGone || st.overlays.contains { !$0.hasPrefix("toast") && $0 != "layout" && !allowed.contains($0) }
+        }
         if open != nil { self.heard = Date() }
         // One that is busy has not closed its dialog. One that says nothing for ten seconds counts no more.
         let covers = open ?? (self.covered && Date().timeIntervalSince(self.heard) < 10)
@@ -2207,6 +2236,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private func reconcileVisibilityAndFrame(forceOrder: Bool) {
     defer { placePopups(); watchFiles() }
     guard desiredVisible, !activeTabId.isEmpty, slots[activeTabId] != nil else {
+      activeHerdrTabId = ""
+      if !cutouts.isEmpty || !beside.isEmpty || panel.ignoresMouseEvents {
+        cutouts = []
+        beside = []
+        applyCutouts()
+      }
       if panel.isVisible { panel.orderOut(nil) }
       stopTrackingTimer()
       return
@@ -2214,6 +2249,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     // Failsafe: if active view vanished abnormally (crash / dropped close), auto-hide after 8s silence
     if Date().timeIntervalSince(lastActiveHeartbeat) > 8.0 {
       desiredVisible = false
+      activeHerdrTabId = ""
+      if !cutouts.isEmpty || !beside.isEmpty || panel.ignoresMouseEvents {
+        cutouts = []
+        beside = []
+        applyCutouts()
+      }
       if panel.isVisible { panel.orderOut(nil) }
       stopTrackingTimer()
       return
@@ -2240,7 +2281,9 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     if boundsChanged {
       movedAt = Date()
       panel.setFrame(nextFrame, display: true, animate: false)
+      lastCutoutSig = ""
     }
+    applyCutouts()
     applyDockedWindowPolicy(
       hostActive: lookAtHerdr().active,
       herdrWinId: herdrWinId,
@@ -2273,9 +2316,98 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     // The page is on the screen again: also a picture of it that came too late for its dialog goes.
     clearBackdropFile(for: slot.tabId)
     if panel.contentView !== slot.view {
+      panel.contentView?.layer?.mask = nil
       slot.view.frame = NSRect(origin: .zero, size: panel.frame.size)
       panel.contentView = slot.view
       panel.page = slot
+      lastCutoutSig = ""
+      applyCutouts()
+    }
+  }
+
+  private func parseCutouts(_ list: [[String: Any]]?) {
+    guard let list = list else { return }
+    var out: [CutoutRect] = []
+    for item in list {
+      guard
+        let x = (item["x"] as? NSNumber)?.doubleValue,
+        let y = (item["y"] as? NSNumber)?.doubleValue,
+        let w = (item["w"] as? NSNumber)?.doubleValue,
+        let h = (item["h"] as? NSNumber)?.doubleValue,
+        x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0
+      else { continue }
+      let r = max(0, (item["r"] as? NSNumber)?.doubleValue ?? 8.0)
+      out.append(CutoutRect(x: x, y: y, w: w, h: h, r: r.isFinite ? r : 8.0))
+    }
+    cutouts = out
+  }
+
+  // Punches transparent even-odd holes in panel.contentView.layer for overlapping GPUI popups/dialogs,
+  // and sets ignoresMouseEvents=true so both menu clicks and outside-click dismissal pass straight to Herdr.
+  private func applyCutouts() {
+    guard let view = panel?.contentView else {
+      panel?.ignoresMouseEvents = false
+      lastCutoutSig = ""
+      return
+    }
+    let bounds = view.bounds
+    guard bounds.width > 0, bounds.height > 0 else {
+      panel.ignoresMouseEvents = false
+      lastCutoutSig = ""
+      return
+    }
+    let sx = stageRect.w > 0 ? bounds.width / CGFloat(stageRect.w) : 1.0
+    let sy = stageRect.h > 0 ? bounds.height / CGFloat(stageRect.h) : 1.0
+    var localHoles: [(CGRect, CGFloat)] = []
+    for c in cutouts {
+      let lx = CGFloat(c.x - stageRect.x) * sx
+      let ly = bounds.height - CGFloat((c.y - stageRect.y) + c.h) * sy
+      let rawHole = CGRect(x: lx, y: ly, width: CGFloat(c.w) * sx, height: CGFloat(c.h) * sy)
+      let visiblePart = rawHole.intersection(bounds)
+      if !visiblePart.isNull && visiblePart.width > 0.5 && visiblePart.height > 0.5 {
+        let cr = min(CGFloat(c.r) * min(sx, sy), rawHole.width * 0.5, rawHole.height * 0.5)
+        // Use unclipped rawHole so popups crossing the top edge of stageRect have flush straight cuts at y=stageRect.y
+        // rather than spurious rounded corners sticking into the middle of the popup.
+        localHoles.append((rawHole, cr))
+      }
+    }
+    let sig = "\(Int(bounds.width.rounded()))x\(Int(bounds.height.rounded()))|"
+      + localHoles.map { "\(Int($0.0.minX.rounded())),\(Int($0.0.minY.rounded())),\(Int($0.0.width.rounded())),\(Int($0.0.height.rounded())),\(Int($0.1.rounded()))" }.joined(separator: ";")
+    if sig == lastCutoutSig { return }
+    lastCutoutSig = sig
+    if localHoles.isEmpty {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      view.layer?.mask = nil
+      CATransaction.commit()
+      panel.isOpaque = true
+      panel.backgroundColor = lastBgColor
+      panel.ignoresMouseEvents = false
+      CATransaction.flush()
+    } else {
+      view.wantsLayer = true
+      let path = CGMutablePath()
+      path.addRect(bounds)
+      for (hole, cr) in localHoles {
+        if cr > 0.5 {
+          path.addRoundedRect(in: hole, cornerWidth: cr, cornerHeight: cr)
+        } else {
+          path.addRect(hole)
+        }
+      }
+      let mask = CAShapeLayer()
+      mask.frame = bounds
+      mask.masksToBounds = true
+      mask.path = path
+      mask.fillRule = .evenOdd
+      panel.isOpaque = false
+      panel.backgroundColor = .clear
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      view.layer?.mask = mask
+      CATransaction.commit()
+      panel.ignoresMouseEvents = true
+      CATransaction.flush()
     }
   }
 
@@ -2296,10 +2428,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     guard let ap = appearance else { return }
     if ap == "dark" {
       panel.appearance = NSAppearance(named: .darkAqua)
-      panel.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 1.0)
+      lastBgColor = NSColor(calibratedWhite: 0.11, alpha: 1.0)
+      if cutouts.isEmpty { panel.backgroundColor = lastBgColor }
     } else if ap == "light" {
       panel.appearance = NSAppearance(named: .aqua)
-      panel.backgroundColor = .white
+      lastBgColor = .white
+      if cutouts.isEmpty { panel.backgroundColor = lastBgColor }
     }
   }
 
@@ -2578,7 +2712,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         try? whole.write(to: URL(fileURLWithPath: "\(filesRoot)/answer/\(place)"), options: .atomic)
       }
       lastActivity = Date()
-      if ep == "/state" { state(of: tab, reply: answer) } else if ep == "/sync" || ep == "/backdrop" { act(ep, body, reply: answer) }
+      if ep == "/state" { state(of: tab, reply: answer) } else if ep == "/sync" || ep == "/backdrop" || ep == "/close" { act(ep, body, reply: answer) }
     }
     if unread { DispatchQueue.main.asyncAfter(deadline: .now() + 0.003) { [weak self] in self?.takeFileAsks(again: again + 1) } }
   }
@@ -2658,6 +2792,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         "backdropBytes": lastBackdropBytes,
         "backdropFormat": lastBackdropFormat,
         "overlayBackdropCount": backdropFiles.count,
+        "cutoutCount": cutouts.count,
+        "ignoresMouseEvents": panel?.ignoresMouseEvents ?? false,
         "lastError": lastErrorText,
       ]
       reply(200, jsonData(health))
@@ -2683,8 +2819,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     applyAppearance(body["appearance"] as? String)
     if (body["visible"] as? Bool) != false {
       parseRect(body["rect"] as? [String: Any])
+      if let mods = body["beside"] as? [String] { beside = mods }
+      if let list = body["cutouts"] as? [[String: Any]] { parseCutouts(list) }
+      if let htid = body["herdrTabId"] as? String { activeHerdrTabId = htid }
     }
-    if let mods = body["beside"] as? [String] { beside = mods }
 
     switch path {
     case "/preload":
@@ -2890,7 +3028,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       }
       let reqFmt = ((body["format"] as? String) ?? "png").lowercased()
       let useJpg = reqFmt == "jpg" || reqFmt == "jpeg"
-      let ext = useJpg ? "jpg" : reqFmt == "tiff" ? "tiff" : "png"
+      let ext = useJpg ? "jpg" : "png"
       let tStart = CFAbsoluteTimeGetCurrent()
       backdropSeq += 1
       let seq = backdropSeq
@@ -2910,10 +3048,24 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         let targetDir = self.dataRoot
         let pid = ProcessInfo.processInfo.processIdentifier
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-          let rep = NSBitmapImageRep(cgImage: cg)
-          let encoded: Data? = useJpg
-            ? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82])
-            : rep.representation(using: ext == "tiff" ? .tiff : .png, properties: [:])
+          let outBuf = NSMutableData()
+          let uti: CFString = (useJpg ? "public.jpeg" : "public.png") as CFString
+          var encoded: Data? = nil
+          if let dst = CGImageDestinationCreateWithData(outBuf, uti, 1, nil) {
+            let opts: [CFString: Any] = useJpg
+              ? [kCGImageDestinationLossyCompressionQuality: 0.85]
+              : [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: 0x08]]
+            CGImageDestinationAddImage(dst, cg, opts as CFDictionary)
+            if CGImageDestinationFinalize(dst), outBuf.length > 0 {
+              encoded = outBuf as Data
+            }
+          }
+          if encoded == nil {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            encoded = useJpg
+              ? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82])
+              : rep.representation(using: .png, properties: [:])
+          }
           guard let payload = encoded else {
             DispatchQueue.main.async {
               self?.lastErrorText = "Backdrop encode failed"
@@ -2981,7 +3133,14 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       }
       if activeTabId == tid {
         activeTabId = ""
+        activeHerdrTabId = ""
         desiredVisible = false
+        recordTransition("close")
+        if !cutouts.isEmpty || !beside.isEmpty || panel.ignoresMouseEvents {
+          cutouts = []
+          beside = []
+          applyCutouts()
+        }
         panel.orderOut(nil)
         stopTrackingTimer()
         watchFiles()
@@ -3184,19 +3343,19 @@ let AGENT_REFUSED = "The user did not allow agents on this site. Do not ask for 
 typealias No = [String: Any]
 func no(_ error: String, _ page: String = "") -> No { ["error": error, "page": page] }
 
-/// What Herdr has open over its window, by the names of the mods. Nothing when it does not run; nil when it gives no whole answer in half a second.
-func overlays(of socket: String) -> [String]? {
+/// What Herdr has open over its window and which tab is currently active. Nothing when it does not run; nil when it gives no whole answer in half a second.
+func herdrStatus(of socket: String) -> (overlays: [String], tab: String?)? {
   var at = sockaddr_un(), on: Int32 = 1
   let end = DispatchTime.now() + 0.5
   at.sun_family = sa_family_t(AF_UNIX)
-  guard socket.utf8.count < MemoryLayout.size(ofValue: at.sun_path) else { return [] }
+  guard socket.utf8.count < MemoryLayout.size(ofValue: at.sun_path) else { return ([], nil) }
   withUnsafeMutableBytes(of: &at.sun_path) { $0.copyBytes(from: socket.utf8) }
   let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
   guard fd >= 0 else { return nil }
   defer { close(fd) }
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
   let there = withUnsafePointer(to: &at) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-  if there != 0 { return errno == ECONNREFUSED || errno == ENOENT ? [] : nil }
+  if there != 0 { return errno == ECONNREFUSED || errno == ENOENT ? ([], nil) : nil }
   let ask = Array("{\"status\":true}\n".utf8)
   guard write(fd, ask, ask.count) == ask.count else { return nil }
   var answer = Data(), part = [UInt8](repeating: 0, count: 65536)
@@ -3208,7 +3367,9 @@ func overlays(of socket: String) -> [String]? {
     if n <= 0 { break }
     answer.append(contentsOf: part[0..<n])
   }
-  return (try? JSONSerialization.jsonObject(with: answer) as? [String: Any])?["overlays"] as? [String]
+  guard let json = (try? JSONSerialization.jsonObject(with: answer)) as? [String: Any],
+        let ovs = json["overlays"] as? [String] else { return nil }
+  return (ovs, json["tab"] as? String)
 }
 
 /// The host's name, empty for a local file, nil for what is no page of its own.

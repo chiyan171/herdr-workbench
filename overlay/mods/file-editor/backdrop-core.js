@@ -11,6 +11,14 @@ export const BACKDROP_FORMATS = Object.freeze({
   JPG: "jpg",
 });
 
+// Two 60Hz frames so GPUI decodes and commits image(backdropRel) before NSPanel.orderOut.
+export const BACKDROP_COMMIT_WAIT_MS = 34;
+// Upper bound for cold-miss synchronous capture before falling back to async backdrop fill.
+export const BACKDROP_SYNC_CAPTURE_BUDGET_MS = 90;
+// Prewarmed backdrops expire quickly so unused page captures never linger on disk.
+export const BACKDROP_PREWARM_TTL_MS = 4000;
+export const BACKDROP_PREWARM_THROTTLE_MS = 750;
+
 export function resolveBackdropMode(raw) {
   return raw === BACKDROP_MODES.HIDE_ONLY ? BACKDROP_MODES.HIDE_ONLY : BACKDROP_MODES.EXACT;
 }
@@ -18,6 +26,24 @@ export function resolveBackdropMode(raw) {
 // Uncompressed TIFF hits 44.6 MB at 4396x2534 (2x Retina) and fails to render in Herdr's GPUI image() loader.
 export function resolveBackdropFormat(raw) {
   return raw === BACKDROP_FORMATS.JPG ? BACKDROP_FORMATS.JPG : BACKDROP_FORMATS.PNG;
+}
+
+export function hasCommittedBackdrop(backdropRel, readyAt, now = Date.now(), commitWaitMs = BACKDROP_COMMIT_WAIT_MS) {
+  if (!backdropRel) return false;
+  const at = Number(readyAt);
+  return Number.isFinite(at) && at > 0 && now - at >= commitWaitMs;
+}
+
+export function remainingCommitWaitMs(readyAt, now = Date.now(), commitWaitMs = BACKDROP_COMMIT_WAIT_MS) {
+  const at = Number(readyAt);
+  if (!Number.isFinite(at) || at <= 0) return commitWaitMs;
+  return Math.max(0, Math.min(commitWaitMs, commitWaitMs - (now - at)));
+}
+
+export function isPrewarmBackdropExpired(prewarmed, readyAt, now = Date.now(), ttlMs = BACKDROP_PREWARM_TTL_MS) {
+  if (!prewarmed) return false;
+  const at = Number(readyAt);
+  return !Number.isFinite(at) || at <= 0 || now - at >= ttlMs;
 }
 
 export function normalizeBackingScale(raw) {

@@ -10,12 +10,14 @@ import { props, closeOverlay, shared, setShared, theme, window } from "herdr";
 import { formatShortcut } from "./shortcut.js";
 import { CLOSE_KEY } from "./space-sessions.js";
 import * as model from "./model.js";
-import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
+import { RUN, enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 export default class Confirm {
   init(cx) {
-    this.overlay = props()?.overlay;
-    if (this.overlay) enterOverlay(this.overlay, shared, setShared);
+    const p = props();
+    this.overlay = p?.overlay;
+    const rect = p?._cutout ?? null;
+    if (this.overlay) enterOverlay(this.overlay, shared, setShared, rect ? { run: RUN, mod: "spaces-sidebar", rect, r: 10 } : RUN);
     this.handle = cx.focus_handle();
     this.handle.focus();
   }

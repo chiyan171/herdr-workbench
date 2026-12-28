@@ -6,9 +6,14 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  BACKDROP_COMMIT_WAIT_MS,
   BACKDROP_FORMATS,
   BACKDROP_MODES,
+  BACKDROP_PREWARM_TTL_MS,
   computeAlignedBackdropBox,
+  hasCommittedBackdrop,
+  isPrewarmBackdropExpired,
+  remainingCommitWaitMs,
   resolveBackdropFormat,
   resolveBackdropMode,
   snapRectToBackingPixels,
@@ -71,7 +76,19 @@ test("OB2: an unknown backdrop mode or format falls back to the default", () => 
   assert.equal(resolveBackdropFormat("jpg"), BACKDROP_FORMATS.JPG);
   assert.equal(resolveBackdropFormat("tiff"), BACKDROP_FORMATS.PNG);
   assert.equal(resolveBackdropFormat("bogus"), BACKDROP_FORMATS.PNG);
+});
 
+test("OB5: prewarm commit timing and TTL expiry helpers guard zero-flash handoff and disk hygiene", () => {
+  const t0 = 50000;
+  assert.equal(hasCommittedBackdrop(null, t0, t0 + 100), false);
+  assert.equal(hasCommittedBackdrop("data/web-viewer/b.png", 0, t0 + 100), false);
+  assert.equal(hasCommittedBackdrop("data/web-viewer/b.png", t0, t0 + BACKDROP_COMMIT_WAIT_MS - 1), false);
+  assert.equal(hasCommittedBackdrop("data/web-viewer/b.png", t0, t0 + BACKDROP_COMMIT_WAIT_MS), true);
+  assert.equal(remainingCommitWaitMs(t0, t0 + 10), BACKDROP_COMMIT_WAIT_MS - 10);
+  assert.equal(remainingCommitWaitMs(t0, t0 + BACKDROP_COMMIT_WAIT_MS + 50), 0);
+  assert.equal(isPrewarmBackdropExpired(false, t0, t0 + BACKDROP_PREWARM_TTL_MS + 1000), false);
+  assert.equal(isPrewarmBackdropExpired(true, t0, t0 + BACKDROP_PREWARM_TTL_MS - 1), false);
+  assert.equal(isPrewarmBackdropExpired(true, t0, t0 + BACKDROP_PREWARM_TTL_MS), true);
 });
 
 test("OB3: LINT-OV-1 enforces 100% overlay-guard coverage, animationBehavior=.none, PNG/0600, and aligned backdrop box", () => {
@@ -130,6 +147,8 @@ test("OB4: real herdr-webview daemon serves lossless 0600 PNG backdrops, 0700 di
     assert.equal(h.json.animationBehavior, "none");
     assert.equal(typeof h.json.backingScale, "number");
     assert.equal(typeof h.json.transitionSeq, "number");
+    assert.equal(h.json.cutoutCount, 0);
+    assert.equal(h.json.ignoresMouseEvents, false);
     assert.ok(Array.isArray(h.json.panelFrameBackingPx) && h.json.panelFrameBackingPx.length === 4);
 
     // Bad action rejected with 400

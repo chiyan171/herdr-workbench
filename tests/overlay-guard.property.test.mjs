@@ -102,12 +102,12 @@ test("OG4: hosts read OPEN_OVERLAYS_KEY and delegated popup/dialog owners regist
   const read = (rel) => fs.readFileSync(path.join(REPO, rel), "utf8");
 
   const wvMain = read("overlay/mods/web-viewer/main.js");
-  assert.match(wvMain, /hasActiveOverlay\(shared\(OPEN_OVERLAYS_KEY\), rect\)/);
-  assert.match(wvMain, /_lastBlockingOverlay !== blockingOverlay/);
+  assert.match(wvMain, /resolveOverlayPlan\(shared\(OPEN_OVERLAYS_KEY\),/);
+  assert.match(wvMain, /_lastOverlaySig !== overlaySig/);
 
   const feMain = read("overlay/mods/file-editor/main.js");
   assert.doesNotMatch(feMain, /hasOverlay:\s*false\b/);
-  assert.match(feMain, /const hasOverlay = hasActiveOverlay\(shared\(OPEN_OVERLAYS_KEY\), rect\)/);
+  assert.match(feMain, /resolveOverlayPlan\(shared\(OPEN_OVERLAYS_KEY\),/);
   assert.match(feMain, /enterOverlay\(this\.overlay,\s*shared,\s*setShared\)/);
   assert.match(feMain, /leaveOverlay\(this\.overlay,\s*shared,\s*setShared\)/);
 
@@ -162,8 +162,11 @@ test("OG5: shouldCaptureOverlayBackdrop keeps live webpage visible behind popups
   assert.match(swift, /\.jpeg, properties: \[\.compressionFactor: 0\.82\]/);
   assert.match(swift, /\.png, properties: \[:\]/);
   assert.match(swift, /panel\.animationBehavior = \.none/);
-  assert.match(read("overlay/mods/file-editor/main.js"), /computeAlignedBackdropBox\(d\.wvBackdropRect/);
-  assert.match(read("overlay/mods/web-viewer/main.js"), /computeAlignedBackdropBox\(this\.backdropRect/);
+  assert.match(swift, /private func applyCutouts\(\)/);
+  assert.match(read("overlay/mods/file-editor/main.js"), /computeAlignedBackdropBox\(/);
+  assert.match(read("overlay/mods/file-editor/main.js"), /d\.wvBackdropRect/);
+  assert.match(read("overlay/mods/web-viewer/main.js"), /computeAlignedBackdropBox\(/);
+  assert.match(read("overlay/mods/web-viewer/main.js"), /this\.backdropRect/);
   assert.match(swift, /private func isOurs\(_ pid: Int32\) -> Bool\?/);
   assert.match(swift, /guard let mine = isOurs\(pid\) else/);
   assert.match(swift, /isOurs\(front\.processIdentifier\) == true/);

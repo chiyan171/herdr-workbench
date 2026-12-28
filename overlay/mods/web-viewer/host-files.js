@@ -24,6 +24,19 @@ export async function askHost(dataRoot, port, ep, body, sleep) {
   return null;
 }
 
+/** Fire-and-forget file ask for view teardown (`/close`): writes the ask file immediately (<1 ms, zero sleep/HTTP) so closing a tab hides NSPanel even if Herdr cancels the view's async tasks. */
+export async function tellHost(dataRoot, port, ep, body) {
+  const tab = String(body?.tabId ?? "");
+  if (!port || !/^[\w-]{1,120}$/.test(tab)) return false;
+  const dir = `${dataRoot}/files-${port}`, n = `${Date.now()}-${(asked += 1)}`, ask = `${dir}/ask/${tab}.${n}`;
+  try {
+    await writeFile(ask, JSON.stringify({ ep, body }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // The starts of the web view host by all mods, kept in shared("web.starts"). One that macOS refuses, or that a page ends
 // at once, is started five times. After that only the person starts another. One that ran for a minute counts no more.
 export const HOST_GAVE_UP = "网页引擎试了几次都没能启动，已停止自动重试。点「重试」再试；还不行就用外部浏览器打开，并重新安装 Workbench。";

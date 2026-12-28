@@ -316,10 +316,10 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     "setShared", "settings", "shared", "spaces", "theme", "app", "readFile", "unlink",
     "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "resolveOwnPane",
     "shouldCaptureOverlayBackdrop", "shouldResyncFromDaemonState", "shouldRetryWebViewDaemonError", "shouldShowLiveWebView", "shouldSkipWebSync", "stageLeft", "webTabLabel",
-    "HOST_GAVE_UP", "WIDTH_NAMES", "countHostStart", "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
-    "OPEN_OVERLAYS_KEY", "OVERLAY_PREP_ACK_KEY", "OVERLAY_PREP_KEY", "WEB_PANEL_LIVE_KEY",
-    "ackOverlayPrep", "clearWebPanelLive", "hasActiveOverlay", "isOverlayPrepPending", "modsBeside", "prepAckIdForHost", "setWebPanelLive",
-    "BACKDROP_MODES", "computeAlignedBackdropBox", "resolveBackdropFormat", "resolveBackdropMode", "snapRectToBackingPixels",
+    "HOST_GAVE_UP", "WIDTH_NAMES", "countHostStart", "tellHost", "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
+    "OPEN_OVERLAYS_KEY", "OVERLAY_PREP_ACK_KEY", "OVERLAY_PREP_KEY", "OVERLAY_PREWARM_KEY", "WEB_PANEL_LIVE_KEY",
+    "ackOverlayPrep", "clearWebPanelLive", "cutoutsSignature", "hasActiveOverlay", "isOverlayPrepPending", "modsBeside", "prepAckIdForHost", "prewarmReqIdForHost", "resolveOverlayPlan", "setWebPanelLive",
+    "BACKDROP_COMMIT_WAIT_MS", "BACKDROP_MODES", "BACKDROP_SYNC_CAPTURE_BUDGET_MS", "computeAlignedBackdropBox", "hasCommittedBackdrop", "isPrewarmBackdropExpired", "remainingCommitWaitMs", "resolveBackdropFormat", "resolveBackdropMode", "snapRectToBackingPixels",
     transformed,
   );
   let inRender = false;
@@ -336,10 +336,10 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     () => ({ visible: true, platform: "macos" }), async () => { throw new Error("ENOENT"); }, async () => {},
     coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane,
     coreMod.shouldCaptureOverlayBackdrop, coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.stageLeft, coreMod.webTabLabel,
-    hostMod.HOST_GAVE_UP, hostMod.WIDTH_NAMES, hostMod.countHostStart, openMod.resolveExternalOpenCommand, openMod.resolveRevealInFinderCommand, openMod.revealInFinderLabel,
-    overlayMod.OPEN_OVERLAYS_KEY, panelMod.OVERLAY_PREP_ACK_KEY, panelMod.OVERLAY_PREP_KEY, panelMod.WEB_PANEL_LIVE_KEY,
-    panelMod.ackOverlayPrep, panelMod.clearWebPanelLive, panelMod.hasActiveOverlay, panelMod.isOverlayPrepPending, panelMod.modsBeside, panelMod.prepAckIdForHost, panelMod.setWebPanelLive,
-    backdropMod.BACKDROP_MODES, backdropMod.computeAlignedBackdropBox, backdropMod.resolveBackdropFormat, backdropMod.resolveBackdropMode, backdropMod.snapRectToBackingPixels,
+    hostMod.HOST_GAVE_UP, hostMod.WIDTH_NAMES, hostMod.countHostStart, hostMod.tellHost, openMod.resolveExternalOpenCommand, openMod.resolveRevealInFinderCommand, openMod.revealInFinderLabel,
+    overlayMod.OPEN_OVERLAYS_KEY, panelMod.OVERLAY_PREP_ACK_KEY, panelMod.OVERLAY_PREP_KEY, panelMod.OVERLAY_PREWARM_KEY, panelMod.WEB_PANEL_LIVE_KEY,
+    panelMod.ackOverlayPrep, panelMod.clearWebPanelLive, panelMod.cutoutsSignature, panelMod.hasActiveOverlay, panelMod.isOverlayPrepPending, panelMod.modsBeside, panelMod.prepAckIdForHost, panelMod.prewarmReqIdForHost, panelMod.resolveOverlayPlan, panelMod.setWebPanelLive,
+    backdropMod.BACKDROP_COMMIT_WAIT_MS, backdropMod.BACKDROP_MODES, backdropMod.BACKDROP_SYNC_CAPTURE_BUDGET_MS, backdropMod.computeAlignedBackdropBox, backdropMod.hasCommittedBackdrop, backdropMod.isPrewarmBackdropExpired, backdropMod.remainingCommitWaitMs, backdropMod.resolveBackdropFormat, backdropMod.resolveBackdropMode, backdropMod.snapRectToBackingPixels,
   );
   const prevWin = globalThis.window;
   globalThis.window = { viewport_size: () => ({ width: 1440, height: 900 }), appearance: () => "light" };

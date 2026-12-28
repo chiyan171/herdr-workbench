@@ -7,7 +7,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { appHome, checking, run, props, closeOverlay, openOverlay, shared, setShared, theme, keys, window, terminals, terminalRows, spaces, panes, focused, exec } from "herdr";
 import { extractTuiSelectionFromAnsi } from "./tui-selection.js";
-import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
+import { RUN, enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 function readSelectedText(terminalAddr, sel) {
   if (!terminalAddr || !sel?.start || !sel?.end) return "";
@@ -196,7 +196,10 @@ export default class Menu extends View {
     this.handle.focus();
     const p = props();
     this.overlay = p?.overlay ?? null;
-    if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
+    this.cutoutRect = p?._cutout ?? null;
+    if (!checking() && this.overlay) {
+      enterOverlay(this.overlay, shared, setShared, this.cutoutRect ? { run: RUN, mod: "menu-names", rect: this.cutoutRect, r: 8 } : RUN);
+    }
     if (p?.tab === "pane" && p.target?.terminal) {
       const addr = p.target.terminal;
       const term = terminals().find((t) => t.address === addr);
@@ -273,6 +276,15 @@ export default class Menu extends View {
     return v_flex()
       .id("menu")
       .track_focus(this.handle)
+      .on_window_mouse_move((e) => {
+        const b = e?.bounds;
+        if (checking() || !this.overlay || !b || !(b.width > 20) || !(b.height > 20)) return;
+        const next = { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height) };
+        const prev = this.cutoutRect;
+        if (prev && prev.x === next.x && prev.y === next.y && prev.w === next.w && prev.h === next.h) return;
+        this.cutoutRect = next;
+        enterOverlay(this.overlay, shared, setShared, { run: RUN, mod: "menu-names", rect: next, r: 8 });
+      })
       .w_full()
       .min_w(0)
       .min_h(0)

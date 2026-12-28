@@ -14,7 +14,7 @@ import { isConfirmedShell } from "./agent-state.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 import { scrollLane } from "./scroll-lane.js";
-import { openOverlayAfterWebViewHide } from "./overlay-gate.js";
+import { openOverlayAfterWebViewHide, prewarmWebViewBackdrop } from "./overlay-gate.js";
 import * as dock from "./dock-core.js";
 
 
@@ -211,7 +211,7 @@ export default class Tabs extends View {
       detail: `${said.map((k) => `${held.length > 1 ? `${why.filter((w) => w === k).length} 个 ` : ""}Agent ${CLOSE_WHY[k]}`).join("；")}。对话之后可从历史恢复。`,
       button: "关闭",
       request: { kind: dec.kind, tabId: dec.tabId, paneId: dec.paneId, force: true },
-    } } }, { cx, shared, setShared, openOverlay });
+    } } }, { cx, shared, setShared, openOverlay, uiZoom: Number(settings()?.zoom) || 1 });
     return false;
   }
 
@@ -920,7 +920,7 @@ export default class Tabs extends View {
         })
         // names: the drop lands at the gap drawn (release()), not on the tab released over.
         .on_mouse_up("left", (_e, cx) => this.release(c, shown, cx))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlayAfterWebViewHide({ mod: "menu-names", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }, { cx, shared, setShared, openOverlay }); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlayAfterWebViewHide({ mod: "menu-names", kind: "popup", width: 200, cutoutHeight: 208, props: { tab: "tab", target: { id: c.id, space: space.id } } }, { cx, shared, setShared, openOverlay, uiZoom: Number(settings()?.zoom) || 1 }); })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
@@ -995,6 +995,7 @@ export default class Tabs extends View {
         .hover(s => s.bg(t.hover).text_color(t.foreground));
     };
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
+      .on_hover((hovered) => { if (hovered) prewarmWebViewBackdrop({ shared, setShared }); })
       .on_size_change(({ width }, cx) => {
         if (width === this.rowWidth) return;
         this.rowWidth = width;
@@ -1037,7 +1038,13 @@ export default class Tabs extends View {
           .children(shown.map(item)))
         .when(shown.length > 0, el => el.child(scrollLane("tab-scroll", "horizontal", { top: 6 }))))
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
-        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", (_e, cx) => openOverlayAfterWebViewHide({ mod: "workbench-new-menu", kind: "popup", width: 250 }, { cx, shared, setShared, openOverlay }))))
+        .on_hover((hovered) => { if (hovered) prewarmWebViewBackdrop({ shared, setShared }); })
+        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", (_e, cx) => {
+          const cached = shared("new-menu.agents")?.[space?.machine || ""];
+          const n = Array.isArray(cached) ? cached.filter(a => a?.installed).length + Math.min(2, cached.filter(a => a && !a.installed).length) : 1;
+          const cutoutHeight = Math.min(203 + 8 * 31, 203 + Math.max(1, n) * 31);
+          openOverlayAfterWebViewHide({ mod: "workbench-new-menu", kind: "popup", width: 250, cutoutHeight }, { cx, shared, setShared, openOverlay, uiZoom: Number(settings()?.zoom) || 1 });
+        })))
       .child(div().flex_1().min_w(compact ? 4 : 16))
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         // D1: workspace inspectors (Files, Git) stay at top-right as crisp pure icons;

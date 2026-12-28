@@ -15,7 +15,7 @@ import { normalizeTargetUrl } from "./annotator-core.js";
 import { daemonBaseUrl, daemonFetch } from "./daemon-fetch.js";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
-import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
+import { RUN, enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const WIDE_MIN = 760;
 const LEFT_W = 380;
@@ -119,7 +119,11 @@ export default class BrowserAnnotator extends View {
     if (checking()) return;
     if (this.dialogMode) {
       this.overlay = p.overlay;
-      if (this.overlay) enterOverlay(this.overlay, shared, setShared);
+      const vp = globalThis.window?.viewport_size?.();
+      const zoom = Number(settings()?.zoom) || 1;
+      const dw = Math.round(460 * zoom), dh = Math.round(152 * zoom);
+      const rect = p._cutout ?? (vp?.width > 40 && vp?.height > 40 ? { x: Math.max(8, Math.round((vp.width - dw) / 2)), y: Math.max(8, Math.round((vp.height - dh) / 2)), w: dw, h: dh } : null);
+      if (this.overlay) enterOverlay(this.overlay, shared, setShared, rect ? { run: RUN, mod: "browser-annotator", rect, r: rect.r ?? Math.round(10 * zoom) } : RUN);
       this.urlInput.focus?.();
       return;
     }

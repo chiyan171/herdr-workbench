@@ -444,8 +444,8 @@ test("a menu opens within 60 ms over a page that has left, and the picture of th
   const gate = await import("../overlay/mods/tabs-names/overlay-gate.js");
   const guard = await import("../overlay/mods/tabs-names/overlay-guard.js");
   const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js?menu");
-  let over = [];
-  const herdr = net.createServer((c) => { c.on("error", () => {}); c.on("data", () => c.write(`${JSON.stringify({ overlays: over })}\n`)); });
+  let over = [], curTab = "tb-own";
+  const herdr = net.createServer((c) => { c.on("error", () => {}); c.on("data", () => c.write(`${JSON.stringify({ overlays: over, tab: curTab })}\n`)); });
   fs.rmSync(path.join(tmp, "herdr-app.sock"), { force: true });
   await new Promise((r) => herdr.listen(path.join(tmp, "herdr-app.sock"), r));
   const p = spawn(process.execPath, ["-e", "console.log(1); setInterval(() => {}, 1000)"], { env: { HOME: "/opt/ana", HERDR_APP_HOME: tmp }, stdio: ["ignore", "pipe", "ignore"] });
@@ -458,7 +458,7 @@ test("a menu opens within 60 ms over a page that has left, and the picture of th
   globalThis.fetch = async (url, how) => { if (how?.headers?.["x-webview-token"] && !how.mine) await sleep(400); return real(url, how); };
   const visible = async () => (await (await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token }, mine: true })).json()).visible;
   const cx = { sleep, notify() {}, spawn(fn) { fn(cx).catch((e) => { cx.failed = e; }); } };
-  const v = Object.assign(new WebViewer(), { tabId: "a", targetUrl: `${base}/plain`, lastSyncSig: "", urlInput: {}, opened: true, findOwnTab: () => ({ inActiveSpace: true, isActiveTab: true }), computeCurrentRect: () => ({ x: 300, y: 100, w: 900, h: 600, vpW: 1280, vpH: 820 }) });
+  const v = Object.assign(new WebViewer(), { tabId: "a", targetUrl: `${base}/plain`, lastSyncSig: "", urlInput: {}, opened: true, findOwnTab: () => ({ myTabId: "tb-own", inActiveSpace: true, isActiveTab: true }), computeCurrentRect: () => ({ x: 300, y: 100, w: 900, h: 600, vpW: 1280, vpH: 820 }) });
   // Every change of a shared value draws all mods again.
   W.shared.set = function (key, value) { real_set.call(this, key, value); setImmediate(() => v.scheduleSync(cx)); return this; };
   t.after(async () => { v.disposed = true; W.shared.set = real_set; globalThis.fetch = real; Object.assign(W, was); for (const key of ["web.daemon", "web.panelLive", "herdr.openOverlays", "herdr.overlayPrep"]) W.shared.delete(key); herdr.close(); p.kill(); await probe({ herdrs: [] }); });
@@ -466,19 +466,99 @@ test("a menu opens within 60 ms over a page that has left, and the picture of th
   await v.daemonReady?.();
   v.sendAction("focus", cx); // finds the host
   await until("the page and its tab", async () => { v.scheduleSync(cx); return W.shared.get("web.panelLive") && await visible(); });
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 4; i++) {
+    const prewarm = i % 2 === 1;
+    let prewarmFile = null;
+    if (prewarm) {
+      gate.prewarmWebViewBackdrop({ shared, setShared, throttleMs: 0 });
+      await until("prewarmed picture", () => { v.maybePrewarmBackdrop(cx); return v.backdropRel; }, 2000);
+      prewarmFile = v.backdropRel;
+      await sleep(40); // GPUI frame commit behind opaque NSPanel
+    }
     const from = Date.now();
-    let after, there;
-    gate.openOverlayAfterWebViewHide({ mod: "menu", kind: "popup" }, { cx, shared, setShared, openOverlay: () => { after = Date.now() - from; there = visible(); over = ["menu"]; guard.enterOverlay("o1", shared, setShared); } });
+    let after, there, hadBackdropAtOpen;
+    gate.openOverlayAfterWebViewHide({ mod: "menu", kind: "popup" }, { cx, shared, setShared, openOverlay: () => { after = Date.now() - from; there = visible(); hadBackdropAtOpen = Boolean(v.backdropRel); over = ["menu"]; guard.enterOverlay("o1", shared, setShared); } });
     await until("the menu", () => after);
     assert.equal(await there, false, "not over the page");
-    assert.ok(after < 60, `${after} ms`);
+    assert.equal(hadBackdropAtOpen, true, prewarm ? "prewarmed backdrop already mounted before panel hides" : "bounded-sync backdrop committed before panel hides");
+    assert.ok(after < (prewarm ? 60 : 130), `${prewarm ? "prewarm" : "cold"}: ${after} ms`);
+    if (prewarm) {
+      await sleep(80);
+      assert.equal(v.backdropRel, prewarmFile, "prewarm hit must not trigger background seq1->seq2 swap flash");
+    }
     await until("the picture", () => v.backdropRel, 2000);
     assert.deepEqual([...fs.readFileSync(path.join(tmp, v.backdropRel)).subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], "PNG backdrop decodes reliably at Retina sizes");
     over = []; guard.leaveOverlay("o1", shared, setShared);
     await until("the picture to go", () => !v.backdropRel);
     assert.equal(await visible(), true, "only once the page is back");
     await sleep(50);
+  }
+  // Plan 1 primary path: known-rect popup punches transparent hole & keeps NSPanel live (0ms flash, zero orderOut, zero screenshot!)
+  {
+    const prevWin = globalThis.window;
+    globalThis.window = { viewport_size: () => ({ width: 1280, height: 820 }), mouse_position: () => ({ x: 500, y: 60 }) };
+    try {
+      const from = Date.now();
+      let after, there, usedBackdrop, placedCutout;
+      gate.openOverlayAfterWebViewHide({ mod: "workbench-new-menu", kind: "popup", width: 250, cutoutHeight: 320 }, {
+        cx, shared, setShared, uiZoom: 0.7,
+        openOverlay: (placed) => {
+          after = Date.now() - from;
+          there = visible();
+          usedBackdrop = Boolean(v.backdropRel);
+          placedCutout = placed.props._cutout;
+          // Duplicate mod names in Herdr's overlay list must NEVER trigger askHerdr() covered=true orderOut
+          over = ["workbench-new-menu", "workbench-new-menu"];
+          guard.enterOverlay("o-cut", shared, setShared, { run: guard.RUN, mod: "workbench-new-menu", rect: placed.props._cutout, r: placed.props._cutout.r });
+        },
+      });
+      await until("cutout menu", () => after);
+      assert.deepEqual(placedCutout, { x: 500, y: 60, w: 175, h: 224, r: 6 }, "cutout rect scales width, height, and radius by uiZoom");
+      assert.equal(await there, true, "NSPanel stays live with hole-punch cutout (zero orderOut)");
+      assert.equal(usedBackdrop, false, "cutout path skips screenshot/PNG backdrop completely");
+      assert.ok(after < 60, `cutout open: ${after} ms`);
+      await until("cutout active on daemon", async () => {
+        const h = await host("/health");
+        return h.cutoutCount === 1 && h.ignoresMouseEvents === true && h.visible === true;
+      }, 2000);
+      // Wait across >=2 askHerdr() 50ms ticks with duplicate mod names to prove zero false panel.orderOut
+      await sleep(140);
+      const steady = await host("/health");
+      assert.equal(steady.visible, true, "duplicate beside mod names in herdr-app.sock must keep NSPanel live");
+      assert.equal(steady.cutoutCount, 1);
+      // Hiding active tab (sync-hide) while a cutout is active must clear stale cutouts and ignoresMouseEvents
+      await host("/sync", { tabId: v.tabId, visible: false });
+      const hidden = await host("/health");
+      assert.equal(hidden.visible, false);
+      assert.equal(hidden.cutoutCount, 0, "sync-hide must clear stale cutouts");
+      assert.equal(hidden.ignoresMouseEvents, false, "sync-hide must reset ignoresMouseEvents");
+      // Close overlay and let tab restore cleanly
+      over = []; guard.leaveOverlay("o-cut", shared, setShared);
+      v.lastSyncSig = "";
+      v.scheduleSync(cx, false);
+      await until("cutout cleared on daemon", async () => {
+        const h = await host("/health");
+        return h.cutoutCount === 0 && h.ignoresMouseEvents === false && h.visible === true;
+      }, 2000);
+      // Safety net (Layer 2): if Herdr switches/closes active tab without JS close() landing, askHerdr hides panel in <=250ms (never 8s!)
+      curTab = "tb-other";
+      const tabSwitchAt = Date.now();
+      await until("panel hides when active Herdr tab switches away", async () => !(await visible()), 1000);
+      assert.ok(Date.now() - tabSwitchAt < 350, `tab-gone auto-hide took ${Date.now() - tabSwitchAt} ms`);
+      curTab = "tb-own";
+      await until("panel returns when owning Herdr tab is active again", visible, 1000);
+      // Primary path (Layer 1): closePage() uses instant file-IPC /close (<100ms even with 400ms slow HTTP fetch) and removes slot
+      const fastHealth = async () => (await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token }, mine: true })).json();
+      const closeAt = Date.now();
+      await v.closePage(cx);
+      await until("instant file-IPC /close hides panel and removes tab slot", async () => {
+        const h = await fastHealth();
+        return h.visible === false && !(h.tabs || []).includes(v.tabId);
+      }, 1000);
+      assert.ok(Date.now() - closeAt < 150, `instant file-IPC /close took ${Date.now() - closeAt} ms`);
+    } finally {
+      globalThis.window = prevWin;
+    }
   }
   assert.equal(cx.failed, undefined);
 });

@@ -4,11 +4,11 @@
 import { mkdir, readFile } from "fs/promises";
 import { appHome, exec, setShared, shared } from "herdr";
 import { daemonFetch } from "./daemon-fetch.js";
-import { askHost, countHostStart } from "./host-files.js";
+import { askHost, countHostStart, tellHost } from "./host-files.js";
 import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
 
 // As in web-viewer/main.js.
-const HOST_VERSION = 13;
+const HOST_VERSION = 17;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -134,13 +134,13 @@ export async function wvRequest(method, ep, body = null, { retry = true, sleepFn
   }
 }
 
-export async function wvOpen(tabId, target, rect, visible, appearance = "light", force = false, sleepFn = null, readRoot = null, beside = undefined) {
+export async function wvOpen(tabId, target, rect, visible, appearance = "light", force = false, sleepFn = null, readRoot = null, beside = undefined, cutouts = undefined, herdrTabId = undefined) {
   const isObj = target && typeof target === "object";
   const url = isObj ? target.url : (typeof target === "string" && /^https?:\/\//i.test(target) ? target : null);
   const file = isObj ? target.file : (!url && typeof target === "string" ? target : null);
   return wvRequest("POST", "/open", {
     tabId,
-    ...(visible ? { activeTabId: tabId } : {}),
+    ...(visible ? { activeTabId: tabId, ...(herdrTabId ? { herdrTabId } : {}) } : {}),
     ...(url ? { url } : {}),
     ...(file ? { file } : {}),
     ...(file && readRoot ? { readRoot } : {}),
@@ -149,15 +149,16 @@ export async function wvOpen(tabId, target, rect, visible, appearance = "light",
     appearance,
     force: Boolean(force),
     beside,
+    cutouts,
   }, { sleepFn });
 }
 
 const askByFile = (ep, body, sleepFn) => askHost(dataRoot(), (shared("web.daemon") ?? cachedDaemon)?.port, ep, body, sleepFn);
 
-export async function wvSync(tabId, rect, visible, appearance = "light", sleepFn = null, beside = undefined) {
+export async function wvSync(tabId, rect, visible, appearance = "light", sleepFn = null, beside = undefined, cutouts = undefined, herdrTabId = undefined) {
   const body = {
     tabId,
-    ...(visible ? { activeTabId: tabId, beside } : {}),
+    ...(visible ? { activeTabId: tabId, beside, cutouts, ...(herdrTabId ? { herdrTabId } : {}) } : {}),
     rect: rect || undefined,
     visible: Boolean(visible),
     appearance,
@@ -184,5 +185,7 @@ export async function wvBackdrop(tabId, action, sleepFn, format = undefined) {
 
 export async function wvClose(tabId, sleepFn = null) {
   if (!tabId) return null;
+  const port = (shared("web.daemon") ?? cachedDaemon)?.port;
+  if (await tellHost(dataRoot(), port, "/close", { tabId })) return { ok: true, fast: true };
   return wvRequest("POST", "/close", { tabId }, { retry: false, sleepFn, timeoutMs: 2000 }).catch(() => null);
 }
