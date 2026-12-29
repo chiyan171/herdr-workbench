@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,38 +22,51 @@ const TEXT_EXT = /\.(js|mjs|cjs|json|md|sh|ps1|swift|py|yml|yaml|txt|svg|css|htm
 
 const violations = [];
 
+function scanFile(rel) {
+  const name = path.posix.basename(rel);
+  if (rel === "scripts/check-privacy.mjs") return;
+  if (/\.svg$/i.test(name) && !rel.startsWith("docs/")) return;
+  if (!TEXT_EXT.test(name) && name !== "LICENSE") return;
+  const full = path.join(repoRoot, rel);
+  // Git also lists a tracked file that is deleted here. What a symlink points to is not in the repository, or is listed itself.
+  const st = fs.lstatSync(full, { throwIfNoEntry: false });
+  if (!st?.isFile() || st.size > 2_000_000) return;
+  const lines = fs.readFileSync(full, "utf8").split("\n");
+  lines.forEach((line, idx) => {
+    for (const rule of RULES) {
+      rule.re.lastIndex = 0;
+      const m = line.match(rule.re);
+      if (m) {
+        violations.push({
+          file: rel,
+          line: idx + 1,
+          rule: rule.name,
+        });
+      }
+    }
+  });
+}
+
 function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (IGNORE_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      walk(full);
-      continue;
-    }
-    const rel = path.relative(repoRoot, full).split(path.sep).join("/");
-    if (rel === "scripts/check-privacy.mjs") continue;
-    if (/\.svg$/i.test(entry.name) && !rel.startsWith("docs/")) continue;
-    if (!TEXT_EXT.test(entry.name) && entry.name !== "LICENSE") continue;
-    const st = fs.statSync(full);
-    if (st.size > 2_000_000) continue;
-    const lines = fs.readFileSync(full, "utf8").split("\n");
-    lines.forEach((line, idx) => {
-      for (const rule of RULES) {
-        rule.re.lastIndex = 0;
-        const m = line.match(rule.re);
-        if (m) {
-          violations.push({
-            file: rel,
-            line: idx + 1,
-            rule: rule.name,
-          });
-        }
-      }
-    });
+    if (entry.isDirectory()) walk(full);
+    else scanFile(path.relative(repoRoot, full).split(path.sep).join("/"));
   }
 }
 
-walk(repoRoot);
+/** The files git has or would take with `git add`, or null where this is not the root of a repository or git does not say. */
+function gitFiles() {
+  const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: repoRoot, encoding: "utf8", timeout: 10000 });
+  if (top.status !== 0 || fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(repoRoot)) return null;
+  const ls = spawnSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], { cwd: repoRoot, encoding: "utf8", maxBuffer: 1 << 26, timeout: 15000 });
+  return ls.status === 0 ? new Set(ls.stdout.split("\0").filter(Boolean)) : null; // a file in a merge conflict is listed once per side
+}
+
+const files = gitFiles();
+if (files) files.forEach((rel) => scanFile(rel));
+else walk(repoRoot);
 
 if (violations.length > 0) {
   console.error(`[PRIVACY GATE FAILED] Found ${violations.length} violation(s):`);

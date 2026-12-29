@@ -328,3 +328,18 @@ test("PH12: computeOverlayCutoutRect and resolveOverlayPlan route known rects to
   const mixed = { ...popupEntry, o3: RUN };
   assert.equal(resolveOverlayPlan(mixed, null, stage, now).mode, "hide");
 });
+
+test("PH13: of windows over a page each hole is kept once, exactly and in whatever order they opened", () => {
+  const stage = { x: 268, y: 80, w: 1200, h: 900 };
+  const holes = (list) => resolveOverlayPlan(Object.fromEntries(list.map(([x, y, w, h, r], i) => [`o${i}`, { run: RUN, mod: `m${i}`, rect: { x, y, w, h }, r }])), null, stage, 60000).cutouts;
+  const both = (list, want, why) => { for (const l of [list, [...list].reverse()]) assert.equal(cutoutsSignature(holes(l)), cutoutsSignature(want.map(([x, y, w, h, r]) => ({ x, y, w, h, r }))), why); };
+  const menu = [500, 100, 250, 320, 8];
+  both([menu, [700, 300, 460, 152, 10], [1100, 400, 200, 200, 8]], [menu, [700, 300, 460, 152, 10], [1100, 400, 200, 200, 8]], "overlap in part");
+  both([menu, [500, 100, 250, 320, 3], [500, 100, 250, 320, 12]], [[500, 100, 250, 320, 3]], "the same place: the smaller corner is the larger hole");
+  both([menu, [510, 150, 100, 100, 8]], [menu], "inside");
+  both([menu, [510, 150, 100, 100, 8], [520, 160, 20, 20, 0]], [menu], "one inside the other");
+  both([menu, [508, 100, 100, 320, 0]], [menu], "at the edge, beside the corners");
+  both([menu, [500, 100, 100, 100, 0]], [menu, [500, 100, 100, 100, 0]], "it has the corner that the menu rounds off");
+  both([[500, 100, 250, 320, 0], [500, 100, 100, 100, 0]], [[500, 100, 250, 320, 0]], "no round corners");
+  both([[500, 100, 250, 320, 20], [505, 105, 100, 100, 0], [500, 100, 250, 320, 5]], [[500, 100, 250, 320, 5]], "inside only thanks to the smaller corner");
+});

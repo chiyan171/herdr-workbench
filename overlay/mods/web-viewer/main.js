@@ -30,7 +30,7 @@ import {
 } from "./backdrop-core.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 17;
+const HOST_VERSION = 18;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;

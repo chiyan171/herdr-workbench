@@ -39,6 +39,9 @@ test("AUDIT2: detects oversized AGENTS.md, suppressions, TODO/HACK, silent catch
     fs.writeFileSync(path.join(tmp, "src", "b", "helper.js"), "export const x = 1;\n", "utf8");
     // Noise file
     fs.writeFileSync(path.join(tmp, "dist", "bundle.min.js"), "console.log(1);".repeat(200), "utf8");
+    // Ignored linked worktree checkout must not pollute metrics or orphan test counts
+    fs.mkdirSync(path.join(tmp, ".claude", "worktrees", "wt1", "tests"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, ".claude", "worktrees", "wt1", "tests", "wt-orphan.test.mjs"), "export {};\n", "utf8");
     // Orphan nested test not referenced anywhere
     fs.writeFileSync(path.join(tmp, "tests", "nested", "orphan.test.mjs"), "export {};\n", "utf8");
 

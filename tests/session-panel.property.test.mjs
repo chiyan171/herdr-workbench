@@ -4,6 +4,7 @@ import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { registerHooks } from "node:module";
 import { runSaveStateAction, runSendBatchAction, runSettleAction, runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
 import { runRetryLaunchAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
@@ -23,7 +24,7 @@ let made = 0;
 /** A window with the panel in it. `answer(script, args)` is what its workers say; `list()` are the sessions of this computer, `there()` those of an SSH machine. */
 async function panel(over, { props = { standalone: true }, list = () => ({ sessions: [] }), there = () => ({ sessions: [] }), answer = () => ({}), slow = () => 5, D = {} } = {}) {
   reset({ appHome: path.join(W.home, `app${++made}`), ...over });
-  fs.cpSync(new URL("../overlay/mods/session-manager/remote-agent.py", import.meta.url).pathname, path.join(W.appHome, "mods/session-manager/remote-agent.py"));
+  fs.cpSync(fileURLToPath(new URL("../overlay/mods/session-manager/remote-agent.py", import.meta.url)), path.join(W.appHome, "mods/session-manager/remote-agent.py"));
   fs.mkdirSync(path.join(W.appHome, "data/session-manager"), { recursive: true });
   Object.defineProperties(W.D, Object.getOwnPropertyDescriptors(D));
   W.D.props = props;

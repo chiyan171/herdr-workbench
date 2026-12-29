@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import {
   CSV_COLS, CSV_ROWS, HTML_MAX_H, HTML_MIN_H, HTML_WIDTH, binary, buildHtmlCsp,
@@ -331,7 +332,7 @@ test("HP12: however many page daemons and document daemons are started while one
   const { spawn } = await import("node:child_process"), mods = new URL("../overlay/mods/", import.meta.url), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await Promise.all([["file-editor/html-daemon.mjs", 1], ["docview/docview-daemon.mjs", 2]].map(async ([program, seed]) => {
     const rng = makeRng(seed), tmp = fs.mkdtempSync(path.join(os.tmpdir(), "one-daemon-")), stateFile = path.join(tmp, "daemon.json"), all = [];
-    const start = () => { const p = spawn(process.execPath, [new URL(program, mods).pathname, stateFile, tmp], { stdio: "ignore", env: { ...process.env, DOCVIEW_NO_NATIVE: "1" } }); p.over = new Promise((r) => p.on("exit", r)); all.push(p); return p; };
+    const start = () => { const p = spawn(process.execPath, [fileURLToPath(new URL(program, mods)), stateFile, tmp], { stdio: "ignore", env: { ...process.env, DOCVIEW_NO_NATIVE: "1" } }); p.over = new Promise((r) => p.on("exit", r)); all.push(p); return p; };
     try {
       const first = start(); for (let i = 0; i < 200 && !fs.existsSync(stateFile); i++) await sleep(25);
       const was = fs.readFileSync(stateFile, "utf8"); assert.equal(JSON.parse(was).pid, first.pid, program);

@@ -43,6 +43,8 @@ function walkFiles(rootDir) {
       const abs = path.join(dir, ent.name);
       if (ent.isSymbolicLink()) continue;
       if (ent.isDirectory()) {
+        const relDir = path.relative(rootDir, abs).split(path.sep).join("/");
+        if (relDir === ".claude/worktrees") continue;
         visit(abs);
       } else if (ent.isFile()) {
         const rel = path.relative(rootDir, abs).split(path.sep).join("/");
