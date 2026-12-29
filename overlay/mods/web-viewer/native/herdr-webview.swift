@@ -11,7 +11,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 17
+let DAEMON_VERSION = 18
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -2342,7 +2342,42 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     cutouts = out
   }
 
-  // Punches transparent even-odd holes in panel.contentView.layer for overlapping GPUI popups/dialogs,
+  /// What stays opaque of `bounds`: each hole is taken away on its own, so where two of them overlap it is a hole too.
+  @available(macOS 13.0, *)
+  static func buildCutoutMaskPath(bounds: CGRect, holes: [(CGRect, CGFloat)]) -> CGPath {
+    var result = CGPath(rect: bounds, transform: nil)
+    for (hole, cr) in holes {
+      let c = min(max(0, cr), hole.width * 0.5, hole.height * 0.5)
+      let holePath = c > 0.5
+        ? CGPath(roundedRect: hole, cornerWidth: c, cornerHeight: c, transform: nil)
+        : CGPath(rect: hole, transform: nil)
+      result = result.subtracting(holePath, using: .winding)
+      if result.isEmpty { break }
+    }
+    return result
+  }
+
+  /// The same as an alpha picture: CGPath has no subtracting() before macOS 13.
+  static func buildCutoutMaskImage(bounds: CGRect, holes: [(CGRect, CGFloat)], scale: CGFloat) -> CGImage? {
+    let pxW = Int((bounds.width * scale).rounded(.up)), pxH = Int((bounds.height * scale).rounded(.up))
+    guard let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return nil }
+    ctx.scaleBy(x: CGFloat(pxW) / bounds.width, y: CGFloat(pxH) / bounds.height)
+    ctx.translateBy(x: -bounds.minX, y: -bounds.minY)
+    ctx.setFillColor(gray: 0, alpha: 1)
+    ctx.fill(bounds)
+    ctx.setBlendMode(.clear)
+    for (hole, cr) in holes {
+      let c = min(max(0, cr), hole.width * 0.5, hole.height * 0.5)
+      ctx.addPath(c > 0.5
+        ? CGPath(roundedRect: hole, cornerWidth: c, cornerHeight: c, transform: nil)
+        : CGPath(rect: hole, transform: nil))
+      ctx.fillPath()
+    }
+    return ctx.makeImage()
+  }
+
+  // Punches the union of transparent holes in panel.contentView.layer for overlapping GPUI popups/dialogs,
   // and sets ignoresMouseEvents=true so both menu clicks and outside-click dismissal pass straight to Herdr.
   private func applyCutouts() {
     guard let view = panel?.contentView else {
@@ -2371,8 +2406,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         localHoles.append((rawHole, cr))
       }
     }
-    let sig = "\(Int(bounds.width.rounded()))x\(Int(bounds.height.rounded()))|"
-      + localHoles.map { "\(Int($0.0.minX.rounded())),\(Int($0.0.minY.rounded())),\(Int($0.0.width.rounded())),\(Int($0.0.height.rounded())),\(Int($0.1.rounded()))" }.joined(separator: ";")
+    var sig = "\(Int(bounds.width.rounded()))x\(Int(bounds.height.rounded()))|"
+      + localHoles.map { "\(Int($0.0.minX.rounded())),\(Int($0.0.minY.rounded())),\(Int($0.0.width.rounded())),\(Int($0.0.height.rounded())),\(Int($0.1.rounded()))" }.sorted().joined(separator: ";")
+    let scale = panel?.backingScaleFactor ?? 1.0
+    if #unavailable(macOS 13.0) { sig += "|\(scale)" } // the mask is a picture there
     if sig == lastCutoutSig { return }
     lastCutoutSig = sig
     if localHoles.isEmpty {
@@ -2386,25 +2423,24 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       CATransaction.flush()
     } else {
       view.wantsLayer = true
-      let path = CGMutablePath()
-      path.addRect(bounds)
-      for (hole, cr) in localHoles {
-        if cr > 0.5 {
-          path.addRoundedRect(in: hole, cornerWidth: cr, cornerHeight: cr)
-        } else {
-          path.addRect(hole)
-        }
+      let maskLayer: CALayer
+      if #available(macOS 13.0, *) {
+        let mask = CAShapeLayer()
+        mask.path = Self.buildCutoutMaskPath(bounds: bounds, holes: localHoles)
+        mask.fillRule = .nonZero
+        maskLayer = mask
+      } else {
+        maskLayer = CALayer()
+        maskLayer.contents = Self.buildCutoutMaskImage(bounds: bounds, holes: localHoles, scale: scale)
+        maskLayer.contentsScale = scale
       }
-      let mask = CAShapeLayer()
-      mask.frame = bounds
-      mask.masksToBounds = true
-      mask.path = path
-      mask.fillRule = .evenOdd
+      maskLayer.frame = bounds
+      maskLayer.masksToBounds = true
       panel.isOpaque = false
       panel.backgroundColor = .clear
       CATransaction.begin()
       CATransaction.setDisableActions(true)
-      view.layer?.mask = mask
+      view.layer?.mask = maskLayer
       CATransaction.commit()
       panel.ignoresMouseEvents = true
       CATransaction.flush()

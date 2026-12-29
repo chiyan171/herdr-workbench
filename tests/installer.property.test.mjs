@@ -332,6 +332,46 @@ test("IN9: whatever private thing is in whatever file of the repository, the che
   }));
 });
 
+test("IN9b: in a repository the check reads what git has or would take, and not what git ignores", async (t) => {
+  const dir = box(t, "privacy-git"), secret = ["", "Users", "somebody", "x"].join("/");
+  // Without the variables a hook gets from git, which would point at the real repository, and without the person's own ignore list.
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_"))), GIT_CONFIG_GLOBAL: os.devNull };
+  const check = async (name, work, want) => {
+    const repo = path.join(dir, name), git = (...args) => { const r = spawnSync("git", args, { cwd: repo, encoding: "utf8", timeout: 10000, env }); assert.equal(r.status, 0, `${name}: git ${args.join(" ")}\n${r.stderr}`); };
+    put(path.join(repo, "scripts/check-privacy.mjs"), fs.readFileSync(path.join(REPO, "scripts/check-privacy.mjs"), "utf8"));
+    git("init", "-q");
+    work((rel, text = secret) => put(path.join(repo, rel), text), git, repo);
+    const r = await run(process.execPath, [path.join(repo, "scripts/check-privacy.mjs")], { env });
+    assert.deepEqual([r.code, r.out.split("\n").filter((l) => l.startsWith("  - ")).map((l) => l.slice(4)).sort()], [want.length ? 1 : 0, want.map((rel) => `${rel}:1 [hardcoded-user-path]`).sort()], `${name}\n${r.out}`);
+  };
+  await check("gitignore", (file) => { file(".gitignore", "local/\n"); file("local/a.md"); }, []);
+  await check("info-exclude", (file) => { file(".git/info/exclude", "GEMINI.md\n"); file("GEMINI.md"); }, []);
+  await check("forced", (file, git) => { file(".gitignore", "local/\n"); file("local/a.md"); git("add", "-f", "local/a.md"); }, ["local/a.md"]);
+  await check("untracked", (file) => file("new.md"), ["new.md"]);
+  await check("space", (file, git) => { file("a b.md"); file("c d é.md"); git("add", "a b.md"); }, ["a b.md", "c d é.md"]);
+  await check("deleted", (file, git, repo) => { file("gone.md"); git("add", "gone.md"); fs.rmSync(path.join(repo, "gone.md")); }, []);
+  if (process.platform !== "win32") {
+    await check("symlink-bad", (_file, git, repo) => {
+      fs.mkdirSync(path.join(repo, "docs"), { recursive: true });
+      fs.symlinkSync(`${secret}/missing.md`, path.join(repo, "docs/guide.md"));
+      fs.symlinkSync(`${secret}/bin`, path.join(repo, "tool-link"));
+      git("add", "docs/guide.md", "tool-link");
+    }, ["docs/guide.md", "tool-link"]);
+    await check("symlink-safe", (_file, git, repo) => {
+      fs.mkdirSync(path.join(repo, "docs"), { recursive: true });
+      fs.symlinkSync("../README.md", path.join(repo, "docs/safe.md"));
+      git("add", "docs/safe.md");
+    }, []);
+    const nonGit = path.join(dir, "non-git-symlink");
+    put(path.join(nonGit, "scripts/check-privacy.mjs"), fs.readFileSync(path.join(REPO, "scripts/check-privacy.mjs"), "utf8"));
+    fs.mkdirSync(path.join(nonGit, "docs"), { recursive: true });
+    fs.symlinkSync(`${secret}/missing.md`, path.join(nonGit, "docs/guide.md"));
+    fs.symlinkSync("../README.md", path.join(nonGit, "docs/safe.md"));
+    const nr = await run(process.execPath, [path.join(nonGit, "scripts/check-privacy.mjs")], { env });
+    assert.deepEqual([nr.code, nr.out.split("\n").filter((l) => l.startsWith("  - ")).map((l) => l.slice(4))], [1, ["docs/guide.md:1 [hardcoded-user-path]"]], `non-git-symlink\n${nr.out}`);
+  }
+});
+
 test("IN10: each copy of a shared file is known, so that one that differs is found, in whatever mod", (t) => {
   const SEED = 0x1010, { int } = chance(SEED), dir = box(t, "mirrors"), mods = path.join(REPO, "overlay/mods"), names = new Set(SHARED_MIRRORS.map((g) => path.basename(g.source))), sources = new Set(SHARED_MIRRORS.map((g) => g.source));
   const copies = fs.readdirSync(mods).flatMap((m) => fs.readdirSync(path.join(mods, m)).filter((f) => names.has(f) && !/^(core|engine)\.js$/.test(f)).map((f) => `overlay/mods/${m}/${f}`)).concat("overlay/mods/file-editor/docview-core.js");

@@ -57,14 +57,20 @@ export function cutoutsSignature(cutouts) {
   return cutouts.map((c) => `${Math.round(c.x)},${Math.round(c.y)},${Math.round(c.w)},${Math.round(c.h)},${Math.round(c.r ?? 8)}`).sort().join(";");
 }
 
+/** Is all of `b` inside `a`, also away from the round corners of `a`? */
+const hides = (a, b) => {
+  const inX = (d) => b.x >= a.x + d && b.x + b.w <= a.x + a.w - d;
+  const inY = (d) => b.y >= a.y + d && b.y + b.h <= a.y + a.h - d;
+  return inX(0) && inY(0) && (inX(a.r) || inY(a.r));
+};
+
 // Single source of truth for panel overlay policy:
 // - "live": no active overlay intersects stage
 // - "cutout": every overlapping overlay has a known rect -> keep NSPanel live and punch transparent hole(s)
 // - "hide": at least one overlapping overlay has unknown rect -> hide NSPanel with GPUI backdrop fallback
 export function resolveOverlayPlan(rawOpenOverlays, rawPrep, stage = null, now = Date.now(), prepMaxAgeMs = OVERLAY_PREP_MAX_AGE_MS) {
   const besideSet = [];
-  const cutouts = [];
-  const seenCutouts = new Set();
+  const byRect = new Map();
   const openMods = new Set();
   let mustHide = false;
   const handleEntry = (entry, fromOpen = false) => {
@@ -83,11 +89,9 @@ export function resolveOverlayPlan(rawOpenOverlays, rawPrep, stage = null, now =
           h: Math.round(Number(entry.rect.h)),
           r: Number.isFinite(Number(entry.r ?? entry.rect.r)) ? Math.max(0, Number(entry.r ?? entry.rect.r)) : 8,
         };
-        const key = `${c.x},${c.y},${c.w},${c.h},${c.r}`;
-        if (!seenCutouts.has(key)) {
-          seenCutouts.add(key);
-          cutouts.push(c);
-        }
+        const key = `${c.x},${c.y},${c.w},${c.h}`, prev = byRect.get(key);
+        if (prev) prev.r = Math.min(prev.r, c.r); // the smaller corner is the larger hole
+        else byRect.set(key, c);
       }
       return;
     }
@@ -104,6 +108,8 @@ export function resolveOverlayPlan(rawOpenOverlays, rawPrep, stage = null, now =
   }
   const beside = [...new Set(besideSet)].sort();
   if (mustHide) return { mode: "hide", cutouts: [], beside };
+  // Only once all are known, so that their order does not matter. Those that overlap in part stay as they are: the host joins them.
+  const all = [...byRect.values()], cutouts = all.filter((b) => !all.some((a) => a !== b && hides(a, b)));
   if (cutouts.length > 0) return { mode: "cutout", cutouts, beside };
   return { mode: "live", cutouts: [], beside };
 }

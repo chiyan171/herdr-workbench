@@ -5,6 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { ahead, ask, computer, DAY, env, files, kept, offered, plan, posix, press, repo, run, takeBack, tell, tmp, turn } from "./turns-repo.mjs";
 
 const lines = (edit = {}, n = 30) => Array.from({ length: n }, (_, i) => edit[i] ?? `line ${i}`).join("\n") + "\n";
@@ -172,7 +173,7 @@ test("TS1h: killed at any step, or with a folder that is closed, each file that 
 
 // The holder of the lock stood still at a step, in a computer that slept. Another computer took the lock over, finished its record, and then the first goes on.
 test("TS1c: one that wakes up after another computer went on in its place changes nothing more, but for the one step it stood at", { ...posix, timeout: 900000 }, async (t) => {
-  const s = await scene(), engine = new URL("../overlay/mods/git-diff/turns.mjs", import.meta.url).pathname;
+  const s = await scene(), engine = fileURLToPath(new URL("../overlay/mods/git-diff/turns.mjs", import.meta.url));
   const other = `const old = new Date(Date.now() - 300000), git = root + "/.git/herdr-turns/busy"; if (fs.existsSync(git)) fs.utimesSync(git, old, old);
     process.getBuiltinModule("child_process").execFileSync(process.execPath, ["--import", ${JSON.stringify(computer("other"))}, ${JSON.stringify(engine)}, "list", JSON.stringify({ cwd: root })], { env: { ...process.env, STEP: "", DO: "" } });`;
   let n = 0;
@@ -187,7 +188,7 @@ test("TS1c: one that wakes up after another computer went on in its place change
 });
 
 test("TS1d: while one computer takes back, another one that asks for it at any step is told to wait, and all is done once", { ...posix, timeout: 900000 }, async () => {
-  const engine = new URL("../overlay/mods/git-diff/turns.mjs", import.meta.url).pathname;
+  const engine = fileURLToPath(new URL("../overlay/mods/git-diff/turns.mjs", import.meta.url));
   for (const s of [await scene(), await scene(true)]) {
     const ask = `const cp = process.getBuiltinModule("child_process"); fs.writeFileSync(root + ".said", cp.spawnSync(process.execPath, [${JSON.stringify(engine)}, "back", JSON.stringify({ root, id: ${JSON.stringify(s.id)}, agents: [], sure: ${JSON.stringify(s.sure)} })], { env: { ...process.env, STEP: "", DO: "", STEPS: "" }, encoding: "utf8" }).stdout);`;
     await lanes(steps(s).filter((i) => all || i % 8 === 4), async (step) => {

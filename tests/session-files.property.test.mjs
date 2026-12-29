@@ -251,7 +251,8 @@ test("SE9: each program does the same through folders that are links as by its r
       const cwd = path.join(links, `cwd${k}`);
       fs.mkdirSync(cwd);
       const r = await new Promise((done) => execFile(process.execPath, [program, ...args], { cwd, env: { PATH: process.env.PATH, HOME: h.at }, timeout: 60000 }, (e, stdout, stderr) => done({ code: e?.code ?? 0, stdout, stderr })));
-      return { ...r, stdout: r.stdout.replace(/\d+/g, "0"), files: tree(cwd).map(([f]) => path.basename(f)) };
+      const stderr = r.stderr.replace(/^\(node:\d+\) (\[MODULE_TYPELESS_PACKAGE_JSON\])/gm, "(node:0) $1");
+      return { ...r, stdout: r.stdout.replace(/\d+/g, "0"), stderr, files: tree(cwd).map(([f]) => path.basename(f)) };
     };
     const real = await does(path.join(SM, name), 1), linked = await does(path.join(by, rest, name), 2), told = `seed ${seed}: ${name} ${args} through ${path.join(path.relative(links, by), rest)}`;
     assert.ok(real.code || real.stdout + real.stderr + real.files.join(""), `${told}: it says or does something`);

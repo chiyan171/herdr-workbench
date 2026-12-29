@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -194,4 +196,72 @@ test("OG6: a window of ours beside the page leaves it there, over it or in an un
   leaveOverlay("o2", s.shared, s.setShared);
   leaveOverlay("o1", s.shared, s.setShared);
   assert.equal(raw(), null);
+});
+
+const SWIFT_SRC = fs.readFileSync(path.join(REPO, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
+const NO_SWIFT = !(process.platform === "darwin" && fs.existsSync("/usr/bin/swiftc")) && "needs macOS and swiftc";
+
+test("OG7: the web view host takes each hole away on its own, and does not count how often one is crossed", () => {
+  assert.doesNotMatch(SWIFT_SRC, /\.evenOdd\b/);
+  assert.match(SWIFT_SRC, /mask\.fillRule = \.nonZero/);
+  assert.match(SWIFT_SRC, /\.subtracting\(holePath, using: \.winding\)/);
+});
+
+test("OG8: wherever windows lie over the page, each pixel under one of them is clear and each other one is not", { skip: NO_SWIFT }, (t) => {
+  const body = (name) => { const m = new RegExp(`(?:  @available\\([^\\n]*\\n)?  static func ${name}\\([\\s\\S]*?\\n  \\}\\n`).exec(SWIFT_SRC); assert.ok(m, `${name} is not in the source`); return m[0]; };
+  const cases = { // [x, y, w, h, corner] in a page of 400 x 300, y up
+    one: [[50, 50, 120, 90, 8]],
+    apart: [[20, 20, 100, 80, 8], [200, 150, 120, 90, 10]],
+    overlap: [[50, 50, 150, 120, 8], [130, 110, 160, 120, 10]],
+    chain: [[30, 40, 140, 100, 8], [120, 90, 140, 100, 10], [210, 140, 150, 110, 12]],
+    same: [[60, 60, 150, 120, 8], [60, 60, 150, 120, 8]],
+    sameOtherCorner: [[60, 60, 150, 120, 30], [60, 60, 150, 120, 4]],
+    nested: [[40, 40, 250, 200, 8], [90, 90, 80, 60, 8]],
+    sharedEdge: [[40, 60, 100, 120, 0], [140, 60, 100, 120, 0]],
+    overTop: [[80, 220, 160, 140, 10], [150, 180, 140, 90, 8]],
+    all: [[-10, -10, 420, 320, 0]],
+    capsule: [[60, 100, 200, 60, 100], [140, 60, 60, 160, 30]],
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-cutout-")), file = path.join(dir, "main.swift");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(file, `import CoreGraphics
+enum Host {
+${body("buildCutoutMaskPath")}${body("buildCutoutMaskImage")}}
+let W = 400, H = 300, bounds = CGRect(x: 0, y: 0, width: W, height: H)
+/// How far a point is outside a round rectangle; below 0 it is inside.
+func outside(_ x: Double, _ y: Double, _ hole: (CGRect, CGFloat)) -> Double {
+  let r = Double(min(hole.1, hole.0.width / 2, hole.0.height / 2))
+  let dx = abs(x - Double(hole.0.midX)) - Double(hole.0.width) / 2 + r, dy = abs(y - Double(hole.0.midY)) - Double(hole.0.height) / 2 + r
+  return (max(dx, 0) * max(dx, 0) + max(dy, 0) * max(dy, 0)).squareRoot() + min(max(dx, dy), 0) - r
+}
+func check(_ name: String, _ holes: [(CGRect, CGFloat)], _ draw: (CGContext) -> Void) {
+  let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue)!
+  draw(ctx)
+  let px = ctx.data!.assumingMemoryBound(to: UInt8.self)
+  var wrong = 0, seen = 0
+  for row in 0..<H { for col in 0..<W {
+    let d = holes.map { outside(Double(col) + 0.5, Double(H - row) - 0.5, $0) }.min()!
+    if abs(d) <= 2 { continue } // the soft edge
+    seen += 1
+    if px[row * W + col] != (d < 0 ? 0 : 255) { wrong += 1 }
+  } }
+  print(name, wrong, seen)
+}
+let cases: [(String, [(CGRect, CGFloat)])] = [
+${Object.entries(cases).map(([name, holes]) => `  ("${name}", [${holes.map(([x, y, w, h, r]) => `(CGRect(x: ${x}, y: ${y}, width: ${w}, height: ${h}), ${r})`).join(", ")}]),`).join("\n")}
+]
+for (name, holes) in cases {
+  if #available(macOS 13.0, *) {
+    check("path:" + name, holes) { $0.addPath(Host.buildCutoutMaskPath(bounds: bounds, holes: holes)); $0.fillPath(using: .winding) }
+  }
+  check("image:" + name, holes) { $0.draw(Host.buildCutoutMaskImage(bounds: bounds, holes: holes, scale: 1)!, in: bounds) }
+}
+`);
+  execFileSync("/usr/bin/swiftc", ["-Onone", file, "-o", path.join(dir, "check")], { timeout: 120000 });
+  const got = execFileSync(path.join(dir, "check"), { encoding: "utf8", timeout: 30000 }).trim().split("\n").map((l) => l.split(" "));
+  for (const name of Object.keys(cases)) assert.ok(got.some(([n]) => n === `image:${name}`), `${name} was not drawn`);
+  for (const [name, wrong, seen] of got) {
+    assert.ok(Number(seen) > 100000, `${name}: only ${seen} pixels were looked at`);
+    assert.equal(Number(wrong), 0, `${name}: ${wrong} of ${seen} pixels are wrong`);
+  }
 });
