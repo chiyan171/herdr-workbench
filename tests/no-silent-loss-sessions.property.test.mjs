@@ -525,6 +525,103 @@ test("NL7: suspending says how many agents stop, are interrupted or lose text, a
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+test("NL7b: suspending offers the agents of the other connected machines too, says what stops where, and stops only what was agreed to", posix, async () => {
+  const home = tmpHome();
+  try {
+    const remote = (machine, session) => {
+      const address = `${machine}/t1`;
+      S.D.machines.push({ name: machine, layout: "ready" });
+      S.D.spaces.push({ id: `${machine}/s`, name: "far", folder: "/w", machine, tabs: [{ id: `${machine}/tb`, name: "Far" }] });
+      S.D.terminals.push(agentTerm(address, ["claude", "--resume", session]));
+      S.D.panes.push({ ...S.D.panes[0], pane: `${machine}/p`, tab: `${machine}/tb`, terminal: address });
+    };
+    let view, cx, sent, fail;
+    const open = async (queue = {}) => {
+      reset(home); twoAgents(); fail = "";
+      S.D.machines = [{ name: null, layout: "ready" }];
+      remote("boxa", "sess-000a"); remote("boxb", "sess-000b");
+      S.D.machines.push({ name: "gone", layout: "asleep" });
+      S.exec = async () => ({ code: 1, stdout: "", stderr: "" });
+      S.hc = async () => ({ code: 0, stdout: EMPTY, stderr: "" });
+      writeJson(path.join(S.appHome, "data/session-manager/suspended.json"), { version: 2, byMachine: queue });
+      cx = makeCx(); view = new (await import(`../overlay/mods/session-manager/main.js?several${Math.random()}`)).default(); sent = [];
+      view.init({}, cx);
+      await cx.idle();
+      view.runSuspendWorker = async (action, payload) => {
+        if (action === "suspend") sent.push([payload.machine, payload.candidates.map((c) => c.address)]);
+        if (payload.machine === fail) throw new Error("no answer");
+        return { ok: true, suspendedCount: payload.candidates?.length ?? 0 };
+      };
+    };
+    const press = async (id) => { find(view.render(cx), id).on.on_click(click, cx); await cx.idle(); };
+    const HERE = ["", ["t1", "t2"]], A = ["boxa", ["boxa/t1"]], B = ["boxb", ["boxb/t1"]];
+
+    await open();
+    S.D.terminals.find((t) => t.address === "boxa/t1").status = "working";
+    await press("sm-suspend-toggle");
+    const text = words(find(view.render(cx), "sm-suspend-card"));
+    for (const part of [/3 台设备上的 4 个 Agent/, /这台电脑：2 个 Agent 会停止。/, /boxa：1 个 Agent 会停止；1 个正在执行任务/, /boxb：1 个 Agent 会停止。/]) assert.match(text, part);
+    assert.deepEqual(sent, [], "nothing stops before the answer");
+    await press("sm-sus-all");
+    assert.deepEqual(sent, [HERE, A, B]);
+
+    await open();
+    await press("sm-suspend-toggle");
+    await press("sm-sus-ok");
+    assert.deepEqual(sent, [HERE], "only this computer");
+
+    // One machine that does not answer keeps no other from being suspended.
+    await open();
+    fail = "boxa";
+    await press("sm-suspend-toggle");
+    await press("sm-sus-all");
+    assert.deepEqual(sent, [HERE, A, B]);
+    assert.ok(S.notifies.some((n) => n.level === "error" && /no answer/.test(n.body)));
+
+    // Nothing runs here: the others can still be suspended from here.
+    await open();
+    S.D.terminals = S.D.terminals.map((t) => (t.address.includes("/") ? t : shellTerm(t.address)));
+    view.rebuildPrepared();
+    await press("sm-suspend-toggle");
+    assert.equal(find(view.render(cx), "sm-sus-ok"), undefined);
+    await press("sm-sus-all");
+    assert.deepEqual(sent, [A, B]);
+
+    // A queue that waits on another machine is not replaced.
+    const entry = { address: "boxa/t9", agent: "claude", cwd: "/w", sessionId: "sess-0009", resumeArgv: ["claude", "--resume", "sess-0009"], resumeCommand: "claude --resume sess-0009" };
+    await open({ boxa: { machine: "boxa", suspendedAt: 1, entries: [entry] } });
+    await press("sm-suspend-toggle");
+    assert.match(words(find(view.render(cx), "sm-suspend-card")), /boxa 还有待恢复的 Agent，这次不挂起/);
+    await press("sm-sus-all");
+    assert.deepEqual(sent, [HERE, B]);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+// Herdr stops a render after 50 ms, and the panel then shows "This view could not be re-rendered".
+test("NL7c: a drawing of the panel does not go through the trash again", posix, async () => {
+  const home = tmpHome();
+  try {
+    reset(home); twoAgents();
+    S.exec = async () => ({ code: 1, stdout: "", stderr: "" });
+    let read = 0;
+    const trashed = Array.from({ length: 5 }, (_, i) => Object.defineProperty(catalogSession(`gone-000${i}`, "/w", { deleted_at: 1, machine: "" }), "title", { enumerable: true, get: () => { read++; return `Gone ${i}`; } }));
+    const { default: SessionManager } = await import(`../overlay/mods/session-manager/main.js?trash${Math.random()}`);
+    const cx = makeCx(), view = new SessionManager();
+    view.init({}, cx);
+    await cx.idle();
+    globalThis.__herdrSessionManagerCache2.trashed = trashed;
+    view.rebuildPrepared();
+    view.render(cx);
+    assert.ok(read > 0);
+    read = 0;
+    for (let i = 0; i < 3; i++) {
+      view.rebuildPrepared();
+      assert.match(words(view.render(cx)), /回收站\s*5/);
+    }
+    assert.equal(read, 0, "read again though nothing in it changed");
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 // ---- Item: a running session is only ever jumped to ----
 
 test("NL8: a running session offers no restore and cannot be started a second time; a closed one starts once", posix, async () => {
