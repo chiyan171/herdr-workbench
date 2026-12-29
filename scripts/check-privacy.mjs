@@ -25,13 +25,19 @@ const violations = [];
 function scanFile(rel) {
   const name = path.posix.basename(rel);
   if (rel === "scripts/check-privacy.mjs") return;
-  if (/\.svg$/i.test(name) && !rel.startsWith("docs/")) return;
-  if (!TEXT_EXT.test(name) && name !== "LICENSE") return;
   const full = path.join(repoRoot, rel);
-  // Git also lists a tracked file that is deleted here. What a symlink points to is not in the repository, or is listed itself.
+  // Git also lists a tracked file that is deleted here. For a symlink, git commits its target path text, never the target's contents.
   const st = fs.lstatSync(full, { throwIfNoEntry: false });
-  if (!st?.isFile() || st.size > 2_000_000) return;
-  const lines = fs.readFileSync(full, "utf8").split("\n");
+  if (!st) return;
+  let lines;
+  if (st.isSymbolicLink()) {
+    lines = fs.readlinkSync(full, "utf8").split("\n");
+  } else {
+    if (/\.svg$/i.test(name) && !rel.startsWith("docs/")) return;
+    if (!TEXT_EXT.test(name) && name !== "LICENSE") return;
+    if (!st.isFile() || st.size > 2_000_000) return;
+    lines = fs.readFileSync(full, "utf8").split("\n");
+  }
   lines.forEach((line, idx) => {
     for (const rule of RULES) {
       rule.re.lastIndex = 0;

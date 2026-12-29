@@ -350,6 +350,26 @@ test("IN9b: in a repository the check reads what git has or would take, and not 
   await check("untracked", (file) => file("new.md"), ["new.md"]);
   await check("space", (file, git) => { file("a b.md"); file("c d é.md"); git("add", "a b.md"); }, ["a b.md", "c d é.md"]);
   await check("deleted", (file, git, repo) => { file("gone.md"); git("add", "gone.md"); fs.rmSync(path.join(repo, "gone.md")); }, []);
+  if (process.platform !== "win32") {
+    await check("symlink-bad", (_file, git, repo) => {
+      fs.mkdirSync(path.join(repo, "docs"), { recursive: true });
+      fs.symlinkSync(`${secret}/missing.md`, path.join(repo, "docs/guide.md"));
+      fs.symlinkSync(`${secret}/bin`, path.join(repo, "tool-link"));
+      git("add", "docs/guide.md", "tool-link");
+    }, ["docs/guide.md", "tool-link"]);
+    await check("symlink-safe", (_file, git, repo) => {
+      fs.mkdirSync(path.join(repo, "docs"), { recursive: true });
+      fs.symlinkSync("../README.md", path.join(repo, "docs/safe.md"));
+      git("add", "docs/safe.md");
+    }, []);
+    const nonGit = path.join(dir, "non-git-symlink");
+    put(path.join(nonGit, "scripts/check-privacy.mjs"), fs.readFileSync(path.join(REPO, "scripts/check-privacy.mjs"), "utf8"));
+    fs.mkdirSync(path.join(nonGit, "docs"), { recursive: true });
+    fs.symlinkSync(`${secret}/missing.md`, path.join(nonGit, "docs/guide.md"));
+    fs.symlinkSync("../README.md", path.join(nonGit, "docs/safe.md"));
+    const nr = await run(process.execPath, [path.join(nonGit, "scripts/check-privacy.mjs")], { env });
+    assert.deepEqual([nr.code, nr.out.split("\n").filter((l) => l.startsWith("  - ")).map((l) => l.slice(4))], [1, ["docs/guide.md:1 [hardcoded-user-path]"]], `non-git-symlink\n${nr.out}`);
+  }
 });
 
 test("IN10: each copy of a shared file is known, so that one that differs is found, in whatever mod", (t) => {
