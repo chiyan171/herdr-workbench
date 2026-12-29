@@ -21,7 +21,7 @@ import {
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, buildSuspendedIdSet, canDeleteSession,
   captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
   computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
-  isConfirmedShell, isStaleInFlight, pendingSuspendSnapshot, getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
+  isConfirmedShell, isStaleInFlight, pendingSuspendSnapshot, getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isSuspendableAgentTerminal, isTerminalBusy, liveSessionKey, machinesFingerprint,
   mergeUndoState, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore, parseRecords,
   partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, planSuspendRestoreBatches, prepareSessions, pruneStaleRemoteInFlight,
   parseResumeFromArgv, projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveHeaderSyncState, resolveRestoreTarget,
@@ -282,7 +282,7 @@ export default class SessionManager extends View {
     this.projBatchMode = false;
     this.selectedProjects = new Set();
     this.hitProjDeleteBadge = false;
-    this.suspendModal = null; // { machine, candidates, unsent, unread }
+    this.suspendModal = null; // { machine, groups: [{ machine, candidates, unsent, unread }], queued: machines with a queue }
     this.projectDeleteModal = null; // { items, skippedLiveCount, projectDirs, projectCount, projectName }
     this.armedDelete = null; // { scope: "batch-sessions" | "batch-projects", items, skippedLiveCount, projectDirs?, projectCount?, seq }
     this.armSeq = 0;
@@ -408,6 +408,8 @@ export default class SessionManager extends View {
       optimisticTabTitles: cacheState.optimisticTabTitles,
     });
     this.prepared = prepareSessions(rec.sessions, home(), rec.liveTabTitles);
+    // Here and not while drawing: the trash of all machines can take longer than Herdr lets a render run.
+    if (cacheState.preparedTrash?.from !== cacheState.trashed) cacheState.preparedTrash = { from: cacheState.trashed, rows: prepareSessions(cacheState.trashed, home()) };
     this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
     this.knownIdSet = new Set(this.prepared.map((s) => liveSessionKey(s.machine, s.id)));
     this.tabIdBySessionId = rec.tabIdBySessionId;
@@ -1734,7 +1736,8 @@ export default class SessionManager extends View {
   }
 
   // `agreed`: the agents the person said yes to in the dialog. Without it, suspending only asks.
-  toggleSuspendForMachine(machine, cx, requested = "toggle", agreed = null) {
+  // `next`: the machines to go on with after this one.
+  toggleSuspendForMachine(machine, cx, requested = "toggle", agreed = null, next = []) {
     const m = normalizeMachine(machine);
     // All machines share one snapshot file. Reserve it before the first async read.
     if (checking() || cacheState.suspendBusy.size) return;
@@ -1754,14 +1757,14 @@ export default class SessionManager extends View {
         cacheState.suspendBusy.delete(m);
         this.rebuildPrepared({ broadcast: true });
         this.bumpSuspendRev();
+        if (next.length) this.toggleSuspendForMachine(next[0], cx, requested, agreed, next.slice(1));
         cx.notify();
       }
     });
   }
 
-  async captureSnapshot(m, cx, agreed) {
-    const effHome = m ? (cacheState.remoteHomes.get(m) || "") : home();
-    const captured = collectSuspendCandidates({
+  suspendCandidates(m) {
+    return collectSuspendCandidates({
       machine: m,
       spacesList: spaces() ?? [],
       panesList: panes() ?? [],
@@ -1769,14 +1772,23 @@ export default class SessionManager extends View {
       sessions: this.sessions ?? [],
       liveMap: this.liveCache.map,
       focusedInfo: focused(),
-      homeDir: effHome,
+      homeDir: m ? (cacheState.remoteHomes.get(m) || "") : home(),
     });
+  }
+
+  async captureSnapshot(m, cx, agreed) {
+    const captured = this.suspendCandidates(m);
     if (agreed) captured.candidates = captured.candidates.filter((c) => agreed.has(c.address));
 
-    if (!captured.candidates.length) {
+    const others = agreed ? [] : ["", ...(machines() ?? []).filter((x) => x?.name && x.layout === "ready").map((x) => normalizeMachine(x.name))]
+      .filter((x) => x !== m).map((x) => ({ machine: x, candidates: this.suspendCandidates(x).candidates })).filter((g) => g.candidates.length);
+    // A machine that has a queue keeps it: suspending there again would replace it.
+    const queued = others.map((g) => g.machine).filter((x) => pendingSuspendSnapshot(getMachineSuspendSnapshot(cacheState.suspendStore, x), terminals() ?? []));
+    const groups = [{ machine: m, candidates: captured.candidates }, ...others].filter((g) => g.candidates.length && !queued.includes(g.machine));
+    if (!groups.length) {
       notify({
         title: "会话管理",
-        body: `${m ? `[${m}] ` : ""}当前设备暂无运行中的 Agent 可挂起`,
+        body: queued.length ? `${queued.map((x) => x || "这台电脑").join("、")} 还有待恢复的 Agent，先到那台设备的 Space 里恢复或清空` : `${m ? `[${m}] ` : ""}暂无运行中的 Agent 可挂起`,
         level: "info",
         timeout: 2400,
       });
@@ -1788,12 +1800,13 @@ export default class SessionManager extends View {
       this.bumpSuspendRev();
       cx.notify();
       const typed = { exec, home: home(), appHome: appHome(), platform: app()?.platform, findNodeBin, findToolBin };
-      const drafts = await Promise.all(captured.candidates.map((c) => draftState(hc, c.address, (ms) => cx.sleep(ms), undefined, typed)));
       this.suspendModal = {
         machine: m,
-        candidates: captured.candidates,
-        unsent: drafts.filter((d) => d === "draft").length,
-        unread: drafts.filter((d) => d === "unread").length,
+        queued,
+        groups: await Promise.all(groups.map(async (g) => {
+          const drafts = await Promise.all(g.candidates.map((c) => draftState(hc, c.address, (ms) => cx.sleep(ms), undefined, typed)));
+          return { ...g, unsent: drafts.filter((d) => d === "draft").length, unread: drafts.filter((d) => d === "unread").length };
+        })),
       };
       // Keys go to this panel now, not to the agent the person was typing to.
       this.handle.focus();
@@ -2307,7 +2320,7 @@ export default class SessionManager extends View {
       : home();
     const plan = buildSessionRows({
       sessions: this.prepared,
-      trashed: prepareSessions(cacheState.trashed, home()),
+      trashed: cacheState.preparedTrash?.rows ?? [],
       liveIds: liveMap,
       scope: this.scope,
       projectDir,
@@ -2911,11 +2924,14 @@ export default class SessionManager extends View {
     const compactHeader = wide > 0 && wide < 460;
     const damaged = [cacheState.damaged.get(curHostMachine), cacheState.damagedQueue].filter(Boolean);
     const machineSuspendSnap = pendingSuspendSnapshot(getMachineSuspendSnapshot(cacheState.suspendStore, curHostMachine), terminals() ?? []);
-    const machineSuspendBusy = cacheState.suspendBusy.get(curHostMachine) || null;
+    // One machine at a time: while another one is being suspended, the button waits too.
+    const machineSuspendBusy = cacheState.suspendBusy.get(curHostMachine) || [...cacheState.suspendBusy.values()][0] || null;
+    const shownTerms = new Set(allPanes.map((p) => p.terminal));
+    const liveOnOthers = termsList.filter((x) => extractTerminalMachine(x) !== curHostMachine && shownTerms.has(x.address ?? x.id) && isSuspendableAgentTerminal(x)).length;
     this._suspendedIdSet = buildSuspendedIdSet({ byMachine: { [curHostMachine]: machineSuspendSnap } }, curHostMachine);
     const suspendBtn = getSuspendButtonState({
       snapshot: machineSuspendSnap,
-      liveCount: stats.openHereTotal,
+      liveCount: stats.openHereTotal + liveOnOthers,
       busyPhase: machineSuspendBusy?.phase || null,
       progress: machineSuspendBusy,
     });
@@ -2928,12 +2944,12 @@ export default class SessionManager extends View {
         ? `正在分批恢复挂起的 Agent（${machineSuspendBusy.done}/${machineSuspendBusy.total}）…`
         : machineSuspendBusy?.phase === "checking"
         ? "正在检查各个 Agent 有没有没发送的内容…"
-        : `正在优雅终止并挂起当前设备全部 ${machineSuspendBusy?.total || stats.openHereTotal} 个 Agent…`)
+        : `正在优雅终止并挂起 ${machineSuspendBusy?.total || stats.openHereTotal} 个 Agent…`)
       : suspendBtn.mode === "resume"
         ? `点击恢复 ${suspendBtn.count} 个挂起 Agent${pendingPreview ? `：${pendingPreview}${suspendBtn.count > 3 ? " …" : ""}` : ""}`
         : suspendBtn.mode === "suspend"
-          ? `挂起当前设备全部 ${stats.openHereTotal} 个运行中 Agent（停止前会先确认；Space 和标签页保留，空白会话会关闭）`
-          : "当前设备暂无运行中的 Agent 可挂起";
+          ? `挂起运行中的 Agent：当前设备 ${stats.openHereTotal} 个，其他设备 ${liveOnOthers} 个（停止前会先确认；Space 和标签页保留，空白会话会关闭）`
+          : "暂无运行中的 Agent 可挂起";
 
     const pill = (id, label, active, fn, count = null, autoNotify = true) => h_flex().id(id).h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
@@ -3331,36 +3347,46 @@ export default class SessionManager extends View {
         const m = this.suspendModal;
         const guardOverlay = (cx) => { this.overlayClickGuardUntil = Date.now() + 240; cx.stop_propagation(); };
         const cancel = (cx) => { guardOverlay(cx); this.suspendModal = null; cx.notify(); };
-        const count = m.candidates.length;
         const now = new Map((terminals() ?? []).map((x) => [x.address ?? x.id, x]));
-        const busy = m.candidates.filter((c) => isTerminalBusy(now.get(c.address))).length;
-        const stops = [
-          `${count} 个 Agent 会停止`,
-          busy && `${busy} 个正在执行任务或等你回复，会被中断`,
-          m.unsent && `${m.unsent} 个有没发送的内容，会丢失`,
-          m.unread && `${m.unread} 个没能读到屏幕，可能也有没发送的内容`,
-        ].filter(Boolean).join("；");
-        const blank = m.candidates.some((c) => !c.preResume?.sessionId);
+        const nameOf = (machine) => machine || "这台电脑";
+        const stops = (g) => {
+          const busy = g.candidates.filter((c) => isTerminalBusy(now.get(c.address))).length;
+          return [
+            `${g.candidates.length} 个 Agent 会停止`,
+            busy && `${busy} 个正在执行任务或等你回复，会被中断`,
+            g.unsent && `${g.unsent} 个有没发送的内容，会丢失`,
+            g.unread && `${g.unread} 个没能读到屏幕，可能也有没发送的内容`,
+          ].filter(Boolean).join("；");
+        };
+        const several = m.groups.length > 1, first = m.groups[0];
+        const total = m.groups.reduce((n, g) => n + g.candidates.length, 0);
+        const blank = m.groups.some((g) => g.candidates.some((c) => !c.preResume?.sessionId));
+        const go = (id, label, groups, main) => h_flex().id(id).h(28).px(12).items_center().rounded(6).cursor_pointer().text_size(12)
+          .when(main, (b) => b.bg(t.ansi1).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.ansi1, "dd"))))
+          .when(!main, (b) => b.bg(t.raised).border_1().border_color(t.border).text_color(t.ansi1).hover((h) => h.bg(t.hover)))
+          .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+          .on_click((_e, cx) => {
+            cancel(cx);
+            const [one, ...next] = groups.map((g) => g.machine);
+            this.toggleSuspendForMachine(one, cx, "suspend", new Set(groups.flatMap((g) => g.candidates.map((c) => c.address))), next);
+          })
+          .child(label);
         return e.child(div().id("sm-suspend-modal").absolute().inset_0().px(12).flex().items_center().justify_center().bg("#00000038")
           .on_mouse_down("left", (_e, cx) => cancel(cx))
           .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
           .child(v_flex().id("sm-suspend-card").w_full().max_w(340).p(16).gap(8).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
-            .child(div().text_size(13).font_semibold().text_color(t.foreground).child(`挂起${m.machine ? ` ${m.machine} 上` : "这台电脑上"}的 ${count} 个 Agent？`))
-            .child(div().text_size(12).text_color(t.muted).child(`${stops}。`))
-            .child(div().text_size(12).text_color(t.muted).child(`Space、标签页和分屏都会保留，之后可以一键恢复。${blank ? "没有对话记录的空白会话会直接关闭。" : ""}`))
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child(several ? `挂起 ${m.groups.length} 台设备上的 ${total} 个 Agent？` : `挂起${first.machine ? ` ${first.machine} 上` : "这台电脑上"}的 ${total} 个 Agent？`))
+            .children(m.groups.map((g) => div().text_size(12).text_color(t.muted).child(`${several ? `${nameOf(g.machine)}：` : ""}${stops(g)}。`)))
+            .when(m.queued.length > 0, (c) => c.child(div().text_size(12).text_color(t.muted).child(`${m.queued.map(nameOf).join("、")} 还有待恢复的 Agent，这次不挂起。先到那台设备的 Space 里恢复或清空。`)))
+            .child(div().text_size(12).text_color(t.muted).child(`Space、标签页和分屏都会保留，之后可以${several || first.machine !== m.machine ? "在各台设备的 Space 里" : ""}一键恢复。${blank ? "没有对话记录的空白会话会直接关闭。" : ""}`))
             .child(h_flex().pt(4).gap(8).justify_end()
               .child(h_flex().id("sm-sus-no").h(28).px(12).items_center().rounded(6).cursor_pointer().bg(t.raised).border_1().border_color(t.accent).text_size(12).text_color(t.foreground).hover((h) => h.bg(t.hover))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => cancel(cx)).child("取消"))
-              .child(h_flex().id("sm-sus-ok").h(28).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(12).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.ansi1, "dd")))
-                .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
-                .on_click((_e, cx) => {
-                  cancel(cx);
-                  this.toggleSuspendForMachine(m.machine, cx, "suspend", new Set(m.candidates.map((c) => c.address)));
-                })
-                .child(`停止并挂起 (${count})`)))));
+              .when(several && first.machine === m.machine, (c) => c.child(go("sm-sus-ok", `只挂起${first.machine ? ` ${first.machine}` : "这台电脑"} (${first.candidates.length})`, [first], false)))
+              .child(several ? go("sm-sus-all", `全部挂起 (${total})`, m.groups, true) : go("sm-sus-ok", `停止并挂起 (${total})`, m.groups, true)))));
       });
   }
 }

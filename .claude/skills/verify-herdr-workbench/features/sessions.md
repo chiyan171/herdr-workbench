@@ -5,7 +5,7 @@ The Sessions panel lists past and running agent sessions, and can suspend, resum
 ## Sub-features
 
 - `session-list` shows past sessions and marks the running ones.
-- `session-suspend` stops every agent on the machine and queues them for resuming.
+- `session-suspend` stops every agent on the machine, or on all connected machines, and queues them for resuming.
 - `session-resume` starts the queued agents again.
 - `session-close` ends one session from the sidebar.
 - `session-delete` removes a session's history for good.
@@ -26,6 +26,7 @@ Preconditions:
 - **Leave a draft.** `node $V agent`, `node $V type "half written draft"`. `node $V hc read t3` ends with the draft (`agent` prints the terminal's address).
 - **Make one busy.** `node $V agent`, `node $V type "long task"`, `node $V key enter`. `node $V hc ls --json` shows `working` for 6 s.
 - **Suspend.** Within those 6 s: `node $V key ctrl-cmd-s`, `node $V shot suspend-before`, `node $V click "挂起" --nth 1`, `node $V shot suspend-after`. A dialog reports how many agents stop, hold unsent text, are busy, or had unreadable screens; the log has no `exit` yet. Enter and Esc cancel. The red button (`停止并挂起 (<n>)`) suspends: then the log shows an `exit` for every agent. If `suspended.json` is damaged or unwritable, suspend stops nothing. OCR misses the white text on the red button, so read the shot and click its point. `node $V do session-manager.suspend` asks too.
+- **Suspend several machines.** With an agent here and one on the SSH box ([ssh.md](ssh.md)), suspend from either Space: the dialog has one line for each machine, `只挂起… (n)` for the one in front and `全部挂起 (N)`. `suspended.json` then has both under `byMachine`; each is resumed from its own Space.
 - **Resume the queue.** In tab mode (`>= 460px`), the button at the top right reads `▶ 恢复 (n)`; in dock mode (`368px` default), it compacts to `▶ <n>`. Take its point from `node $V text`, then `click` it. `$L` shows a new `start --resume`.
 - **Resume from the keyboard.** With a queue and the panel showing: `node $V do session-manager.resume`. It asks nothing. Run three times in a row, it starts each agent once.
 - **Resume after the core stopped.** Suspend, quit the window, `node $V hc server stop`, `node $V restart`, then resume. The agent comes back and the queue is empty.
@@ -39,6 +40,7 @@ Preconditions:
 
 ## Gotchas
 
+- Herdr stops a render after about 50 ms and shows `This view could not be re-rendered` until the next one that is in time; `status` still says `errors: []`. Look at a screenshot.
 - `session-manager.*` commands fail with `unknown command` unless the Sessions panel is showing.
 - `ctrl-cmd-s` closes the Sessions tab when it is already in front. If a `session-manager.*` command is unknown right after it, press it again.
 - Resuming several agents starts four at a time (`batchSize: 4`, `450ms` inter-batch sleep plus RPC/poll time). Wait before counting `start` lines.
