@@ -253,7 +253,7 @@ export default class WebViewer extends View {
       if (this.opened && this.tabId && this.lastSyncSig.includes("|1|")
         && !this.underOverlay()) {
         const now = Date.now();
-        if (now - (this._webPanelLiveAt ?? 0) >= 5000) {
+        if (!this.failed && now - (this._webPanelLiveAt ?? 0) >= 5000) {
           this._webPanelLiveAt = now;
           setWebPanelLive("web-viewer", this.tabId, setShared, now);
         }
@@ -578,7 +578,7 @@ export default class WebViewer extends View {
           };
         const res = (ep === "/sync" && await askByFile(ep, body, cx)) || await daemonReq("POST", ep, body, true, (ms) => cx.sleep(ms));
         const slotMismatch = job.visible && typeof res?.tabId === "string" && res.tabId && res.tabId !== this.tabId;
-        if (((ep === "/sync" && res?.exists === false) || (ep === "/sync" && slotMismatch)) && (this.targetUrl || this.targetFile)) {
+        if (job.visible && ((ep === "/sync" && res?.exists === false) || (ep === "/sync" && slotMismatch)) && (this.targetUrl || this.targetFile)) {
           // Daemon restarted or evicted slot: transparently re-open on next flush
           this.opened = false;
           this.lastSyncSig = "";
@@ -589,8 +589,13 @@ export default class WebViewer extends View {
         if (this.going === going) this.going = null;
         this.lastSyncSig = commands === this.commands ? job.sig : "";
         if (job.visible) {
-          this._webPanelLiveAt = Date.now();
-          setWebPanelLive("web-viewer", this.tabId, setShared, this._webPanelLiveAt);
+          if (res?.failed) {
+            this._webPanelLiveAt = 0;
+            clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
+          } else {
+            this._webPanelLiveAt = Date.now();
+            setWebPanelLive("web-viewer", this.tabId, setShared, this._webPanelLiveAt);
+          }
           if (job.prepReqId && job.prepReqId !== this._lastAckedPrepReqId && (job.cutouts?.length > 0 || job.beside?.length > 0)) {
             this._lastAckedPrepReqId = job.prepReqId;
             ackOverlayPrep(job.prepReqId, "web-viewer", setShared, true);
@@ -637,6 +642,7 @@ export default class WebViewer extends View {
     if (typeof res.dark === "boolean") this.dark = res.dark;
     if (typeof res.title === "string" && res.title) this.title = res.title;
     if (typeof res.error === "string") this.error = res.error;
+    if (typeof res.failed === "boolean") this.failed = res.failed;
     if (res.byAgent === false) this.agent = "";
     // Until the host has the address given last, it answers with the page before.
     if (typeof res.url === "string" && res.url && res.url !== this.targetUrl && !this.targetFile && !this.going) {
@@ -669,10 +675,14 @@ export default class WebViewer extends View {
           return;
         }
         if (res?.panelVisible && !this.syncInFlight && this.lastSyncSig.includes("|1|") && !this._prewarmed) this.forgetPicture();
-        const prevLoading = this.loading, prevTitle = this.title, prevBack = this.canGoBack, prevFwd = this.canGoForward;
+        const prevLoading = this.loading, prevTitle = this.title, prevBack = this.canGoBack, prevFwd = this.canGoForward, prevError = this.error, prevFailed = Boolean(this.failed);
         this.applyRemoteState(res);
-        if (prevLoading !== this.loading || prevTitle !== this.title || prevBack !== this.canGoBack || prevFwd !== this.canGoForward) {
+        if (prevLoading !== this.loading || prevTitle !== this.title || prevBack !== this.canGoBack || prevFwd !== this.canGoForward || prevError !== this.error) {
           cx.notify();
+        }
+        if (prevFailed !== Boolean(this.failed)) {
+          this.lastSyncSig = "";
+          this.scheduleSync(cx, false);
         }
       } catch {
         // Daemon exited/restarted or heartbeat failed transiently: force re-sync on next tick

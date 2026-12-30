@@ -1289,6 +1289,8 @@ export function reconcileLiveTerminals({
         if (opt && (nowMs - (Number(opt.at) || 0)) < 10000) {
           eff = { ...tb, name: opt.name, named: Boolean(opt.name) };
         }
+        // A title just typed says nothing about which session runs there; the one before it does.
+        if (opt?.was !== undefined && (nowMs - (Number(opt.at) || 0)) < 60000) eff = { ...eff, was: opt.was };
       }
       tabById.set(tb.id, eff);
       if (sp?.id) spaceIdByTabId.set(tb.id, String(sp.id));
@@ -1388,10 +1390,11 @@ export function reconcileLiveTerminals({
     const rawTabTitle = tb?.named && tb.name ? tb.name : "";
     const rawTermTitle = pane?.title || t.title || "";
     const cleanTabTitle = cleanSessionTitle(stripTabSpaceSuffix(rawTabTitle), "");
+    const matchTabTitle = tb?.was === undefined ? cleanTabTitle : cleanSessionTitle(stripTabSpaceSuffix(tb.was), "");
     const cleanTermTitle = cleanSessionTitle(stripTabSpaceSuffix(rawTermTitle), "");
     const cleanLiveTitle = cleanTabTitle || cleanTermTitle;
     const liveTitles = [];
-    for (const cand of [cleanTermTitle, cleanTabTitle]) {
+    for (const cand of [cleanTermTitle, matchTabTitle]) {
       const low = cand.toLowerCase();
       if (low && !liveTitles.includes(low)) liveTitles.push(low);
     }

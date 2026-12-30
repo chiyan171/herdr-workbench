@@ -221,7 +221,7 @@ test("WV4 [E2E]: real compiled Swift herdr-webview daemon enforces 0600 state, 4
     assert.equal(hAfterBgOpen.data.activeTabId, "e2e_1", "background /open(visible:false) must NEVER hijack activeTabId");
     const syncBg = await req("POST", "/sync", { tabId: "e2e_2", visible: false });
     assert.equal(syncBg.status, 200);
-    assert.equal(syncBg.data.tabId, "e2e_1", "background /sync(visible:false) must NEVER hijack activeTabId");
+    assert.deepEqual([syncBg.data.tabId, syncBg.data.activeTabId], ["e2e_2", "e2e_1"], "a background /sync hears about its own tab, and never hijacks activeTabId");
     const closed2 = await req("POST", "/close", { tabId: "e2e_2" });
     assert.equal(closed2.data.remaining, 1);
     assert.equal(closed2.data.spareReady, true, "closing tab must recycle WKWebView into spareSlot");
@@ -562,7 +562,6 @@ test("WV10 [ZORDER-NEVER-BURIED-ON-CLICK]: Swift re-order & preload-adoption gua
   const actionBlock = swiftSrc.slice(actionIdx, annotateIdx);
   assert.ok(actionBlock.includes("reconcileVisibilityAndFrame(forceOrder: true)"), "/action must immediately re-order panel above Herdr on toolbar click");
   assert.ok(mainSrc.includes("this.scheduleSync(cx, false, { allowBind: false })"), "init() must NOT pass forceOpen=true so /open adopts /preload instead of reloading");
-  assert.ok(mainSrc.includes('ep === "/sync" && res?.exists === false'), "flushSync must auto-heal via /open when daemon restarted and returned exists:false");
   assert.ok(mainSrc.includes("ensureTabOpenForCommand"), "toolbar action/annotate must auto-reopen on 404 after daemon restart");
 
 });

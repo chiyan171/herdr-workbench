@@ -537,7 +537,7 @@ process.exit(0);
     const logs = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(logs.some((l) => l.FATAL === "CTRL_D_TO_ZSH"), false, "NEVER send ctrl+d to zsh!");
     assert.equal(logs.some((l) => Array.isArray(l.envDirty) && l.envDirty.length > 0), false, "HC_TERMINAL_ID/HC_SCOPE/HC_TERMINAL_SOCKET MUST be stripped!");
-    assert.equal(logs.filter((l) => l.args?.[0] === "keys" && l.args?.[1] === "t_busy").length, 2, "one pair of ctrl+c stops its work, the next ends it");
+    assert.equal(logs.filter((l) => l.args?.[0] === "keys" && l.args?.[1] === "t_busy").length, 2, "one ctrl+c stops its work, the next ends it");
 
     // 5. Verify save-state clears local without touching remote
     const clearOut = runSaveStateAction({ suspendedPath, payload: { machine: "", snapshot: null } });
@@ -766,7 +766,7 @@ test("Lagging foreground metadata never gets an EOF, which would close the shell
     hcGet: async () => term, hcExec: async args => keys.push(args.slice(2)), allowSignals: false,
     timings: { ctrlD1: 1, ctrlC1: 1, ctrlC2: 1 },
   });
-  assert.deepEqual(keys, [["ctrl+c", "ctrl+c"], ["ctrl+c", "ctrl+c"]]);
+  assert.deepEqual(keys, [["ctrl+c"], ["ctrl+c"], ["ctrl+c"], ["ctrl+c"]]);
 });
 
 test("Nested interactive zsh with stale AGY idle status releases the terminal and preserves resume", async () => {

@@ -2572,3 +2572,80 @@ test("without WebKit the browser tab says so and starts nothing", async () => {
     assert.equal(ran, 0);
   } finally { W.exec = run; }
 });
+
+test("a page that does not load leaves its place to the tab, which says why, until one does; and each tab hears about itself", { skip, timeout: 90000 }, async (t) => {
+  const herdr = spawn(process.execPath, ["-e", "console.log(1); setInterval(() => {}, 1000)"], { env: { HOME: "/opt/ana", HERDR_APP_HOME: tmp }, stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => herdr.kill());
+  await new Promise((r) => herdr.stdout.once("data", r));
+  await probe({ herdrs: [{ pid: herdr.pid, number: 900002, bounds: { X: -9000, Y: 0, Width: 1280, Height: 820 } }] });
+  t.after(() => probe({ herdrs: [] }));
+  // A certificate of an authority nobody here knows, as on an office network.
+  const key = path.join(tmp, "own.key"), cert = path.join(tmp, "own.crt");
+  execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Test LAN CA", "-keyout", key, "-out", cert], { stdio: "ignore" });
+  const https = (await import("node:https")).createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (_q, r) => r.end("<title>inside</title>"));
+  await new Promise((r) => https.listen(0, "127.0.0.1", r));
+  t.after(() => { https.close(); https.closeAllConnections(); });
+  const untrusted = `https://127.0.0.1:${https.address().port}/`, rect = { x: 300, y: 100, w: 900, h: 600, vpW: 1280, vpH: 820 };
+  const state = (id) => host(`/state?tabId=${id}`), seen = async () => (await host("/health")).visible;
+  const go = (id, url, more = {}) => host("/open", { tabId: id, url, visible: true, force: true, rect, ...more });
+  const show = (id) => host("/sync", { tabId: id, activeTabId: id, visible: true, rect });
+  const failed = (id, why) => until(`${id} to say why`, async () => { const s = await state(id); return why.test(s.error) && !s.loading && s; });
+
+  await go("good", `${base}/plain`);
+  await until("the good page", async () => (await title("good")) === "plain" && await seen());
+  await go("bad", untrusted);
+  const s = await failed("bad", /证书/);
+  assert.deepEqual([s.failed, s.panelVisible, s.url], [true, false, untrusted], "no white page lies over what the tab says");
+
+  // Whatever asks for it to show does not bring the white page back.
+  assert.deepEqual([(await show("bad")).panelVisible, (await host("/sync", { tabId: "bad", activeTabId: "bad", visible: true, rect: { ...rect, w: 700 } })).panelVisible], [false, false]);
+  for (const action of ["focus", "zoom-in", "zoom-reset"]) assert.equal((await host("/action", { tabId: "bad", action })).panelVisible, false, action);
+  assert.deepEqual((({ ok, reason }) => [ok, reason])(await host("/backdrop", { tabId: "bad", action: "capture" })), [false, "not-visible"]);
+  await sleep(400);
+  assert.equal(await seen(), false);
+
+  // Another tab shows, and what the first one says stays its own.
+  assert.deepEqual((({ tabId, panelVisible, error }) => [tabId, panelVisible, error])(await show("good")), ["good", true, ""]);
+  const aside = await host("/sync", { tabId: "bad", visible: false });
+  assert.deepEqual([aside.tabId, aside.exists, aside.panelVisible], ["bad", true, true], "a tab in the back hears about itself, and hides no other");
+  assert.match(aside.error, /证书/);
+  assert.deepEqual((({ tabId, exists }) => [tabId, exists])(await host("/sync", { tabId: "gone", visible: false })), ["gone", false]);
+  assert.equal((await host("/close", { tabId: "gone" })).tabId, "gone");
+  assert.equal((await host("/action", { tabId: "gone", action: "reload" })).tabId, "gone");
+  assert.equal(await seen(), true);
+
+  // Tried again, it stays away until something came; then it is there, with nothing left of the error.
+  await show("bad");
+  const look = [];
+  host("/action", { tabId: "bad", action: "reload" });
+  for (let i = 0; i < 15; i++) { look.push(await seen()); await sleep(20); }
+  assert.ok(!look.includes(true), "no flash of white");
+  await failed("bad", /证书/);
+  await go("bad", `${base}/shop`);
+  await until("the page", async () => (await title("bad")) === "shop" && await seen());
+  assert.deepEqual((({ error, failed }) => [error, failed])(await state("bad")), ["", false]);
+
+  // A link that leads nowhere: the address is the one that failed, and back is the page it was on.
+  await js(`location.href = "${untrusted}"; return 1`);
+  const lost = await failed("bad", /证书/);
+  assert.deepEqual([lost.url, lost.canGoBack, await seen()], [untrusted, true, false]);
+  const back = await host("/action", { tabId: "bad", action: "back" });
+  assert.deepEqual([back.url, back.error, back.panelVisible], [`${base}/shop`, "", true]);
+
+  // A site that asks who is there, after it was away: the question must be seen.
+  const port = Number(new URL(untrusted).port) - 1, off = `http://127.0.0.1:${port > 1024 ? port : port + 2}/locked`;
+  await go("bad", off);
+  await failed("bad", /./);
+  await go("bad", `${base}/locked`);
+  await card("需要登录");
+  await until("the question on the screen", seen);
+  await press("取消");
+
+  // Loaded ahead of the click, it failed: the click tries once more.
+  await host("/preload", { url: untrusted });
+  await sleep(500);
+  const ahead = await host("/open", { tabId: "ahead", url: untrusted, visible: true, rect });
+  assert.deepEqual([ahead.adoptedPreload, ahead.loading], [true, true]);
+  await failed("ahead", /证书/);
+  for (const id of ["good", "bad", "ahead"]) await host("/close", { tabId: id });
+});

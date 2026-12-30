@@ -31,7 +31,7 @@ import {
 import { buildSafeEnv } from "./hc-rpc.mjs";
 import { runRemotePython } from "./remote-exec.js";
 import { collectSessions } from "./session-index.mjs";
-import { cleanWorkbenchMetadataForSession, isSafeSessionId, purgeLocalSession, runningClaude } from "./session-ops.mjs";
+import { cleanWorkbenchMetadataForSession, isSafeSessionId, purgeLocalSession, runningAgents } from "./session-ops.mjs";
 import {
   makeHcRunner, readJsonSafe, runSendBatchAction, terminateAgentTerminal, writeJsonAtomic,
 } from "./session-suspend.mjs";
@@ -415,14 +415,14 @@ function remotePython(hcExec, machine, args, timeout) {
 function busyCheck({ homeDir, hcExec }) {
   const asked = new Map();
   return async ({ machine, agent, id, dir = "" }) => {
-    if (agent !== "claude" || (machine && /^[a-zA-Z]:/.test(dir))) return "";
-    if (!machine) return runningClaude(homeDir).has(id) ? RUNNING_ELSEWHERE : "";
+    if (!/^(claude|antigravity)$/.test(agent) || (machine && /^[a-zA-Z]:/.test(dir))) return "";
+    if (!machine) return runningAgents(homeDir).has(`${agent}:${id}`) ? RUNNING_ELSEWHERE : "";
     if (!asked.has(machine)) asked.set(machine, remotePython(hcExec, machine, ["op", "running", "{}"], 15000));
     try {
       const r = await asked.get(machine);
       if (r.code === 127) return "";
       if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || `exit ${r.code}`);
-      return JSON.parse(r.stdout).running.some((x) => x.id === id) ? RUNNING_ELSEWHERE : "";
+      return JSON.parse(r.stdout).running.some((x) => x.agent === agent && x.id === id) ? RUNNING_ELSEWHERE : "";
     } catch (e) {
       return `没能确认会话是否正在 ${machine} 上运行：${e?.message ?? e}`;
     }

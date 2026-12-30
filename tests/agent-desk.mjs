@@ -71,11 +71,16 @@ export function makeDesk({ sendMs = 5200, clearFails = false, gone = new Set() }
       else t.typed += list.join("");
       return;
     }
+    // The core presses the keys of one call 32 ms apart. Two within 0.8 s end an agent, one alone an `eager` one, and the next
+    // key then ends the shell that waits under it: the core puts a new one there, with nothing on its screen.
+    const again = Date.now() - (t.fg.armed ?? -Infinity) < 800;
     if (t.fg.locked && list.includes("q")) quit(t, []);
-    else if (t.fg.deaf || c < 2) {}
+    else if (t.fg.deaf || !c) {}
     else if (t.fg.busy) t.fg.busy = false;
+    else if (!t.eager && !again && c < 2) t.fg.armed = Date.now();
     else {
       quit(t, goodbye(t.fg));
+      if (t.eager && c > 1) { t.pid = ++pid; t.screen = [t.prompt]; t.above = []; }
       // What was typed after the keys that ended it is for the shell.
       if (list.at(-1) === "ctrl+d") t.closed = true;
     }
@@ -145,7 +150,7 @@ export function makeDesk({ sendMs = 5200, clearFails = false, gone = new Set() }
     /**
      * A tab with `agent` in it, started with `argv`, that now talks in session `id` (none: nobody has said anything).
      * `above`: what stood on the screen before it. `lag`: looks that still show an agent that has left. `rc`: looks a slow
-     * start-up file takes. `blink`: every so many looks the machine does not answer. `deaf`: keys do not end it ("very": only SIGKILL does). `swap`: what is in front once it has left.
+     * start-up file takes. `blink`: every so many looks the machine does not answer. `eager`: one ctrl+c ends it. `deaf`: keys do not end it ("very": only SIGKILL does). `swap`: what is in front once it has left.
      */
     add({ address, agent = "claude", argv = [AGENTS[agent].bin], id = "", cwd = "/w/app", above = [], prompt = "% ", line = argv.join(" "), ...more }) {
       const t = { address, pid: ++pid, cwd, title: "", prompt, typed: "", keep: false, above: [], screen: [...above, prompt], keys: [], sent: [], got: [], ran: [], lag: 0, rc: 0, looks: 0, ...more };

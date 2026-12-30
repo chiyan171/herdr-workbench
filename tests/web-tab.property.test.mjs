@@ -50,7 +50,7 @@ async function world(rnd) {
 
   // The host, as native/herdr-webview.swift answers. One request after the other.
   const host = W.host = { up: false, port: 4000, cost: 3, free: 0, boot: 150, slowAt: 0 };
-  const state = (tab) => { const s = host.slots.get(tab); return { ok: true, exists: Boolean(s), tabId: tab, ...(s && { url: s.url, title: s.url, loading: false, error: "" }), activeTabId: host.active, desiredVisible: host.desired, panelVisible: host.panel }; };
+  const state = (tab) => { const s = host.slots.get(tab); return { ok: true, exists: Boolean(s), tabId: tab, ...(s && { url: s.url, title: s.url, loading: false, error: s.bad ?? "", failed: Boolean(s.bad) }), activeTabId: host.active, desiredVisible: host.desired, panelVisible: host.panel }; };
   const answer = (ep, b) => {
     if (b.appearance) host.appearance = b.appearance;
     if (b.visible !== false && b.rect) host.rect = b.rect;
@@ -66,7 +66,7 @@ async function world(rnd) {
       if (b.activeTabId && !host.slots.has(b.activeTabId)) return state(b.activeTabId);
       if (b.activeTabId) host.active = b.activeTabId;
       if (b.visible || b.tabId === host.active) host.desired = host.panel = b.visible;
-      return state(host.active);
+      return state(b.tabId || host.active);
     }
     if (ep === "/state") { if (b.tabId === host.active && host.desired) host.panel = true; return state(b.tabId); }
     if (ep === "/close") { host.slots.delete(b.tabId); if (host.active === b.tabId) host.desired = host.panel = false; return {}; }
@@ -244,4 +244,38 @@ test("a host that does not come up is started a few times for all tabs together,
     assert.deepEqual([w.host.panel, w.host.active, t.view.error], [true, t.view.tabId, ""], `${at}: 重试 brings the page`);
     for (const x of w.tabs) x.view.disposed = true;
   }
+});
+
+test("a page that failed shows its reason with both buttons and is not asked for again and again; once it comes, nothing of that is left", async () => {
+  const w = await world(mulberry32(1)), { host } = w, t = w.open("s1", "https://lan.test:4290/"), why = "这台 Mac 不信任网站的证书";
+  await w.pass(3000);
+  // As the host does it: the page is away while it has none, whatever the tab asks for.
+  const slot = host.slots.get(t.view.tabId);
+  let panel = host.panel;
+  Object.defineProperty(host, "panel", { configurable: true, get: () => panel && !host.slots.get(host.active)?.bad, set: (v) => { panel = v; } });
+  slot.bad = why;
+  await w.pass(3000);
+  w.draw();
+  assert.ok(t.words.some((x) => x.includes(why)), JSON.stringify(t.words));
+  assert.ok(t.press["wv-err-retry"] && t.press["wv-err-ext"]);
+  assert.equal(w.shared.read("web.panelLive")?.tabId ?? null, null, "no page is there for a menu to wait for");
+  const from = w.asked.length;
+  await w.pass(10000);
+  assert.ok(w.asked.slice(from).every(([ep]) => ep === "/state"), `it is left alone: ${JSON.stringify(w.asked.slice(from))}`);
+
+  // Another tab over it, and back: the reason is there at once and belongs to this one only.
+  const other = w.open("s1", "http://other.test/");
+  await w.pass(3000);
+  assert.deepEqual([other.view.error, t.view.error, host.panel], ["", why, true]);
+  w.front.s1 = t.id; w.draw();
+  await w.pass(3000);
+  assert.deepEqual([t.view.error, host.panel, host.active], [why, false, t.view.tabId]);
+
+  w.draw();
+  t.press["wv-err-retry"](null, w.cx);
+  delete slot.bad;
+  await w.pass(3000);
+  w.draw();
+  assert.deepEqual([t.view.error, host.panel, t.words.some((x) => x.includes(why))], ["", true, false]);
+  for (const x of w.tabs) x.view.disposed = true;
 });

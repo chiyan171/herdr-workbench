@@ -14,7 +14,7 @@ import { runBatchDelete, runDelete } from "../overlay/mods/session-manager/space
 
 const OLD = "11111111-1111-4111-8111-111111111111";
 const NOW = "22222222-2222-4222-8222-222222222222";
-const TIMINGS = { ctrlC2: 160, sigIntWait: 5, settleWait: 2, preSendClearMs: 1, verifyPollMs: 2, verifyAttempts: 20, settleVerifyMs: 2, codexLockCheckMs: 2 };
+const TIMINGS = { ctrlC1: 5, ctrlC2: 160, sigIntWait: 5, settleWait: 2, preSendClearMs: 1, verifyPollMs: 2, verifyAttempts: 20, settleVerifyMs: 2, codexLockCheckMs: 2 };
 
 const AGENTS = {
   claude: { app: "claude-code", argv: ["claude", "--model", "opus"], resume: ["--resume"], exit: (id) => ["Resume this session with:", `claude --resume ${id}`] },
@@ -25,14 +25,15 @@ const AGENTS = {
 };
 
 /**
- * A shell tab with an agent in it. Two ctrl+c in one call (or a signal) end the agent, which prints `prints`; a busy one
- * takes the first two as "stop working". `lag`: for so many looks the agent is still reported after it has ended.
+ * A shell tab with an agent in it. Two ctrl+c within 0.8 s (or a signal) end the agent, which prints `prints`; a busy one
+ * takes the first as "stop working". `lag`: for so many looks the agent is still reported after it has ended.
  * `stubborn`: only a signal ends it.
  */
 function tab({ agent, argv, prints = [], above = [], address = "t1", record = null, busy = false, lag = 0, stubborn = false }) {
   const shell = { pid: 100, name: "zsh", argv: ["/bin/zsh", "-il"], cwd: "/srv/app" };
   const state = { fg: { pid: 200, name: argv[0], argv, cwd: "/srv/app" }, screen: ["> chat"], sent: [], busy, closed: false };
   const old = state.fg;
+  let armed = -Infinity;
   const quit = () => { state.fg = shell; state.screen = [...above, ...prints, "% "]; };
   const runner = {
     hcGet: async () => {
@@ -45,9 +46,9 @@ function tab({ agent, argv, prints = [], above = [], address = "t1", record = nu
         const keys = args.slice(2);
         if (state.fg === shell) state.closed ||= keys.includes("ctrl+d");
         else if (stubborn) {}
-        else if (keys.filter((k) => k === "ctrl+c").length < 2) {}
         else if (state.busy) state.busy = false;
-        else quit();
+        else if (keys.length > 1 || Date.now() - armed < 800) quit();
+        else armed = Date.now();
       }
       if (args[0] === "exec") return record ? { code: 0, stdout: JSON.stringify(record), stderr: "" } : { code: 1, stdout: "", stderr: "" };
       if (args[0] === "send") {
@@ -135,7 +136,7 @@ test("EL5: OpenCode's exit line, which uses -s, brings its conversation back", a
   }
 });
 
-test("EL6: both ctrl+c go in one call, a busy agent gets them again, and no key can close the shell under the agent", async () => {
+test("EL6: a second ctrl+c follows in time, a busy agent gets them again, and no key can close the shell under the agent", async () => {
   for (const [agent, a] of Object.entries(AGENTS)) {
     for (const address of ["t1", "box/t1"]) {
       for (const busy of [false, true]) {
@@ -197,11 +198,11 @@ test("EL9: the restart is over once the agent is up, not when the slow send come
 test("EL10: an agent without a shell under it is ended, and its conversation is named for the pane beside it", async () => {
   for (const [agent, a] of Object.entries(AGENTS)) {
     for (const [prints, mode] of [[a.exit(NOW), "resume"], [a.empty ?? [], "fresh"]]) {
-      let live = true;
+      let live = true, pressed = 0;
       const runner = {
         hcGet: async () => ({ address: "t1", state: live ? "live" : "finished", pid: 200, argv: a.argv, status: { app: a.app, state: "idle" }, foreground: { pid: 200, name: a.argv[0], argv: a.argv } }),
         hcRead: async () => (live ? "> chat" : ["> chat", ...prints].join("\n")),
-        hcExec: async (args) => { if (args[0] === "keys" && args.length === 4) live = false; return { code: 0, stdout: "", stderr: "" }; },
+        hcExec: async (args) => { if (args[0] === "keys" && (pressed += args.length - 2) > 1) live = false; return { code: 0, stdout: "", stderr: "" }; },
       };
       const res = await runEndDirectAction({ runner, homeDir: os.tmpdir(), allowSignals: false, payload: { address: "t1", agent, mode: "resume", fgArgv: a.argv, expectedFgPid: 200, timings: TIMINGS } });
       assert.equal(res.ok, true, `${agent}: ${res.reason}`);

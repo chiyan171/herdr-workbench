@@ -562,6 +562,28 @@ func ownDomain(_ site: String) -> String {
 
 /// How wide a page can be made, in its own pixels.
 let WIDTHS: [(name: String, px: Double)] = [("phone", 390), ("tablet", 820), ("desktop", 1280)]
+/// Why a page did not come. For a certificate, whose it is: that decides what the person can do about it.
+func loadFailure(_ error: NSError) -> String {
+  guard error.domain == NSURLErrorDomain, (NSURLErrorClientCertificateRequired...NSURLErrorSecureConnectionFailed).contains(error.code) else { return error.localizedDescription }
+  guard let raw = error.userInfo[NSURLErrorFailingURLPeerTrustErrorKey], CFGetTypeID(raw as CFTypeRef) == SecTrustGetTypeID() else { return "没能建立安全连接（HTTPS）：\(error.localizedDescription)" }
+  let trust = raw as! SecTrust
+  var why: CFError?
+  if SecTrustEvaluateWithError(trust, &why) { return "没能建立安全连接（HTTPS）：\(error.localizedDescription)" }
+  var by = ""
+  let last = SecTrustGetCertificateCount(trust) - 1
+  if last >= 0, let cert = SecTrustGetCertificateAtIndex(trust, last),
+     let all = SecCertificateCopyValues(cert, [kSecOIDX509V1IssuerName] as CFArray, nil) as? [CFString: [CFString: Any]],
+     let names = all[kSecOIDX509V1IssuerName]?[kSecPropertyKeyValue] as? [[CFString: Any]] {
+    by = names.first { $0[kSecPropertyKeyLabel] as? String == kSecOIDCommonName as String }?[kSecPropertyKeyValue] as? String ?? ""
+  }
+  switch why.map({ OSStatus(truncatingIfNeeded: CFErrorGetCode($0)) }) {
+  case errSecCertificateExpired: return "网站的证书已过期，所以没有打开。"
+  case errSecCertificateNotValidYet: return "网站的证书还没到生效时间，所以没有打开。"
+  case errSecHostNameMismatch: return "网站的证书不是发给这个地址的，所以没有打开。"
+  default: return "这台 Mac 不信任网站的证书\(by.isEmpty ? "" : "（签发者：\(by)）")，所以没有打开。"
+  }
+}
+
 func isDark(_ appearance: NSAppearance) -> Bool { appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
 
 /// What lies around a page that is narrower than its tab.
@@ -746,6 +768,9 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     if fades { fade(card) }
     return card
   }
+
+  /// Something here waits for the person's answer.
+  var asks: Bool { cards.arrangedSubviews.contains { one in one !== finder && one !== standing && !notices.contains { $0 === one } } }
 
   func clearNotices() {
     for card in notices { card.end(nil) }
@@ -1088,6 +1113,11 @@ final class Popup: Page, NSWindowDelegate {
     if webView.url?.scheme != "about" { came = true }
   }
 
+  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    let ns = error as NSError
+    if ns.code != NSURLErrorCancelled && !(ns.domain == "WebKitErrorDomain" && ns.code == 102) { say("网页没有打开：\(loadFailure(ns))", fades: false) }
+  }
+
   func webViewDidClose(_ webView: WKWebView) { window.close() }
   func windowWillClose(_ notification: Notification) {
     let had = window.isKeyWindow
@@ -1217,7 +1247,13 @@ final class TabSlot: Page, WKScriptMessageHandler {
   var popups: [Popup] = []
   var currentUrl: String = ""
   var currentTitle: String = ""
+  /// Why the last page did not come, until one does. So it is still there while the page is tried again.
   var lastError: String = ""
+  /// There is no page to show, and the tab says why. A question that came up on the way must be seen, though.
+  var hides: Bool { !lastError.isEmpty && !asks }
+  /// The page it was on when the way to the next one failed.
+  private var behind: String? { lastError.isEmpty ? nil : webView.url.flatMap { $0.scheme == "about" || $0.absoluteString == currentUrl ? nil : $0.absoluteString } }
+  var canGoBack: Bool { behind != nil || webView.canGoBack }
   var isLoading: Bool = false
   var overlayMounted: Bool = false
   var pendingOverlayExpand: Bool = false
@@ -1323,7 +1359,6 @@ final class TabSlot: Page, WKScriptMessageHandler {
 
   func load(urlStr: String?, filePath: String?, readRoot: String?) {
     leave()
-    lastError = ""
     wanted = (urlStr, filePath, readRoot)
     if let f = filePath, !f.isEmpty {
       let fileUrl = URL(fileURLWithPath: f)
@@ -1348,7 +1383,6 @@ final class TabSlot: Page, WKScriptMessageHandler {
 
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
     isLoading = true
-    lastError = ""
     if let u = webView.url?.absoluteString { currentUrl = u }
     files = [:]
     if let url = webView.url, url.isFileURL { files[url.path] = fileStamp(url.path) }
@@ -1361,6 +1395,8 @@ final class TabSlot: Page, WKScriptMessageHandler {
     if webView.url?.scheme != "about" { awaited = false }
     held?.end(nil)
     stale = false
+    lastError = ""
+    owner?.pageChanged(self)
     pages += 1
     frameSites = cameBack ? nil : []
     cameBack = false
@@ -1369,7 +1405,22 @@ final class TabSlot: Page, WKScriptMessageHandler {
   @discardableResult
   override func act(_ action: String) -> Bool {
     if !["width", "scheme"].contains(action) { takeBack() }
-    if action == "reload" && unopened { load(urlStr: wanted.url, filePath: wanted.file, readRoot: wanted.root); return true }
+    if action == "back", let page = behind {
+      webView.stopLoading()
+      currentUrl = page
+      isLoading = false
+      lastError = ""
+      owner?.pageChanged(self)
+      return true
+    }
+    if action == "reload" && (unopened || !lastError.isEmpty) {
+      // The one that failed, not the one it was on before.
+      let file = wanted.file.map { URL(fileURLWithPath: $0) }
+      if behind == nil || currentUrl == wanted.url || currentUrl == file?.absoluteString { load(urlStr: wanted.url, filePath: wanted.file, readRoot: wanted.root) }
+      else if let url = URL(string: currentUrl), url.isFileURL { load(urlStr: nil, filePath: url.path, readRoot: wanted.root ?? file?.deletingLastPathComponent().path) }
+      else { load(urlStr: currentUrl, filePath: nil, readRoot: nil) }
+      return true
+    }
     return super.act(action)
   }
 
@@ -1671,7 +1722,9 @@ final class TabSlot: Page, WKScriptMessageHandler {
           if waited > 90 { done(no(AGENT_WAITS)) } else { look() }
         } else if let why = self.agentBarred {
           done(why)
-        } else if loads ? waited < 15 : !quiet { quiet = !loads; look() } else {
+        } else if loads ? waited < 15 : !quiet { quiet = !loads; look() } else if !loads && !self.lastError.isEmpty {
+          done(no("The page did not load: \(self.lastError)"))
+        } else {
           self.agentPage { at in
             done(self.noted(at).merging(["tab": self.tabId, "loading": self.isLoading]) { $1 })
           }
@@ -1721,8 +1774,16 @@ final class TabSlot: Page, WKScriptMessageHandler {
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
     isLoading = false
     underWay = false
-    let ns = error as NSError
-    if ns.code != NSURLErrorCancelled { lastError = error.localizedDescription }
+    failed(error as NSError)
+  }
+
+  private func failed(_ error: NSError) {
+    if error.code != NSURLErrorCancelled {
+      if let at = error.userInfo[NSURLErrorFailingURLStringErrorKey] as? String { currentUrl = at }
+      // WebKit's 102: the address was a file to download, so the page stays.
+      lastError = error.domain == "WebKitErrorDomain" && error.code == 102 ? "" : loadFailure(error)
+    }
+    owner?.pageChanged(self)
   }
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -1730,8 +1791,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
     underWay = false
     let ns = error as NSError
     if ns.code != NSURLErrorCancelled { sentTo = nil }
-    // WebKit's 102: the address was a file to download, so the page stays.
-    if ns.code != NSURLErrorCancelled && !(ns.domain == "WebKitErrorDomain" && ns.code == 102) { lastError = error.localizedDescription }
+    failed(ns)
   }
 
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -2247,6 +2307,11 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     } : nil
   }
 
+  /// A page came or failed to: what the tab shows in its place changes with it.
+  func pageChanged(_ slot: TabSlot) {
+    if slot.tabId == activeTabId { reconcileVisibilityAndFrame(forceOrder: !panel.isVisible) }
+  }
+
   private func reconcileVisibilityAndFrame(forceOrder: Bool) {
     defer { placePopups(); watchFiles() }
     guard desiredVisible, !activeTabId.isEmpty, slots[activeTabId] != nil else {
@@ -2273,7 +2338,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       stopTrackingTimer()
       return
     }
-    if covered {
+    if covered || slots[activeTabId]?.hides == true {
       if panel.isVisible { panel.orderOut(nil) }
       startTrackingTimer()
       return
@@ -2767,20 +2832,27 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     if unread { DispatchQueue.main.asyncAfter(deadline: .now() + 0.003) { [weak self] in self?.takeFileAsks(again: again + 1) } }
   }
 
+  private func noSlot(_ tid: String) -> [String: Any] {
+    ["ok": true, "exists": false, "tabId": tid, "activeTabId": activeTabId, "desiredVisible": desiredVisible, "panelVisible": panel.isVisible]
+  }
+
   private func slotStateDict(_ slot: TabSlot) -> [String: Any] {
-    [
+    let loading = slot.isLoading || slot.webView.isLoading
+    return [
       "ok": true,
       "exists": true,
       "tabId": slot.tabId,
-      "url": slot.unopened ? slot.currentUrl : slot.webView.url?.absoluteString ?? slot.currentUrl,
+      "url": slot.unopened || !slot.lastError.isEmpty ? slot.currentUrl : slot.webView.url?.absoluteString ?? slot.currentUrl,
       "title": (slot.webView.title?.isEmpty == false ? slot.webView.title! : slot.currentTitle),
-      "canGoBack": slot.webView.canGoBack,
+      "canGoBack": slot.canGoBack,
       "canGoForward": slot.webView.canGoForward,
-      "loading": slot.isLoading || slot.webView.isLoading,
+      "loading": loading,
       "zoom": slot.pageZoom,
       "width": slot.width,
       "dark": isDark(slot.webView.effectiveAppearance),
-      "error": slot.lastError.isEmpty && unsure ? "认不出哪个窗口是这个 Herdr，所以没有显示网页。可以用外部浏览器打开。" : slot.lastError,
+      "error": slot.lastError.isEmpty && unsure ? "认不出哪个窗口是这个 Herdr，所以没有显示网页。可以用外部浏览器打开。" : loading ? "" : slot.lastError,
+      // Still true while it is tried again: the panel stays away until a page came.
+      "failed": !slot.lastError.isEmpty,
       // An agent had the tab made, and no page has come to it yet. Until then the tab says so with every /open.
       "byAgent": slot.awaited,
       "hand": slot.hand.rawValue,
@@ -2803,14 +2875,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     if let slot = slots[tid] {
       reply(200, jsonData(slotStateDict(slot)))
     } else {
-      reply(200, jsonData([
-        "ok": true,
-        "exists": false,
-        "tabId": tid,
-        "activeTabId": activeTabId,
-        "desiredVisible": desiredVisible,
-        "panelVisible": panel.isVisible,
-      ]))
+      reply(200, jsonData(noSlot(tid)))
     }
   }
 
@@ -2867,7 +2932,9 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func act(_ path: String, _ body: [String: Any], reply: @escaping (Int, Data) -> Void) {
     applyAppearance(body["appearance"] as? String)
-    if (body["visible"] as? Bool) != false {
+    // The place of a page that is not here must not move the one that is.
+    let missing = path == "/sync" ? (body["activeTabId"] as? String).flatMap { !$0.isEmpty && slots[$0] == nil ? $0 : nil } : nil
+    if (body["visible"] as? Bool) != false && missing == nil {
       parseRect(body["rect"] as? [String: Any])
       if let mods = body["beside"] as? [String] { beside = mods }
       if let list = body["cutouts"] as? [[String: Any]] { parseCutouts(list) }
@@ -2936,10 +3003,11 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         slot.agentBegins()
         if stopped { slot.say("Agent 已停止，所以没有打开这个网页。", fades: false) } else { slot.pass(to: .agent) }
       }
-      if !stopped && (!adoptedPreload || force) {
+      let again = adoptedPreload && !slot.lastError.isEmpty // it failed before anyone looked
+      if !stopped && (!adoptedPreload || force || again) {
         let targetChanged = (urlStr != nil && !urlStr!.isEmpty && urlStr != slot.currentUrl)
           || (filePath != nil && !filePath!.isEmpty && URL(fileURLWithPath: filePath!).absoluteString != slot.currentUrl)
-          || force
+          || force || again
         if targetChanged || slot.currentUrl.isEmpty {
           if !byAgent { slot.takeBack() }
           slot.load(urlStr: urlStr, filePath: filePath, readRoot: readRoot)
@@ -2964,21 +3032,14 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       let reqActiveId = (body["activeTabId"] as? String) ?? ""
       if !reqActiveId.isEmpty {
         guard let slot = slots[reqActiveId] else {
-          reply(200, jsonData([
-            "ok": true,
-            "exists": false,
-            "tabId": reqActiveId,
-            "activeTabId": activeTabId,
-            "desiredVisible": desiredVisible,
-            "panelVisible": panel.isVisible,
-          ]))
+          reply(200, jsonData(noSlot(reqActiveId)))
           return
         }
         mountSlot(slot)
         lastActiveHeartbeat = Date()
       }
+      let senderId = (body["tabId"] as? String) ?? ""
       if let vis = body["visible"] as? Bool {
-        let senderId = (body["tabId"] as? String) ?? ""
         if vis || senderId.isEmpty || senderId == activeTabId {
           desiredVisible = vis
           recordTransition(vis ? "sync-show" : "sync-hide")
@@ -2988,13 +3049,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       let settle = { [weak self] in
         guard let self = self else { return }
         self.reconcileVisibilityAndFrame(forceOrder: self.desiredVisible && (!self.panel.isVisible || !self.panel.isOnActiveSpace))
-        reply(200, jsonData(self.slots[self.activeTabId].map(self.slotStateDict) ?? [
-          "ok": true,
-          "exists": false,
-          "activeTabId": self.activeTabId,
-          "desiredVisible": self.desiredVisible,
-          "panelVisible": self.panel.isVisible,
-        ]))
+        let own = senderId.isEmpty ? self.activeTabId : senderId
+        reply(200, jsonData(self.slots[own].map(self.slotStateDict) ?? self.noSlot(own)))
       }
       // A page that comes back, as after a menu, asks now and not at the next look: the picture in its place goes with this answer.
       if desiredVisible && !panel.isVisible { askHerdr(settle) } else { settle() }
@@ -3002,7 +3058,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     case "/action":
       let tid = (body["tabId"] as? String) ?? activeTabId
       guard let slot = slots[tid] else {
-        reply(404, jsonData(["error": "Tab not found"]))
+        reply(404, jsonData(["error": "Tab not found", "tabId": tid]))
         return
       }
       let act = (body["action"] as? String) ?? ""
@@ -3011,6 +3067,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         desiredVisible = true
         mountSlot(slot)
         reconcileVisibilityAndFrame(forceOrder: true)
+        if slot.hides { break }
         panel.makeKey()
         if act == "find" { slot.takeBack(); slot.openFind(body["query"] as? String) } else { panel.makeFirstResponder(slot.webView) }
       case let act where slot.act(act): break
@@ -3025,7 +3082,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     case "/annotate":
       let tid = (body["tabId"] as? String) ?? activeTabId
       guard let slot = slots[tid] else {
-        reply(404, jsonData(["error": "Tab not found"]))
+        reply(404, jsonData(["error": "Tab not found", "tabId": tid]))
         return
       }
       let mode = (body["mode"] as? String) ?? "toggle"
@@ -3039,6 +3096,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         lastActiveHeartbeat = Date()
         reconcileVisibilityAndFrame(forceOrder: false)
       }
+      if slot.hides && mode != "hide" { reply(409, jsonData(["error": "网页没有打开，不能标注。", "tabId": tid])); return }
       handleAnnotateCommand(slot: slot, mode: mode)
       if mode != "hide" && !panel.isKeyWindow {
         panel.makeKey()
@@ -3072,7 +3130,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         reply(400, jsonData(["error": "Invalid backdrop action: \(action)"]))
         return
       }
-      guard let slot = slots[tid], !tid.isEmpty, activeTabId == tid else { // a page that has just left can still be drawn
+      guard let slot = slots[tid], !tid.isEmpty, activeTabId == tid, !slot.hides else { // a page that has just left can still be drawn
         reply(200, jsonData(["ok": false, "tabId": tid, "reason": "not-visible"]))
         return
       }
@@ -3195,7 +3253,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         stopTrackingTimer()
         watchFiles()
       }
-      reply(200, jsonData(["ok": true, "remaining": slots.count, "spareReady": spareSlot != nil]))
+      reply(200, jsonData(["ok": true, "tabId": tid, "remaining": slots.count, "spareReady": spareSlot != nil]))
 
     case "/shutdown":
       reply(200, jsonData(["ok": true]))
@@ -3235,11 +3293,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       return
     }
     guard let slot = slots[tid] else { done(no("There is no such web tab in Herdr.")); return }
-    guard shows(slot) else { done(no(AGENT_UNSEEN)); return }
+    // Where a page failed the agent may try another address: the tab with the reason is what the person sees.
+    let seen = { [weak self] (slot: TabSlot) in self.map { $0.shows(slot) || what == "open" && slot.hides && slot.tabId == $0.activeTabId && $0.desiredVisible && !$0.covered } ?? false }
+    guard seen(slot) else { done(no(AGENT_UNSEEN)); return }
     agentAsks[command] = (tid, done)
     let go = { [weak self, weak slot] () -> No? in
       guard let self = self, let slot = slot, slot.tabId == tid else { return no(AGENT_CLOSED) }
-      return self.stopped(since: began) ? no(AGENT_STOPPED) : !self.shows(slot) ? no(AGENT_UNSEEN) : self.agentAsks[command] == nil ? no(AGENT_SLOW) : nil
+      return self.stopped(since: began) ? no(AGENT_STOPPED) : !seen(slot) ? no(AGENT_UNSEEN) : self.agentAsks[command] == nil ? no(AGENT_SLOW) : nil
     }
     guard what == "open" else { slot.agentActs(what, body, go: go, done); return }
     let to = URL(string: body["url"] as? String ?? "file:")

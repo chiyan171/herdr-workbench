@@ -118,6 +118,7 @@ export async function terminateAgentTerminal(
   const pollSchedule = isRemote ? [60, 100, 150, 200] : [15, 25, 40, 60, 80];
 
   const t = {
+    ctrlC1: timings.ctrlC1 ?? 450,
     ctrlC2: timings.ctrlC2 ?? (isRemote ? 2500 : 1200),
     sigIntWait: timings.sigIntWait ?? (isRemote ? 800 : 450),
     sigTermWait: timings.sigTermWait ?? (isRemote ? 950 : 650),
@@ -165,6 +166,7 @@ export async function terminateAgentTerminal(
   const normProc = (s) => String(s ?? "").trim().split(/[\\/]/).pop().replace(/^-/, "").replace(/\.(?:exe|cmd|bat|ps1)$/i, "").toLowerCase();
   const shellWrapped = isShellWrappedTerminal(info);
   const initialPid = candidate.fgPid || info.foreground?.pid || info.pid;
+  const initialShellPid = info.pid;
   const initialFgName = normProc(candidate.fgName || info.foreground?.name || "");
   const sameProcess = (cur) => {
     if (!cur || !initialPid) return false;
@@ -253,7 +255,7 @@ export async function terminateAgentTerminal(
     }
     if (!canSendKey(info)) return isDone(info);
     sentFirstKey = true;
-    await hcExec(["keys", addr, ...keyList], keyTimeoutMs);
+    await hcExec(["keys", addr, ...(typeof keyList === "function" ? keyList() : keyList)], keyTimeoutMs);
     return pollUntilDone(waitMs);
   };
 
@@ -330,11 +332,17 @@ export async function terminateAgentTerminal(
     }
   }
 
-  // Phase 2: Ask the agent to quit, so it saves its state and prints its resume command. Both ctrl+c go in one call: apart,
-  // a slow link outlasts the ~1 s in which the agent waits for the second. A busy agent takes the first two as "stop
-  // working" and quits on the next two. Never ctrl+d: it can arrive after the agent has left, and closes the shell.
+  // Phase 2: Ask the agent to quit, so it saves its state and prints its resume command. Most want a second ctrl+c within
+  // 0.8 s; some leave at the first, and then the second would end the shell that waits under them, with all it shows. Even in
+  // one call the core presses them 32 ms apart, so the second goes only to an agent that is still there. A link too slow for
+  // that sends a pair. A busy agent takes the first as "stop working" and quits in the next round. Never ctrl+d: it can
+  // arrive after the agent has left, and closes the shell.
   for (let i = 1; i <= 2 && !exited; i++) {
-    if (await sendKeyAndCheck(["ctrl+c", "ctrl+c"], t.ctrlC2)) {
+    const at = Date.now();
+    if (await sendKeyAndCheck(["ctrl+c"], t.ctrlC1)) {
+      exited = true;
+      method = `ctrl+c#${i}`;
+    } else if (!abortedResult && await sendKeyAndCheck(() => (Date.now() - at < 700 ? ["ctrl+c"] : ["ctrl+c", "ctrl+c"]), t.ctrlC2)) {
       exited = true;
       method = `ctrl+c*2#${i}`;
     }
@@ -463,6 +471,8 @@ export async function terminateAgentTerminal(
     if (!isDone(info) || (info.state === "live" && !isConfirmedShell(info))) return failed;
   }
   const shellAlive = Boolean(info && info.state === "live");
+  // The core puts a new shell where one was lost. Its screen says nothing about the agent.
+  if (exited && shellWrapped && shellAlive && initialShellPid && info.pid && info.pid !== initialShellPid) method = "shell-lost";
   // A terminal without a shell has ended with its agent; what it printed can still be read.
   if (exited && !fastClose) {
     screen = (await hcRead(addr, 45)) || screen;

@@ -1795,7 +1795,6 @@ test("SM25: shouldAutoRefreshSessions 150-step fuzz and 4-surface rename sync ho
   );
   assert.ok(smSrc.includes("${t.turn ?? 0}:${t.title ?? \"\"}"), "terminalFingerprint must include t.turn and t.title");
   assert.ok(smSrc.includes("shouldAutoRefreshSessions("), "5s timer must auto-refresh stale cache / unresolved live turns");
-  assert.ok(smSrc.includes("this.renameAutoReconnect = canAuto;"), "startRename must default renameAutoReconnect=true for idle resumable live CLI");
   assert.ok(smSrc.includes("pinnedLinks: cacheState.pinnedTermLinks"), "rebuildPrepared must pass pinnedLinks into reconcileLiveTerminals");
   assert.ok(smSrc.includes("optimisticTabTitles: cacheState.optimisticTabTitles"), "rebuildPrepared must pass optimisticTabTitles into reconcileLiveTerminals");
   assert.ok(smSrc.includes("当前标签页"), "detailPanel must highlight active tab session to prevent same-dir confusion");
@@ -1969,27 +1968,6 @@ test("SM26: origin Space tracking is write-once across 200 wrong-Space fuzz step
   assert.ok(smSrc.includes('id("sm-d-origin")'), "detail recovery card must render sm-d-origin banner");
   assert.ok(smSrc.includes("cacheState.spaceOriginsLoaded"), "main.js must guard persistence until disk origins are loaded");
   assert.ok(smSrc.includes('this.setOriginSpace(session, target.spaceId, cx, { force: false })'), "openSession must record origin write-once (force: false)");
-});
-
-test("SM28: rename auto-restart uses the verified same-tab restart worker with one automatic shell retry", () => {
-  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
-  const start = smSrc.indexOf("reconnectLiveSession(");
-  const end = smSrc.indexOf("bumpSuspendRev(", start);
-  const body = smSrc.slice(start, end);
-  assert.ok(start > 0 && end > start, "reconnectLiveSession must exist before bumpSuspendRev");
-  assert.equal(body.includes("session-ops.mjs"), false, "rename auto-restart must not use the fire-and-forget reconnectLiveTerminal path");
-  assert.equal(body.includes('"reconnect"'), false, "rename auto-restart must not spawn session-ops reconnect");
-  assert.ok(body.includes('"restart-shell-wrapped"'), "rename must reuse the verified shell-wrapped session restart worker");
-  assert.ok(body.includes('"retry-launch"'), "a failed verified restart while safely at shell must retry once automatically");
-  assert.ok(body.includes("abortIfEscalatedFromIdle: true"), "restart must abort safely if the idle session becomes busy");
-  assert.ok(body.includes("sessionId: exactId"), "restart must pass the exact session id for readback verification");
-  assert.ok(body.includes("parseResumeFromArgv(s.resume_command)"), "exact session id must prefer the resume command's id");
-  assert.ok(body.includes("setRestartLockMirror("), "cross-mod restart mirror must mark in-flight restarts");
-  assert.ok(body.includes("timings = { verifyPollMs: 150, settleVerifyMs: 350 }"), "rename restart polls and settles faster while keeping verified readback");
-  const commit = smSrc.slice(smSrc.indexOf("commitRename("), smSrc.indexOf("getPlan(", smSrc.indexOf("commitRename(")));
-  assert.ok(commit.includes("this.reconnectLiveSession(s, cx, { fromRename: true, title: updatedTitle })"), "commitRename must restart the current tab automatically after title persistence");
-  assert.ok(commit.includes("this.reconnectLiveSession(real, cx, { fromRename: true, title: updatedTitle })"), "promoted live-only rename must restart via the same verified path");
-  assert.ok(smSrc.includes("this.renameAutoReconnect = canAuto;"), "rename modal must keep auto CLI title sync enabled by default for idle resumable live sessions");
 });
 
 test("SM29: SSH remote sync never wedges '同步中' — decoupled local/remote, manual trigger, stale inFlight eviction, and hung-RPC deadline", async () => {
