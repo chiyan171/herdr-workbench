@@ -18,6 +18,8 @@ const REPLACED_DEFAULT_KEYS = {
   "cmd-n": { from: "space.new", to: "spaces-sidebar.new-space" },
   "cmd-w": { from: "tab.close", to: "tabs-names.close-tab" },
   "cmd-shift-w": { from: "pane.close", to: "tabs-names.close-pane" },
+  "ctrl-shift-w": { from: "tab.close", to: "tabs-names.close-tab" },
+  "ctrl-shift-x": { from: "pane.close", to: "tabs-names.close-pane" },
 };
 const MANAGED_CONFIG_FILES = [
   "settings.json",
@@ -115,9 +117,12 @@ export const OBSOLETE_MODS = ["session-park"];
 export const OBSOLETE_KEY_COMMAND_PREFIXES = ["session-park."];
 
 // Conflict-free native Windows keybindings aligned with Herdr Windows defaults
-// (preserves vanilla ctrl-shift-p/l/b/t/k/n/w/o/e/x/z, ctrl-1..9, alt-1..9, terminal ctrl-shift-c/v/f).
+// (preserves vanilla ctrl-shift-p/l/b/t/k/n/o/e/z, ctrl-1..9, alt-1..9, terminal ctrl-shift-c/v/f and ctrl-w;
+// ctrl-shift-w/x still close a tab and a pane, but by way of the question that keeps work from being lost).
 const WINDOWS_OVERLAY_KEYS = {
   global: {
+    "ctrl-shift-w": "tabs-names.close-tab",
+    "ctrl-shift-x": "tabs-names.close-pane",
     "ctrl-shift-r": "mod.open:hopback",
     "ctrl-shift-.": "mod.open:hopback-continue",
     "ctrl-o": "mod.open:go-to-file",

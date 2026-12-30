@@ -25,7 +25,7 @@ import BranchPicker, { missingUpstreamBadge } from "./review-base.js";
 import Confirm from "./confirm.js";
 import PullReview from "./pr-review.js";
 import Failure from "./failure.js";
-import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
+import { RUN, enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import * as ops from "./ops.js";
 import * as hub from "./hub.js";
 import * as git from "./git.js";
@@ -225,7 +225,7 @@ export default class GitPanel extends View {
     const Other = p?.reviewBase || p?.branchPicker ? BranchPicker : p?.failure ? Failure : p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : p?.prReview ? PullReview : null;
     if (Other) {
       this.overlay = p?.overlay ?? null;
-      if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
+      if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared, p.failure ? { run: RUN, window: true } : RUN);
       this.other = new Other();
       this.other.init(cx);
       return;

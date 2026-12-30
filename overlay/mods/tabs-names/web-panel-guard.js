@@ -123,6 +123,11 @@ export function hasActiveOverlay(rawOpenOverlays, stage = null) {
   return activeOverlayIds(rawOpenOverlays, stage).length > 0;
 }
 
+/** Is a menu or a dialog open? A window (`window: true`) does not count: it can stay open all day. */
+export function hasOpenDialog(raw) {
+  return activeOverlayIds(raw).some((id) => !raw[id].window);
+}
+
 /** The mods whose small window is open beside the page: the host sees only their names in Herdr's list of overlays. */
 export function modsBeside(raw, stage) {
   return activeOverlayIds(raw).filter((id) => isBeside(raw[id], stage)).map((id) => raw[id].mod).sort();

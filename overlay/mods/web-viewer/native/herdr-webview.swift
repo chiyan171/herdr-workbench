@@ -11,7 +11,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 18
+let DAEMON_VERSION = 20
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -258,11 +258,11 @@ func sanitizedEnv() -> [String: String] {
   return env
 }
 
-func runTool(_ executable: String, _ args: [String]) -> (code: Int32, stdout: String, stderr: String) {
+func runTool(_ executable: String, _ args: [String], env: [String: String] = [:]) -> (code: Int32, stdout: String, stderr: String) {
   let proc = Process()
   proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
   proc.arguments = [executable] + args
-  proc.environment = sanitizedEnv()
+  proc.environment = sanitizedEnv().merging(env) { _, new in new }
   let outPipe = Pipe()
   let errPipe = Pipe()
   proc.standardOutput = outPipe
@@ -291,6 +291,8 @@ func fileStamp(_ path: String) -> String {
 final class WebHostPanel: NSPanel {
   weak var page: Page?
   var onAnnotate: (() -> Void)?
+  /// ⌘W, and ⇧⌘W with `true`, in the docked page. Says whether it took the key. A window that a page opened has none and closes itself.
+  var onClose: ((Bool) -> Bool)?
 
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
@@ -314,6 +316,9 @@ final class WebHostPanel: NSPanel {
       }
     }
     if flags == [.command, .shift] && chars == "g" { page?.act("find-prev"); return true }
+    if chars == "w", flags == [.command] || flags == [.command, .shift], let onClose = onClose {
+      if event.isARepeat || onClose(flags.contains(.shift)) { return true }
+    }
     if flags == [.option] && event.keyCode == 0, let onAnnotate = onAnnotate { // Option+A
       onAnnotate()
       return true
@@ -1998,6 +2003,15 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     panel.onAnnotate = { [weak self] in
       guard let self = self, let slot = self.slots[self.activeTabId] else { return }
       self.handleAnnotateCommand(slot: slot, mode: "toggle")
+    }
+    panel.onClose = { [weak self] shift in
+      guard let self = self, !self.activeTabId.isEmpty else { return false }
+      let inFiles = self.activeTabId.hasPrefix("fe-wv-"), home = self.herdrAppHome
+      if inFiles && shift { return false }
+      DispatchQueue.global(qos: .userInitiated).async { // HERDR_APP_HOME: of all Herdrs that run, the one of this page
+        _ = runTool("herdr-app", ["do", inFiles ? "file-editor.close" : "web-viewer.close"], env: ["HERDR_APP_HOME": home])
+      }
+      return true
     }
   }
 

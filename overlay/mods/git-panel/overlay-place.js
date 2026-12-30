@@ -6,5 +6,5 @@ export function placeOverlay(id, mod, bounds, sharedFn, setSharedFn) {
   const rect = { x: Math.round(bounds.x), y: Math.round(bounds.y), w: Math.round(bounds.width), h: Math.round(bounds.height) };
   const was = sharedFn(OPEN_OVERLAYS_KEY)?.[id]?.rect;
   if (was && was.x === rect.x && was.y === rect.y && was.w === rect.w && was.h === rect.h) return;
-  enterOverlay(id, sharedFn, setSharedFn, { run: RUN, mod, rect });
+  enterOverlay(id, sharedFn, setSharedFn, { run: RUN, mod, rect, window: true });
 }

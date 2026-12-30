@@ -17,6 +17,7 @@
     "width",
     "scheme",
     "open-external",
-    "reveal-finder"
+    "reveal-finder",
+    "close"
   ]
 }

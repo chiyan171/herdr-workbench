@@ -490,3 +490,63 @@ test("FR13: whichever files are shown on the two sides, each side has one status
   }
   assert.ok(two > 50 && links > 50, `${two} with two sides, ${links} bars of links`);
 });
+
+const UNSAVED = "file-editor.unsaved";
+test("FR14: the editor says how many files are unsaved and how many of those are lost with the tab, never from a draw, and takes it back when they are saved or it closes", async () => {
+  space(null);
+  openWorkspaceFile({ path: "/w/a.js" });
+  const { props } = made();
+  let e = await start(props);
+  const says = async (want, why) => { draw(e, why); await settle(); assert.deepEqual(W.shared[UNSAVED]?.t2, want, why); };
+  await says(undefined, "nothing is unsaved");
+  shows(e, "/w/a.js", null).type("mine "); await settle();
+  await says({ count: 1, lost: 0 }, "a draft that comes back");
+  const same = W.shared[UNSAVED];
+  shows(e, "/w/a.js", null).type("more "); await settle();
+  await says({ count: 1, lost: 0 }, "as before");
+  assert.equal(W.shared[UNSAVED], same, "it is written only when it changes");
+  // The draft is really there in a new Files tab of this space, as the question says.
+  await e.close(); await settle();
+  assert.deepEqual(W.shared[UNSAVED], {}, "a closed tab says nothing");
+  e = await start(props);
+  assert.equal(shows(e, "/w/a.js", null).value(), `more mine ${TEXT}`);
+  await says({ count: 1, lost: 0 }, "it is unsaved again");
+  e.doc().unkept = true;
+  await says({ count: 1, lost: 1 }, "too much to keep");
+  e.doc().unkept = false;
+  e.command("save", cx); await settle();
+  await says(undefined, "saved");
+  await e.close();
+
+  // What a Herdr that crashed left behind is corrected, and nothing is said of the tabs of others.
+  space(null);
+  W.shared[UNSAVED] = { t2: { count: 4, lost: 0 }, t9: { count: 1, lost: 0 } };
+  e = await start({ workspace: "s1" });
+  await says(undefined, "a new editor with nothing unsaved");
+  assert.deepEqual(W.shared[UNSAVED], { t9: { count: 1, lost: 0 } });
+  await e.close();
+
+  // An editor with other props has a localStorage of its own: a new Files tab does not find its drafts.
+  for (const own of [{ open: { path: "/w/a.js", on: null }, workspace: "s1" }, { file: "/w/a.js" }]) {
+    space(null);
+    e = await start(own);
+    shows(e, "/w/a.js", null).type("mine "); await settle();
+    await says({ count: 1, lost: 1 }, JSON.stringify(own));
+    await e.close(); await settle();
+    e = await start({ workspace: "s1" });
+    assert.deepEqual(e.docs, [], `${JSON.stringify(own)}: it is lost indeed`);
+    await e.close();
+  }
+});
+
+test("FR15: Close in the editor closes the file it shows, and with no file open the tab, by way of the title bar", async () => {
+  space(null);
+  openWorkspaceFile({ path: "/w/a.js" });
+  const e = await start(made().props), closes = () => W.runs.filter(([name]) => /close/.test(name));
+  shows(e, "/w/a.js", null);
+  e.command("close", cx); await settle();
+  assert.deepEqual([e.docs.length, closes()], [0, []]);
+  e.command("close", cx); await settle();
+  assert.deepEqual(closes().map(([name]) => name), ["tabs-names.close-tab"]);
+  await e.close();
+});

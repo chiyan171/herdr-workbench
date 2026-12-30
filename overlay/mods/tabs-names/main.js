@@ -15,6 +15,8 @@ import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 import { scrollLane } from "./scroll-lane.js";
 import { openOverlayAfterWebViewHide, prewarmWebViewBackdrop } from "./overlay-gate.js";
+import { OPEN_OVERLAYS_KEY } from "./overlay-guard.js";
+import { activeOverlayIds, hasOpenDialog } from "./web-panel-guard.js";
 import * as dock from "./dock-core.js";
 
 
@@ -61,6 +63,9 @@ const CLOSE_WHY = {
   draft: "的输入框里还有没发送的内容，关闭后会丢失",
   unread: "的屏幕没能读到，无法确认输入框里有没有没发送的内容",
 };
+// The same in a list of tabs, a line for each.
+const CLOSE_WHY_SHORT = { busy: "Agent 正在执行任务或等你回复", draft: "输入框里有没发送的内容", unread: "Agent 的屏幕没能读到" };
+const CLOSE_NAMES = 6;
 
 // names: icon-only top-right workspace inspector slot width (28px button + 3px gap).
 const TOOL_ICON_WIDTH = 31;
@@ -86,6 +91,8 @@ export default class Tabs extends View {
     this.lastReturnTab = new Map();
     this.pendingTools = new Map();
     this._safeCloseQueue = [];
+    this._safeCloseKeys = new Set(); // what is asked for and not done yet (closeKey), so that it is not asked for twice
+    this._closeConfirm = null; // the overlay of the last question
     this._safeClosing = false;
     this._lastPlaceholderToastAt = 0;
     this._safeCloseDrainScheduled = false;
@@ -97,12 +104,11 @@ export default class Tabs extends View {
           const command = await nextCommand();
           try {
             if (command === "close-tab") {
-              const sp = spaces().find(p => p.active);
-              const tabId = (sp?.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? "";
-              if (tabId) this.enqueueSafeClose({ kind: "tab", tabId }, cx);
+              const target = hasOpenDialog(shared(OPEN_OVERLAYS_KEY)) ? null : tabTools.closeTarget(spaces(), panes(), focused());
+              if (target) this.enqueueSafeClose(target, cx);
             } else if (command === "close-pane") {
               const paneId = focused()?.pane ?? "";
-              if (paneId) this.enqueueSafeClose({ kind: "pane", paneId }, cx);
+              if (paneId && !hasOpenDialog(shared(OPEN_OVERLAYS_KEY))) this.enqueueSafeClose({ kind: "pane", paneId }, cx);
             } else if (command === "toggle-dock") {
               this.toggleRightDock(cx);
             } else if (command === "toggle-files") {
@@ -171,48 +177,93 @@ export default class Tabs extends View {
     const req = shared(tabTools.SAFE_CLOSE_KEY);
     if (!req || typeof req !== "object") return;
     setShared(tabTools.SAFE_CLOSE_KEY, null);
-    const items = Array.isArray(req.items) ? req.items : [req];
-    this.enqueueSafeClose(items, cx);
+    this.enqueueSafeClose(req, cx);
   }
 
-  enqueueSafeClose(reqOrList, cx) {
-    const list = Array.isArray(reqOrList) ? reqOrList : [reqOrList];
-    let added = 0;
-    for (const item of list) {
+  // One request to close: `{ items: [{ kind, tabId, paneId, force }], anchorTabId }`, or one such item by itself.
+  enqueueSafeClose(req, cx) {
+    const items = [];
+    for (const item of Array.isArray(req.items) ? req.items : [req]) {
       if (!item || typeof item !== "object") continue;
       const kind = item.kind === "pane" ? "pane" : "tab";
       const tabId = typeof item.tabId === "string" ? item.tabId : "";
       const paneId = typeof item.paneId === "string" ? item.paneId : "";
       if (kind === "pane" ? !paneId : !tabId) continue;
-      this._safeCloseQueue.push({ kind, tabId, paneId, force: item.force === true });
-      added++;
+      const it = { kind, tabId, paneId, force: item.force === true }, key = tabTools.closeKey(it);
+      if (this._safeCloseKeys.has(key)) continue;
+      this._safeCloseKeys.add(key);
+      items.push(it);
     }
-    if (added > 0 && !this._safeClosing) {
-      cx.spawn((cx2) => this.drainSafeCloseQueue(cx2));
-    }
+    if (!items.length) return;
+    this._safeCloseQueue.push({ items, anchorTabId: typeof req.anchorTabId === "string" ? req.anchorTabId : "" });
+    if (!this._safeClosing) cx.spawn((cx2) => this.drainSafeCloseQueue(cx2));
   }
 
-  // Whether a tab or pane may close now. False: an agent in it is busy or holds unsent text, and the person was asked.
-  async mayClose(dec, cx) {
-    const held = panes().filter((p) => p.terminal && (p.status || p.program?.agent)
-      && (dec.kind === "pane" ? p.pane === dec.paneId : p.tab === dec.tabId)
-      && !isConfirmedShell(terminals().find((t) => t.address === p.terminal)));
+  // For each of these why it must not close unasked, or null: an agent in it is busy or holds unsent text, or the editor in it has unsaved files.
+  protect(decs, cx) {
     const typed = { exec, home: home(), appHome: appHome(), platform: window()?.platform, findNodeBin, findToolBin };
-    const why = await Promise.all(held.map((p) => (p.status === "working" || p.status === "blocked"
-      ? "busy" : draftState(hc, p.terminal, (ms) => cx.sleep(ms), undefined, typed))));
-    const said = Object.keys(CLOSE_WHY).filter((k) => why.includes(k));
-    if (!said.length) return true;
-    const lead = held[why.indexOf(said[0])];
-    const tab = spaces().flatMap((s) => s.tabs ?? []).find((x) => x.id === dec.tabId) ?? { name: "" };
-    const name = shared("names.hidden") === true ? alias.label(label(tab, lead), lead.program?.name) : label(tab, lead);
-    openOverlayAfterWebViewHide({ mod: "spaces-sidebar", kind: "dialog", width: 440, height: 170 + 24 * said.length, props: { confirm: {
-      key: tabTools.SAFE_CLOSE_KEY, danger: true,
-      title: `关闭${dec.kind === "pane" ? "窗格" : "标签页"}「${name}」？`,
-      detail: `${said.map((k) => `${held.length > 1 ? `${why.filter((w) => w === k).length} 个 ` : ""}Agent ${CLOSE_WHY[k]}`).join("；")}。对话之后可从历史恢复。`,
-      button: "关闭",
-      request: { kind: dec.kind, tabId: dec.tabId, paneId: dec.paneId, force: true },
-    } } }, { cx, shared, setShared, openOverlay, uiZoom: Number(settings()?.zoom) || 1 });
-    return false;
+    return Promise.all(decs.map(async (dec) => {
+      const inIt = panes().filter((p) => (dec.kind === "pane" ? p.pane === dec.paneId : p.tab === dec.tabId));
+      const held = inIt.filter((p) => p.terminal && (p.status || p.program?.agent)
+        && !isConfirmedShell(terminals().find((t) => t.address === p.terminal)));
+      const why = await Promise.all(held.map((p) => (p.status === "working" || p.status === "blocked"
+        ? "busy" : draftState(hc, p.terminal, (ms) => cx.sleep(ms), undefined, typed))));
+      const said = Object.keys(CLOSE_WHY).filter((k) => why.includes(k));
+      // By the tab: a mod's pane that is not drawn may be missing in panes().
+      const files = dec.kind !== "pane" || inIt[0]?.mod === "file-editor" ? shared("file-editor.unsaved")?.[dec.tabId] : null;
+      return said.length || files?.count > 0 ? { held, why, said, lead: held[why.indexOf(said[0])] ?? inIt[0], lost: files?.lost ?? 0, kept: (files?.count ?? 0) - (files?.lost ?? 0) } : null;
+    }));
+  }
+
+  // Is our question still open? Known by its overlay, so that another one of the same mod does not count.
+  asking() {
+    return this._closeConfirm !== null && activeOverlayIds(shared(OPEN_OVERLAYS_KEY)).includes(String(this._closeConfirm));
+  }
+
+  async askClose({ decs, held, request, rest }, cx) {
+    const nameOf = ({ dec, why }) => {
+      const tab = spaces().flatMap((s) => s.tabs ?? []).find((x) => x.id === dec.tabId) ?? { name: "" }, name = label(tab, why.lead);
+      return shared("names.hidden") === true ? alias.label(name, why.lead?.program?.name) : name;
+    };
+    let confirm, height;
+    if (decs.length === 1) {
+      const [{ dec, why }] = held;
+      const files = [
+        why.kept && `${why.kept} 个文件有没保存的改动，草稿会保留，在这个 Space 重新打开 Files 时恢复`,
+        why.lost && `${why.lost} 个文件有没保存的改动，草稿无法恢复，关闭后会丢失`,
+      ].filter(Boolean);
+      confirm = {
+        title: `关闭${dec.kind === "pane" ? "窗格" : "标签页"}「${nameOf(held[0])}」？`,
+        detail: (why.said.length ? `${why.said.map((k) => `${why.held.length > 1 ? `${why.why.filter((w) => w === k).length} 个 ` : ""}Agent ${CLOSE_WHY[k]}`).join("；")}。对话之后可从历史恢复。` : "")
+          + files.map((x) => `${x}。`).join(""),
+        button: "关闭",
+      };
+      height = 170 + 24 * (why.said.length + files.length);
+    } else {
+      const what = decs.every((d) => d.kind === "pane") ? "窗格" : "标签页";
+      const lines = [
+        `其中 ${held.length} 个关闭后会中断任务或丢下没保存的内容：`,
+        ...held.slice(0, CLOSE_NAMES).map((x) => {
+          const name = nameOf(x), { said, kept, lost } = x.why;
+          return `「${[...name].length > 24 ? `${[...name].slice(0, 24).join("")}…` : name}」${[...said.map((k) => CLOSE_WHY_SHORT[k]), kept && `${kept} 个文件没保存，草稿会保留`, lost && `${lost} 个文件没保存，关闭后会丢失`].filter(Boolean).join("；")}`;
+        }),
+        held.length > CLOSE_NAMES && `还有 ${held.length - CLOSE_NAMES} 个`,
+        held.some((x) => x.why.said.length) && "Agent 的对话之后可从历史恢复。",
+        held.some((x) => x.why.kept) && "保留的草稿在这个 Space 重新打开 Files 时恢复。",
+      ].filter(Boolean);
+      confirm = {
+        title: `关闭 ${decs.length} 个${what}？`,
+        detail: lines.join("\n"),
+        button: "全部关闭",
+        ...(rest.items.length ? { altButton: `只关闭其余 ${rest.items.length} 个`, altRequest: rest } : {}),
+      };
+      height = 130 + 22 * lines.reduce((n, line) => n + Math.ceil(line.length / 30), 0); // 30 wide letters fit into a line
+    }
+    const show = openOverlay;
+    this._closeConfirm = null;
+    openOverlayAfterWebViewHide({ mod: "spaces-sidebar", kind: "dialog", width: 440, height, props: { confirm: { key: tabTools.SAFE_CLOSE_KEY, danger: true, request, ...confirm } } },
+      { cx, shared, setShared, openOverlay: (spec) => (this._closeConfirm = show(spec) ?? null), uiZoom: Number(settings()?.zoom) || 1 });
+    for (let i = 0; i < 20 && !this.asking(); i++) await cx.sleep(30); // until then a key would ask for the same again
   }
 
   async drainSafeCloseQueue(cx) {
@@ -226,7 +277,10 @@ export default class Tabs extends View {
         runAction: (cmd, args) => run(cmd, args),
         sleep: (ms) => cx.sleep(ms),
         decide: tabTools.decideSafeClose,
-        mayClose: (dec) => this.mayClose(dec, cx),
+        protect: (decs) => this.protect(decs, cx),
+        ask: (question) => this.askClose(question, cx),
+        asking: () => this.asking(),
+        onDone: (items) => { for (const item of items) this._safeCloseKeys.delete(tabTools.closeKey(item)); },
         onKeepPlaceholder: (dec) => {
           const now = Date.now();
           if (now - this._lastPlaceholderToastAt > 2500) {
@@ -241,33 +295,25 @@ export default class Tabs extends View {
             });
           }
         },
-        onBeforeReplace: (dec) => {
-          const curMap = shared("herdr.toolTabs");
-          let wasWideTool = false;
-          if (curMap && typeof curMap === "object") {
-            let changed = false;
-            const nextMap = {};
-            for (const [k, tid] of Object.entries(curMap)) {
-              if (tid === dec.tabId) { changed = true; wasWideTool = true; }
-              else nextMap[k] = tid;
-            }
-            if (changed) setShared("herdr.toolTabs", nextMap);
-          }
-          const spNow = spaces().find((s) => s.id === dec.spaceId);
-          if (!wasWideTool && spNow) {
-            wasWideTool = tabTools.isAnyToolTab(dec.tabId, spNow, tabTools.indexPanesByTab(panes()), shared("herdr.fileTabs"), curMap);
-          }
-          if (wasWideTool && findNode(layout(), "wide-files-panel")) {
-            run("layout.hide", { id: "wide-files-panel" });
-          }
-        },
+        onBeforeClose: (dec) => this.forgetTab(dec.tabId),
         onAfterReplace: () => {
           cx.notify();
         },
       });
     } finally {
       this._safeClosing = false;
+      if (this._safeCloseQueue.length > 0) cx.spawn((cx2) => this.drainSafeCloseQueue(cx2)); // came as the last one ended
     }
+  }
+
+  // A tab closes: no module is said to be in it any more, and the tree beside it goes with it, but not the one beside another tab.
+  forgetTab(tabId) {
+    const map = shared("herdr.toolTabs");
+    if (map && typeof map === "object" && Object.values(map).includes(tabId)) {
+      setShared("herdr.toolTabs", Object.fromEntries(Object.entries(map).filter(([, id]) => id !== tabId)));
+    }
+    const isShown = spaces().find((s) => s.active)?.tabs?.find((x) => x.active)?.id === tabId;
+    if (isShown && findNode(layout(), "wide-files-panel")) run("layout.hide", { id: "wide-files-panel" });
   }
 
   openToolTab(kind, command, cx) {
@@ -311,17 +357,7 @@ export default class Tabs extends View {
 
   closeWideTab(space, wideTabId, backTabId, cx) {
     if (!space || !wideTabId) return;
-    if (findNode(layout(), "wide-files-panel")) run("layout.hide", { id: "wide-files-panel" });
-    const curMap = shared("herdr.toolTabs");
-    if (curMap && typeof curMap === "object") {
-      let changed = false;
-      const nextMap = {};
-      for (const [k, tid] of Object.entries(curMap)) {
-        if (tid === wideTabId) changed = true;
-        else nextMap[k] = tid;
-      }
-      if (changed) setShared("herdr.toolTabs", nextMap);
-    }
+    this.forgetTab(wideTabId);
     if (backTabId && (space.tabs ?? []).length > 1) {
       run("tab.select", { id: backTabId });
       run("tab.close", { id: wideTabId });
@@ -896,6 +932,8 @@ export default class Tabs extends View {
     const landing = moving ? this.drag.gap : null;
     const marker = () => div().absolute().top(6).w(2).h(TAB_HEIGHT - 12).rounded(4).bg(t.accent);
     const item = (c, i) => {
+      // As high as menu-names draws it: its padding and one line, three rows, and one for each way to close other tabs there are.
+      const menuHeight = 12 + 9 + 32 * (3 + (shown.length > 1) + (i > 0) + (i < shown.length - 1));
       const tabPanes = panesByTab.get(c.id) ?? [];
       const lead = tabPanes.find(p => p.program?.agent) ?? tabPanes[0];
       const program = lead?.program;
@@ -920,7 +958,7 @@ export default class Tabs extends View {
         })
         // names: the drop lands at the gap drawn (release()), not on the tab released over.
         .on_mouse_up("left", (_e, cx) => this.release(c, shown, cx))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlayAfterWebViewHide({ mod: "menu-names", kind: "popup", width: 200, cutoutHeight: 208, props: { tab: "tab", target: { id: c.id, space: space.id } } }, { cx, shared, setShared, openOverlay, uiZoom: Number(settings()?.zoom) || 1 }); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlayAfterWebViewHide({ mod: "menu-names", kind: "popup", width: 200, cutoutHeight: menuHeight, props: { tab: "tab", target: { id: c.id, space: space.id } } }, { cx, shared, setShared, openOverlay, uiZoom: Number(settings()?.zoom) || 1 }); })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))

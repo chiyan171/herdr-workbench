@@ -278,6 +278,20 @@ export function isIdleShellPlaceholder(tab, tabPanes, terminalsList) {
   return true;
 }
 
+// panes() can leave out a mod's pane that is not drawn, such as one behind a zoom: the tab's own count and its zoom tell too.
+const isSplit = (tab, tabPanes) => Boolean(tab?.zoomed) || tab?.panes > 1 || tabPanes.length > 1;
+
+/** What Cmd+W closes: in a split tab the pane with the keyboard, else the tab. Null when nobody can tell which pane that is. */
+export function closeTarget(spacesList, panesList, focus) {
+  const tab = (spacesList ?? []).find((s) => s?.active)?.tabs?.find((t) => t?.active);
+  const tabId = tab?.id ?? focus?.tab ?? "";
+  if (!tabId) return null;
+  const tabPanes = (panesList ?? []).filter((p) => p?.tab === tabId);
+  if (!isSplit(tab, tabPanes)) return { kind: "tab", tabId };
+  const paneId = (focus?.tab === tabId && focus.pane) || tabPanes.find((p) => p.focused)?.pane;
+  return paneId ? { kind: "pane", paneId } : null;
+}
+
 export function decideSafeClose({
   kind = "tab",
   tabId = "",
@@ -300,13 +314,14 @@ export function decideSafeClose({
   const tab = spTabs.find((t) => t?.id === resolvedTabId) ?? null;
   if (!tab) return { action: "noop" };
   const tabPanes = pList.filter((p) => p?.tab === resolvedTabId);
-  if (mode === "pane" && tabPanes.length > 1) {
+  const split = isSplit(tab, tabPanes);
+  if (mode === "pane" && split) {
     return { action: "close-direct", kind: "pane", paneId: pane.pane, tabId: resolvedTabId, spaceId: space.id };
   }
   if (spTabs.length > 1) {
     return { action: "close-direct", kind: mode, paneId: mode === "pane" ? pane.pane : paneId, tabId: resolvedTabId, spaceId: space.id };
   }
-  if (isIdleShellPlaceholder(tab, tabPanes, tList)) {
+  if (!split && isIdleShellPlaceholder(tab, tabPanes, tList)) {
     return {
       action: "keep-placeholder",
       spaceId: space.id,
@@ -324,6 +339,24 @@ export function decideSafeClose({
   };
 }
 
+/** Names one thing to close. What was agreed to (`force`) is another thing than what was only asked for. */
+export const closeKey = ({ kind, tabId, paneId, force }) => `${force ? "!" : ""}${kind === "pane" ? `pane:${paneId}` : `tab:${tabId}`}`;
+
+// Which tab to show before several close, when the one shown is among them: the anchor, else the nearest that stays.
+function tabToShow(decs, anchorTabId, spacesList, panesList) {
+  const tabs = spacesList.find((s) => s?.active)?.tabs ?? [], at = tabs.findIndex((t) => t?.active);
+  const goes = (t) => {
+    const mine = decs.filter((d) => d?.tabId === t.id);
+    return mine.some((d) => d.kind !== "pane") || (mine.length > 0 && mine.length >= Math.max(t.panes ?? 0, panesList.filter((p) => p?.tab === t.id).length));
+  };
+  if (at < 0 || !goes(tabs[at])) return "";
+  const stay = tabs.map((t, i) => ({ id: t.id, far: Math.abs(i - at), before: i < at, goes: goes(t) })).filter((t) => !t.goes);
+  return (stay.find((t) => t.id === anchorTabId) ?? stay.sort((a, b) => a.far - b.far || a.before - b.before)[0])?.id ?? "";
+}
+
+// Closes what each request names: `{ items: [{ kind, tabId, paneId, force }], anchorTabId }`, or one such item by itself.
+// `protect(decs)` says for each why it must not close unasked, or null. With one of them `ask` puts one question about the
+// whole request, and nothing closes: the answer is a request of its own. `onDone` comes once a request is no longer under way.
 export async function processSafeCloseQueue(queue, {
   getSpaces,
   getPanes,
@@ -331,63 +364,101 @@ export async function processSafeCloseQueue(queue, {
   runAction,
   sleep,
   onKeepPlaceholder = null,
-  onBeforeReplace = null,
+  onBeforeClose = null,
   onAfterReplace = null,
-  mayClose = null,
+  onDone = null,
+  protect = null,
+  ask = null,
+  asking = null,
   decide = decideSafeClose,
   pollAttempts = 18,
   pollIntervalMs = 60,
-  settleMs = 30,
+  replaceAttempts = 80,
 } = {}) {
-  while (queue.length > 0) {
-    const item = queue.shift();
-    if (!item || typeof item !== "object") continue;
-    const dec = decide({
-      kind: item.kind,
-      tabId: item.tabId,
-      paneId: item.paneId,
-      spacesList: getSpaces?.() ?? [],
-      panesList: getPanes?.() ?? [],
-      terminalsList: getTerminals?.() ?? [],
-    });
-    if (!dec || dec.action === "noop") continue;
-    if (dec.action !== "keep-placeholder" && !item.force && mayClose) {
-      // Decided again afterwards: tabs can come and go while the screen is read.
-      if (await mayClose(dec)) queue.unshift({ ...item, force: true });
-      continue;
+  const spacesNow = () => getSpaces?.() ?? [], panesNow = () => getPanes?.() ?? [];
+  const look = ({ kind, tabId, paneId }) => decide({
+    kind, tabId, paneId, spacesList: spacesNow(), panesList: panesNow(), terminalsList: getTerminals?.() ?? [],
+  });
+  const until = async (done, attempts) => {
+    for (let i = 0; i < attempts && !done(); i++) await sleep(pollIntervalMs);
+    return done();
+  };
+  const tabNow = (id) => spacesNow().flatMap((s) => s?.tabs ?? []).find((t) => t?.id === id);
+
+  const close = async (dec) => {
+    const pane = dec.kind === "pane";
+    if (!pane || !isSplit(tabNow(dec.tabId), panesNow().filter((p) => p?.tab === dec.tabId))) onBeforeClose?.(dec);
+    runAction(pane ? "pane.close" : "tab.close", pane ? { pane: dec.paneId } : { id: dec.tabId });
+    await until(() => (pane ? !panesNow().some((p) => p?.pane === dec.paneId) : !tabNow(dec.tabId)), pollAttempts);
+  };
+
+  // True: put back into the queue, to wait until the question that is open is answered.
+  const serve = async (request, items) => {
+    const left = items.map((item) => ({ item, dec: look(item) })).filter((x) => x.dec && x.dec.action !== "noop");
+    const checked = left.filter((x) => !x.item.force && x.dec.action !== "keep-placeholder");
+    const why = protect && checked.length ? await protect(checked.map((x) => x.dec)) : [];
+    const held = checked.map((x, i) => ({ ...x, why: why[i] })).filter((x) => x.why);
+    const { anchorTabId } = request;
+    if (held.length > 0) {
+      if (asking?.()) {
+        queue.push({ items, anchorTabId, waits: true });
+        return true;
+      }
+      const told = new Set(held.map((x) => x.item));
+      await ask({
+        decs: left.map((x) => x.dec),
+        held,
+        // Only what the person is told about is agreed to: another one can get busy while the question is open.
+        request: { items: items.map((item) => (told.has(item) ? { ...item, force: true } : item)), anchorTabId },
+        rest: { items: left.map((x) => x.item).filter((item) => !told.has(item) && !item.force), anchorTabId },
+      });
+      return false;
     }
-    if (dec.action === "close-direct") {
-      runAction(
-        dec.kind === "pane" ? "pane.close" : "tab.close",
-        dec.kind === "pane" ? { pane: dec.paneId } : { id: dec.tabId },
-      );
-      if (settleMs > 0) await sleep(settleMs);
-      continue;
+    // Decided again from here on: tabs can come and go while the screens are read, and with each one that closes.
+    if (anchorTabId || items.length > 1) {
+      const show = tabToShow(left.map((x) => look(x.item)), anchorTabId, spacesNow(), panesNow());
+      if (show) runAction("tab.select", { id: show });
     }
-    if (dec.action === "keep-placeholder") {
-      onKeepPlaceholder?.(dec);
-      continue;
-    }
-    if (dec.action === "replace-and-close") {
-      onBeforeReplace?.(dec);
+    for (const x of left) {
+      const dec = look(x.item);
+      if (!dec || dec.action === "noop") continue;
+      if (dec.action === "keep-placeholder") {
+        onKeepPlaceholder?.(dec);
+        continue;
+      }
+      if (!x.item.force && !checked.includes(x)) continue; // it was the empty terminal that stays: nobody looked into it
+      if (dec.action !== "replace-and-close") {
+        await close(dec);
+        continue;
+      }
       runAction("tab.new", { space: dec.spaceId });
-      let replaced = false;
-      for (let i = 0; i < pollAttempts; i++) {
-        await sleep(pollIntervalMs);
-        const spNow = (getSpaces?.() ?? []).find((s) => s?.id === dec.spaceId);
-        if ((spNow?.tabs ?? []).some((t) => t?.id && t.id !== dec.tabId)) {
-          replaced = true;
-          break;
-        }
-      }
-      if (replaced) {
-        runAction(
-          dec.kind === "pane" ? "pane.close" : "tab.close",
-          dec.kind === "pane" ? { pane: dec.paneId } : { id: dec.tabId },
-        );
-        onAfterReplace?.(dec);
-        if (queue.length > 0 && settleMs > 0) await sleep(settleMs);
-      }
+      const made = () => spacesNow().find((s) => s?.id === dec.spaceId)?.tabs?.find((t) => t?.id && t.id !== dec.tabId);
+      if (!await until(made, replaceAttempts)) continue; // the space would go with its last tab
+      await close(dec);
+      onAfterReplace?.(dec);
+      // While its shell starts the new terminal does not count as an empty one, and a Cmd+W that waits here would replace it too.
+      await until(() => !made() || look({ kind: "tab", tabId: made().id }).action !== "replace-and-close", pollAttempts);
     }
+    return false;
+  };
+
+  let failure = null;
+  while (queue.length > 0) {
+    const request = queue.shift();
+    if (!request || typeof request !== "object") continue;
+    if (request.waits && asking?.()) {
+      queue.push(request);
+      if (queue.every((r) => r?.waits)) await sleep(pollIntervalMs);
+      continue;
+    }
+    const items = (Array.isArray(request.items) ? request.items : [request]).filter((x) => x && typeof x === "object");
+    let back = false;
+    try {
+      back = await serve(request, items);
+    } catch (e) {
+      failure ??= e; // the others still get their turn, not at some later close
+    }
+    if (!back) onDone?.(items);
   }
+  if (failure) throw failure;
 }

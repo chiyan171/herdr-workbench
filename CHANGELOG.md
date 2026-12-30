@@ -25,8 +25,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **网页宽度、深浅色与自动刷新**: A page can be shown at phone, tablet or desktop width, light or dark. A local page loads again when it is saved, keeps its scroll position, and leaves alone what you filled in.
 - **内置浏览器像普通浏览器一样可用**: Sign-in windows, downloads into the Downloads folder (never over a file of the same name), page dialogs, file choosers, password logins and `Cmd+F` work. A page cannot open window after window or download unasked, and never gets the camera or the microphone.
 - **编辑器里选中几行发给 Agent**: Right-click a selection for `发给 Agent`. The path, the lines and the machine go along, and unsaved text is marked as such.
+- **标签右键批量关闭**: `Close others`, `Close to the left` and `Close to the right`. Tabs with a busy agent, unsent text or unsaved files are asked about once, together: close all, only the rest, or none.
 
 ### Changed
+- **`Cmd+W` 先关分屏**: In a split tab it closes the focused pane, and the tab once one pane is left. It also works with the keyboard in a web page. On Windows `Ctrl+Shift+W` and `Ctrl+Shift+X` now ask before work is lost; keys you changed yourself stay.
 - **定时任务如实记录结果**: Each run says whether it succeeded, failed, ran out of time, waits for you, was refused a permission or was cut off, keeps its whole output, and notifies you of trouble. New tasks no longer skip permissions, and the form sets the time limit and what happens when runs overlap.
 - **Ask agent 只发给正在运行的 Agent**: You write a question and choose the agent, and are told when there is none. It no longer uses the clipboard and never pastes into a plain terminal.
 - **用量统计更快**: It reads only what was added to the transcripts: 0.1 s instead of 2.6 s for 1.3 GB.

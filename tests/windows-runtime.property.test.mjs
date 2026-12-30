@@ -131,6 +131,19 @@ test("WR3: Windows keybinding adaptation strips legacy cmd-* overlay bindings an
   assert.equal(merged.global["cmd-shift-g"], undefined, "legacy macOS cmd-shift-g overlay binding must be cleaned on Windows upgrade");
   assert.equal(merged.global["ctrl-o"], "mod.open:go-to-file");
   assert.equal(merged.global["ctrl-k"], "my.user.custom", "custom user bindings must be preserved");
+
+  // Closing a tab or a pane goes through the safe queue: on a new install and over Herdr's own keys, not over a person's.
+  const ours = { "ctrl-shift-w": "tabs-names.close-tab", "ctrl-shift-x": "tabs-names.close-pane" };
+  const closing = (global, platform = "win32") => { const out = mergeKeys({ global }, overlayKeys, { platform }).global; return { "ctrl-shift-w": out["ctrl-shift-w"], "ctrl-shift-x": out["ctrl-shift-x"] }; };
+  assert.deepEqual(closing({}), ours);
+  assert.deepEqual(closing({ "ctrl-shift-w": "tab.close", "ctrl-shift-x": "pane.close" }), ours);
+  assert.deepEqual(closing(ours), ours);
+  const own = { "ctrl-shift-w": "pane.close", "ctrl-shift-x": "my.user.custom" };
+  assert.deepEqual(closing(own), own);
+  assert.equal(Object.hasOwn(winKeys.global, "ctrl-w"), false, "a terminal keeps ctrl-w");
+  // A Mac gets what it got before: nothing on these keys, and what is there stays.
+  assert.deepEqual(closing({}, "darwin"), { "ctrl-shift-w": undefined, "ctrl-shift-x": undefined });
+  assert.deepEqual(closing({ "ctrl-shift-w": "tab.close", "ctrl-shift-x": "pane.close" }, "darwin"), { "ctrl-shift-w": "tab.close", "ctrl-shift-x": "pane.close" });
 });
 
 test("WR4: platform-runtime.js SSOT handles Windows paths, IPv6 daemonBaseUrl, psQuote, and runtime-env.json", async () => {

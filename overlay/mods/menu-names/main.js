@@ -59,6 +59,12 @@ async function checkout(folder, on) {
   return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
 }
 
+// The tabs that each of the rows for several tabs closes, as they are now.
+function otherTabs(tg) {
+  const ids = (spaces().find((s) => s.id === tg.space)?.tabs ?? []).map((c) => c.id), at = ids.indexOf(tg.id);
+  return at < 0 ? {} : { others: ids.filter((id) => id !== tg.id), left: ids.slice(0, at), right: ids.slice(at + 1) };
+}
+
 function items(p, git) {
   p = p ?? {};
   const tg = p.target ?? {};
@@ -95,12 +101,17 @@ function items(p, git) {
         ...(inTab ? [["Close pane", "tabs-names.close-pane", { pane: tg.pane }]] : []),
       ];
     }
-    case "tab":
+    case "tab": {
+      const { others, left, right } = otherTabs(tg);
       return [
         ["Rename", "tab.rename", { id: tg.id }],
         ["New tab", "tab.new", { space: tg.space }],
         ["Close", "tabs-names.close-tab", { id: tg.id }],
+        ...(others?.length ? [["Close others", "tabs-names.close-tabs", { which: "others" }]] : []),
+        ...(left?.length ? [["Close to the left", "tabs-names.close-tabs", { which: "left" }]] : []),
+        ...(right?.length ? [["Close to the right", "tabs-names.close-tabs", { which: "right" }]] : []),
       ];
+    }
     case "space":
       return [
         ["Rename", "space.rename", { id: tg.id }],
@@ -121,7 +132,7 @@ function items(p, git) {
 }
 
 function isCloseCommand(command) {
-  return command.endsWith(".close") || command === "tabs-names.close-tab" || command === "tabs-names.close-pane";
+  return command.endsWith(".close") || ["tabs-names.close-tab", "tabs-names.close-tabs", "tabs-names.close-pane"].includes(command);
 }
 
 function menuIcon(command, args) {
@@ -235,9 +246,9 @@ export default class Menu extends View {
   }
 
   choose(i, cx) {
-    const it = items(props(), this.git)[i];
+    const p = props(), it = (this.rows ?? items(p, this.git))[i]; // the row that was clicked, also when a tab came or went since it was drawn
     if (!it) return;
-    closeOverlay(props()?.overlay);
+    closeOverlay(p?.overlay);
     if (it[1] === "terminal.copy") {
       if (this.selectedText) {
         cx.write_to_clipboard(this.selectedText);
@@ -260,6 +271,9 @@ export default class Menu extends View {
       }
     } else if (it[1] === "tabs-names.close-tab") {
       setShared("tabs-names.safeClose", { kind: "tab", tabId: it[2]?.id, at: Date.now() });
+    } else if (it[1] === "tabs-names.close-tabs") {
+      const tabs = otherTabs(p.target)[it[2].which] ?? [];
+      if (tabs.length) setShared("tabs-names.safeClose", { items: tabs.map((tabId) => ({ kind: "tab", tabId })), anchorTabId: p.target.id, at: Date.now() });
     } else if (it[1] === "tabs-names.close-pane") {
       setShared("tabs-names.safeClose", { kind: "pane", paneId: it[2]?.pane, at: Date.now() });
     } else if (it[1] === "worktree" && it[2].action === "remove") {
@@ -272,7 +286,7 @@ export default class Menu extends View {
 
   render(cx) {
     const t = theme();
-    const list = items(props(), this.git);
+    const list = this.rows = items(props(), this.git);
     return v_flex()
       .id("menu")
       .track_focus(this.handle)
@@ -306,7 +320,7 @@ export default class Menu extends View {
       .children(
         list.map((it, i) =>
           v_flex()
-            .when(i > 0 && (isCloseCommand(it[1]) || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme") || list[i - 1][1] === "terminal.copy"), el => el.child(div().mx(8).my(4).h(1).bg(t.border)))
+            .when(i > 0 && ((isCloseCommand(it[1]) && !isCloseCommand(list[i - 1][1])) || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme") || list[i - 1][1] === "terminal.copy"), el => el.child(div().mx(8).my(4).h(1).bg(t.border)))
             .child(h_flex()
             .id(`mi-${i}`)
             .h(32)

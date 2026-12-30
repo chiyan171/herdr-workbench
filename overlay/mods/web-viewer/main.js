@@ -20,7 +20,7 @@ import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinde
 import { OPEN_OVERLAYS_KEY } from "./overlay-guard.js";
 import {
   OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, OVERLAY_PREWARM_KEY, WEB_PANEL_LIVE_KEY, ackOverlayPrep, clearWebPanelLive,
-  cutoutsSignature, hasActiveOverlay, isOverlayPrepPending, modsBeside, prepAckIdForHost, prewarmReqIdForHost,
+  cutoutsSignature, hasActiveOverlay, hasOpenDialog, isOverlayPrepPending, modsBeside, prepAckIdForHost, prewarmReqIdForHost,
   resolveOverlayPlan, setWebPanelLive,
 } from "./web-panel-guard.js";
 import {
@@ -30,7 +30,7 @@ import {
 } from "./backdrop-core.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 18;
+const HOST_VERSION = 20;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -277,9 +277,17 @@ export default class WebViewer extends View {
           else if (cmd === "width" || cmd === "scheme") this.sendAction(cmd, cx);
           else if (cmd === "open-external") this.openExternal(cx);
           else if (cmd === "reveal-finder") this.revealInFinder(cx);
+          else if (cmd === "close") this.closeOwnPane();
         } catch {}
       }
     });
+  }
+
+  // Cmd+W in the page, from its host. Every copy on the screen hears it, and only the one whose page the host shows closes. Not
+  // the pane with the keyboard: a click into a page does not move that.
+  closeOwnPane() {
+    if (!this.paneId || shared(WEB_PANEL_LIVE_KEY)?.tabId !== this.tabId || hasOpenDialog(shared(OPEN_OVERLAYS_KEY))) return;
+    setShared("tabs-names.safeClose", { kind: "pane", paneId: this.paneId, at: Date.now() });
   }
 
   releaseClaimedPane() {

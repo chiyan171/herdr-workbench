@@ -21,6 +21,8 @@
 //   file-editor.moved  { from, to, on, at }     a file or a folder was renamed or moved
 // And it says which file it shows, for the panel to mark it in the tree:
 //   file-editor.shown  { [tab]: { path, on } }  no entry: the tab's editor shows no file
+// And how many of its files are unsaved, for who closes the tab (tabs-names):
+//   file-editor.unsaved  { [tab]: { count, lost } }  lost: whose text does not come back in a new Files tab of this space
 //
 // Only whole files are edited: one cut short for its size is shown read-only. A file on another
 // machine is saved through a shell script there (remote.js). Nothing is saved until asked
@@ -105,7 +107,7 @@ const dvBytes = (n) => (n == null ? "" : n < 1024 ? `${n} B` : n < 1048576 ? `${
 const MOD = "file-editor";
 // The pane's name while it shows no file.
 const TITLE = "Files";
-const OPEN = "file-editor.open", MOVED = "file-editor.moved", SHOWN = "file-editor.shown";
+const OPEN = "file-editor.open", MOVED = "file-editor.moved", SHOWN = "file-editor.shown", UNSAVED = "file-editor.unsaved";
 const OPEN_QUEUE = "herdr.fileOpenQueue";
 const WIDE_TREE_KEY = "file-editor.wideTree";
 const TAB_ACTION = "file-editor.tab-action";
@@ -251,6 +253,7 @@ export default class FileEditor extends View {
     const initProps = props() ?? {};
     this.tab = initProps.tab ?? null;
     this.initWorkspace = typeof initProps.workspace === "string" && initProps.workspace ? initProps.workspace : null;
+    this.isFilesTab = Object.keys(initProps).join() === "workspace"; // as every new one: they find the same localStorage
     const activeSp = spaces().find(s => s.active) || null;
     this.spaceId = this.initWorkspace ?? (focused()?.space ?? activeSp?.id ?? null);
     this.workspaceMode = true;
@@ -356,6 +359,7 @@ export default class FileEditor extends View {
     if (this.tab) {
       if (liveFileEditorTabs.get(this.tab) === this.editor) liveFileEditorTabs.delete(this.tab);
       this.say(null);
+      this.sayUnsaved(null);
       const tMap = shared("herdr.toolTabs");
       if (tMap && this.spaceId && tMap[`${this.spaceId}\neditor`] === this.tab) {
         const next = { ...tMap };
@@ -2977,6 +2981,7 @@ export default class FileEditor extends View {
   // A key command (keys.json), or a button here.
   command(name, cx) {
     const side = this.cur, d = this.doc(), f = side.find;
+    if (name === "close" && !d) return void run("tabs-names.close-tab");
     if (name === "focus") return this.focus();
     if (name === "split-right" || name === "split-down") return d ? this.tabAction(name, d, cx) : undefined;
     if (name === "preview-aside") return this.previewAside(d, cx);
@@ -3194,6 +3199,7 @@ export default class FileEditor extends View {
   // Leaves the file shown in shared state, where the Files panel reads it. Only when it is
   // another one than the last told: setting shared state draws every mod again, this one too.
   tell(cx) {
+    this.tellUnsaved(cx);
     const now = this.doc()?.id ?? "";
     if (!this.tab || now === this.told) return;
     this.told = now;
@@ -3218,6 +3224,29 @@ export default class FileEditor extends View {
     const all = { ...shared(SHOWN) };
     if (d) all[this.tab] = { path: d.path, on: d.on }; else delete all[this.tab];
     setShared(SHOWN, all);
+  }
+
+  unsavedFiles() {
+    const all = this.docs.filter(d => d.dirty || d.csvEdit?.changed);
+    const comesBack = this.isFilesTab && this.initWorkspace === this.spaceId;
+    return all.length ? { count: all.length, lost: comesBack ? all.filter(d => d.unkept).length : all.length } : null;
+  }
+
+  // Held against what is told, not against the last told: that also corrects what a Herdr that crashed left there.
+  tellUnsaved(cx) {
+    const now = this.unsavedFiles(), told = shared(UNSAVED)?.[this.tab];
+    if (!this.tab || this.tellingUnsaved || (now?.count === told?.count && now?.lost === told?.lost)) return;
+    this.tellingUnsaved = true;
+    cx.spawn(async cx => {
+      await step(cx);
+      this.tellingUnsaved = false;
+      if (!this.disposed) this.sayUnsaved(this.unsavedFiles());
+    });
+  }
+
+  sayUnsaved(now) {
+    const { [this.tab]: was, ...others } = shared(UNSAVED) ?? {};
+    if (was || now) setShared(UNSAVED, now ? { ...others, [this.tab]: now } : others);
   }
 
   scrollActiveTabIntoView(side = this.cur) {
