@@ -530,8 +530,7 @@ async function runSqliteWrite(dbPath, sql, params) {
   try {
     db = new sqlite.DatabaseSync(dbPath);
     db.exec("PRAGMA busy_timeout = 3000;");
-    db.prepare(sql).run(...params);
-    return true;
+    return db.prepare(sql).run(...params).changes > 0;
   } catch {
     return false;
   } finally {
@@ -592,31 +591,6 @@ export function appendCodexSessionIndex(homeDir, id, nextTitle) {
   }
 }
 
-async function updateAgyLiveApi(id, nextTitle) {
-  const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
-  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!addr || !csrf || !id) return false;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 1500);
-  try {
-    const res = await fetch(`http://${addr}/product.v1.ConversationService/UpdateConversation`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": csrf,
-      },
-      body: JSON.stringify({ conversationId: id, annotations: { title: String(nextTitle ?? "") } }),
-      signal: ctrl.signal,
-    });
-    return res.ok;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 // pid -> when it started. Windows does not say when, so there the program's name has to do.
 function runningProcesses() {
   if (process.platform === "win32") {
@@ -627,12 +601,26 @@ function runningProcesses() {
   return new Map([...out.matchAll(/^\s*(\d+)\s+(.+?)\s*$/gm)].map((m) => [Number(m[1]), Date.parse(`${m[2]} UTC`)]));
 }
 
-// Session id -> pid of every Claude running on this computer, in whichever window or terminal: Claude keeps a note per process.
-// A note a crash left behind does not count: its pid is gone, or belongs to a process that started after the note was last written.
-// shortcut: only Claude leaves such notes; other agents are seen only in this window's terminals, until they do too.
-export function runningClaude(homeDir = os.homedir()) {
+// Antigravity holds the lock of the conversation it is in open. A process with more than one says nothing for sure.
+// shortcut: found with lsof, so not on Windows; there an agy started bare is matched by title and time only.
+function runningAgy(homeDir) {
+  let dir = "", out = "";
+  try { dir = fs.realpathSync(path.join(homeDir, ".gemini/antigravity-cli/presence")) + path.sep; } catch { return []; }
+  try {
+    out = execFileSync("lsof", ["-nP", "-c", "agy", "-a", "-Fpn"], { encoding: "utf8", timeout: 8000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, PATH: `${process.env.PATH ?? ""}:/usr/sbin:/usr/bin` } });
+  } catch (e) { out = String(e?.stdout ?? ""); }
+  return out.split(/^p/m).flatMap((one) => {
+    const ids = new Set(one.split("\n").filter((l) => l.startsWith(`n${dir}`) && l.endsWith(".lock")).map((l) => l.slice(dir.length + 1, -5)));
+    return ids.size === 1 ? [[`antigravity:${[...ids][0]}`, parseInt(one, 10)]] : [];
+  });
+}
+
+// "agent:session id" -> pid of every Claude and Antigravity running on this computer, in whichever window or terminal: Claude keeps
+// a note per process. A note a crash left behind does not count: its pid is gone, or belongs to a process that started after the note was last written.
+// shortcut: other agents leave no such trace; they are seen only in this window's terminals, until they do too.
+export function runningAgents(homeDir = os.homedir()) {
   const dir = path.join(homeDir, ".claude/sessions");
-  const running = new Map();
+  const running = new Map(runningAgy(homeDir));
   let names = [], started = null;
   try { names = fs.readdirSync(dir).filter((n) => /^\d+\.json$/.test(n)); } catch {}
   for (const name of names) {
@@ -640,7 +628,7 @@ export function runningClaude(homeDir = os.homedir()) {
       const file = path.join(dir, name);
       const { pid, sessionId } = JSON.parse(fs.readFileSync(file, "utf8"));
       started ??= runningProcesses();
-      if (sessionId && started.get(pid) <= fs.statSync(file).mtimeMs + 10000) running.set(String(sessionId), pid);
+      if (sessionId && started.get(pid) <= fs.statSync(file).mtimeMs + 10000) running.set(`claude:${sessionId}`, pid);
     } catch {}
   }
   return running;
@@ -737,7 +725,7 @@ function changeRecords(ov, { overridesPath, action, payload, items, homeDir, run
 
   const trashBatchDir = path.join(trashBase, String(now));
   const native = [];
-  const done = { affected: 0, movedTrashFiles: [], failed: [], nativeSynced: false, nativeLiveApi: false };
+  const done = { affected: 0, movedTrashFiles: [], failed: [], nativeSynced: false };
   const sync = (...args) => native.push(async () => { if (await runSqliteWrite(...args) && action === "rename") done.nativeSynced = true; });
 
   for (const item of items) {
@@ -766,7 +754,6 @@ function changeRecords(ov, { overridesPath, action, payload, items, homeDir, run
       } else if (agent === "antigravity") {
         if (updateAgyAnnotationTitle(homeDir, id, nextTitle)) done.nativeSynced = true;
         sync(path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db"), "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", [nextTitle, id]);
-        native.push(async () => { if (await updateAgyLiveApi(id, nextTitle)) done.nativeSynced = done.nativeLiveApi = true; });
       } else if (agent === "opencode") {
         sync(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET title = ? WHERE id = ?", [nextTitle, id]);
       }
@@ -791,7 +778,7 @@ function changeRecords(ov, { overridesPath, action, payload, items, homeDir, run
     } else if (action === "delete") {
       // Deleted twice, for example from two windows: the first one noted what restore needs.
       if (ov.deleted[key]) continue;
-      if (agent === "claude" && running.has(id)) { done.failed.push({ agent, id }); continue; }
+      if (running.has(key)) { done.failed.push({ agent, id }); continue; }
       const file = agent === "claude" ? findClaudeJsonl(homeDir, id) : null;
       ov.deletedMeta[key] = {
         archived: ov.archived[key] ?? (item.archived ? now : null),
@@ -861,8 +848,8 @@ export async function applySessionOp({
   if (action === "reconnect") {
     return reconnectLiveTerminal({ ...payload, homeDir });
   }
-  const running = action === "running" || action === "delete" ? runningClaude(homeDir) : null;
-  if (action === "running") return { ok: true, action, running: [...running].map(([id, pid]) => ({ agent: "claude", id, pid })) };
+  const running = action === "running" || action === "delete" ? runningAgents(homeDir) : null;
+  if (action === "running") return { ok: true, action, running: [...running].map(([key, pid]) => ({ agent: key.split(":", 1)[0], id: key.slice(key.indexOf(":") + 1), pid })) };
 
   const items = Array.isArray(payload.items) ? payload.items : [];
   const now = Date.now();

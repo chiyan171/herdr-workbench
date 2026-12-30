@@ -776,9 +776,30 @@ def list_trashed(rows, ov, trash_base, home_dir):
     return list(out.values())
 
 
-def running_claude(home_dir):
-    """Session id -> pid of every Claude running on this machine. See runningClaude in session-ops.mjs."""
+def running_agy(home_dir):
+    """See runningAgy in session-ops.mjs."""
+    root = os.path.realpath(os.path.join(home_dir, ".gemini", "antigravity-cli", "presence")) + os.sep
+    if not os.path.isdir(root):
+        return {}
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", "-c", "agy", "-a", "-Fpn"], env=dict(os.environ, PATH=os.environ.get("PATH", "") + ":/usr/sbin:/usr/bin"),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8,
+        ).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return {}
     running = {}
+    for one in re.split(r"^p", out, flags=re.M)[1:]:
+        lines = one.split("\n")
+        ids = {l[len(root) + 1:-5] for l in lines if l.startswith("n" + root) and l.endswith(".lock")}
+        if len(ids) == 1:
+            running["antigravity:" + ids.pop()] = int(lines[0])
+    return running
+
+
+def running_agents(home_dir):
+    """"agent:session id" -> pid of every agent running on this machine. See runningAgents in session-ops.mjs."""
+    running = running_agy(home_dir)
     started = None
     for fp in glob.glob(os.path.join(home_dir, ".claude", "sessions", "*.json")):
         try:
@@ -794,7 +815,7 @@ def running_claude(home_dir):
                     pid, at = line.strip().split(None, 1)
                     started[int(pid)] = calendar.timegm(time.strptime(at.strip(), "%a %b %d %H:%M:%S %Y"))
             if note.get("sessionId") and started[note["pid"]] <= os.path.getmtime(fp) + 10:
-                running[str(note["sessionId"])] = note["pid"]
+                running["claude:" + str(note["sessionId"])] = note["pid"]
         except Exception:
             pass
     return running
@@ -822,10 +843,11 @@ def cmd_index(machine, limit):
     sessions = apply_overrides(list(by_key.values()), ov)
     sessions.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
     sessions = sessions[:limit]
-    running = running_claude(home_dir)
+    running = running_agents(home_dir)
     for s in sessions:
-        if s["agent"] == "claude" and s["id"] in running:
-            s["running_pid"] = running[s["id"]]
+        pid = running.get("%s:%s" % (s["agent"], s["id"]))
+        if pid:
+            s["running_pid"] = pid
     print(json.dumps({
         "v": 2,
         "ts": int(time.time() * 1000),
@@ -1023,9 +1045,9 @@ def run_sqlite_write(db_path, sql, params):
     try:
         conn = sqlite3.connect(db_path, timeout=3.0)
         conn.execute("PRAGMA busy_timeout = 3000;")
-        conn.execute(sql, params)
+        changed = conn.execute(sql, params).rowcount > 0
         conn.commit()
-        return True
+        return changed
     except Exception:
         return False
     finally:
@@ -1270,7 +1292,7 @@ def change_records(ov, ov_path, home_dir, action, payload, running):
     moved = []
     failed = []
     native = []
-    done = {"affected": 0, "movedTrashFiles": moved, "failed": failed, "nativeSynced": False, "nativeLiveApi": False}
+    done = {"affected": 0, "movedTrashFiles": moved, "failed": failed, "nativeSynced": False}
 
     def sync(*args):
         def write():
@@ -1336,7 +1358,7 @@ def change_records(ov, ov_path, home_dir, action, payload, running):
             # Deleted twice, for example from two windows: the first one noted what restore needs.
             if ov["deleted"].get(key):
                 continue
-            if ag == "claude" and sid in running:
+            if key in running:
                 failed.append({"agent": ag, "id": sid})
                 continue
             matches = glob.glob(os.path.join(home_dir, ".claude", "projects", "*", sid + ".jsonl")) if ag == "claude" else []
@@ -1396,9 +1418,9 @@ def change_records(ov, ov_path, home_dir, action, payload, running):
 
 def cmd_op(action, json_str):
     home_dir = get_home()
-    running = running_claude(home_dir) if action in ("running", "delete") else {}
+    running = running_agents(home_dir) if action in ("running", "delete") else {}
     if action == "running":
-        print(json.dumps({"ok": True, "action": action, "running": [{"agent": "claude", "id": k, "pid": v} for k, v in running.items()]}))
+        print(json.dumps({"ok": True, "action": action, "running": [dict(zip(("agent", "id"), k.split(":", 1)), pid=v) for k, v in running.items()]}))
         return
     payload = json.loads(json_str or "{}")
     ov_path = get_overrides_path(home_dir)

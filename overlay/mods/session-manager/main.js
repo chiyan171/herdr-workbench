@@ -36,6 +36,8 @@ const DETAIL_CACHE_KEY = "__herdrSessionDetailCache";
 const DETAIL_CACHE_MAX = 256;
 const SUSPEND_DEADLINE_MS = 90000;
 const SWR_COOLDOWN_MS = 15000;
+// Agents with a title of their own that session-ops.mjs can write.
+const KEEPS_TITLE = new Set(["claude", "codex", "antigravity", "opencode"]);
 const ROW_H = 52;
 const PROJ_ROW_H = 28;
 const TRASH_BTN_W = 44;
@@ -1179,8 +1181,7 @@ export default class SessionManager extends View {
       }
       if (!groups.size) groups.set("", []);
 
-      const failed = [], running = [];
-      let anyLiveApi = false;
+      const failed = [], running = [], failTitle = action === "rename" ? "标题没有改成，已恢复原样" : "操作失败";
       let anyNative = false;
       let totalAffected = 0;
 
@@ -1190,7 +1191,7 @@ export default class SessionManager extends View {
         if (!m) {
           const node = await findNode();
           if (!node) {
-            notify({ title: "操作失败", body: "未找到 Node.js 运行时。", level: "error" });
+            notify({ title: failTitle, body: "未找到 Node.js 运行时。", level: "error" });
             return { ok: false, res: null };
           }
           const script = `${appHome()}/mods/session-manager/session-ops.mjs`;
@@ -1201,22 +1202,21 @@ export default class SessionManager extends View {
           r = await runRemotePython(exec, m, pyText, ["op", action, JSON.stringify(subPayload)], { timeout: 20000 })
             .catch((e) => ({ code: 1, stderr: String(e) }));
         }
-        if (r.code !== 0) {
-          notify({ title: "操作失败", body: (r.stderr || "").trim().split("\n").pop() || `session-ops exit ${r.code}`, level: "error" });
+        let parsed = null;
+        try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
+        if (r.code !== 0 || (!parsed && action !== "running")) {
+          notify({ title: failTitle, body: (r.stderr || "").trim().split("\n").pop() || (r.code ? `session-ops exit ${r.code}` : "没有收到写入结果"), level: "error" });
           // A long reason is cut off there. The refreshed list has it in full when the records are damaged.
           this.recheckRunning(m, cx);
           return { ok: false, res: null };
         }
-        let parsed = null;
-        try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
         for (const f of parsed?.failed ?? []) failed.push(sessionItemKey({ ...f, machine: m }));
         for (const r of parsed?.running ?? []) running.push({ ...r, machine: m });
-        if (parsed?.nativeLiveApi) anyLiveApi = true;
         if (parsed?.nativeSynced) anyNative = true;
         totalAffected += Number(parsed?.affected) || 0;
       }
 
-      const finalParsed = { ok: true, action, affected: totalAffected, failed, running, nativeSynced: anyNative, nativeLiveApi: anyLiveApi };
+      const finalParsed = { ok: true, action, affected: totalAffected, failed, running, nativeSynced: anyNative };
       onLocalUpdate?.(finalParsed);
       if (!silent) {
         cacheState.sessions = this.sessions;
@@ -1547,102 +1547,94 @@ export default class SessionManager extends View {
     }
   }
 
-  reconnectLiveSession(s, cx, { fromRename = false, title = "" } = {}) {
-    if (!s) return;
+  // What the last renames and restarts came to, for when somebody asks later: no title, id, folder or machine name.
+  noteRename(s, result, restart = "") {
+    const file = `${appHome()}/data/session-manager/recent-renames.json`;
+    const entry = { at: new Date().toISOString(), agent: s.agent || "", remote: Boolean(normalizeMachine(s.machine)), result, restart };
+    cacheState.renameLog = Promise.resolve(cacheState.renameLog).then(async () => {
+      let log = [];
+      try { log = JSON.parse(await readFile(file, "utf8")); } catch {}
+      await writeJsonFile(file, [...(Array.isArray(log) ? log : []), entry].slice(-50), true);
+    }).catch((e) => console.error(`recent-renames.json: ${e?.message ?? e}`));
+  }
+
+  /** Restarts the agent of `s` in its tab, says what came of it, and resolves to "ok" or the code of what stood in the way. */
+  async reconnectLiveSession(s, cx, { fromRename = false, title = "" } = {}) {
+    if (!s) return "no-session";
     const itemKey = sessionItemKey(s);
-    if (this.reconnectingKeys.has(itemKey)) return;
+    const stop = (code, body, head = "没有重启") => {
+      notify({ title: fromRename ? `标题已改并保存，会话${head}` : `会话${head}`, body, level: "warning", timeout: 4500 });
+      if (!fromRename) this.noteRename(s, "reconnect", code);
+      return code;
+    };
+    if (this.reconnectingKeys.has(itemKey)) return fromRename ? stop("already-restarting", "它正在重启中，请稍候。") : "already-restarting";
     const m = normalizeMachine(s.machine);
     const lk = liveSessionKey(m, s.id);
-    let term = this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null);
-    if (!term) {
-      this.rebuildPrepared({ broadcast: false });
-      term = this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null);
-    }
-    if (!term) {
-      notify({ title: "会话管理", body: "未找到该会话的运行中终端。", level: "warning", timeout: 2600 });
-      return;
-    }
-    if (isTerminalBusy(term)) {
-      notify({ title: "会话管理", body: "该会话正在执行任务，为防打断已跳过重连，请等空闲后再试。", level: "warning", timeout: 3200 });
-      return;
-    }
+    const liveTerm = () => this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null);
+    if (!liveTerm()) this.rebuildPrepared({ broadcast: false });
+    const term = liveTerm();
+    if (!term) return stop("no-terminal", "未找到该会话的运行中终端。");
+    if (isTerminalBusy(term)) return stop("busy", "它正在执行任务，重启会打断它。空闲后可在详情页点「↻ 重连刷新标题」。");
     const parsedResume = !s._liveOnly && Array.isArray(s.resume_command) ? parseResumeFromArgv(s.resume_command) : null;
     const exactId = String(parsedResume?.sessionId || s.id || "").trim();
     if (s._liveOnly || !exactId || !Array.isArray(s.resume_command) || !s.resume_command.length) {
-      notify({ title: "会话管理", body: "该会话尚未生成可恢复命令，请先发送一条消息后再试。", level: "warning", timeout: 2800 });
-      return;
+      return stop("no-resume-command", "该会话尚未生成可恢复命令，请先发送一条消息后再试。");
     }
     const address = String(term.address ?? term.id ?? "");
+    const token = `ren-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const timings = { verifyPollMs: 150, settleVerifyMs: 350 };
     this.reconnectingKeys.add(itemKey);
     cx.notify();
-
-    cx.spawn(async (cx) => {
-      const token = `ren-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-      const timings = { verifyPollMs: 150, settleVerifyMs: 350 };
-      const finish = () => {
-        setRestartLockMirror(shared, setShared, address, null, { matchToken: token });
-      };
-      try {
-        const typed = { exec, home: home(), appHome: appHome(), platform: app()?.platform, findNodeBin, findToolBin };
-        const unsent = await draftState(hc, address, (ms) => cx.sleep(ms), undefined, typed);
-        if (unsent) {
-          notify({
-            title: fromRename ? "标题已改，会话没有重连" : "会话没有重连",
-            body: `${unsent === "draft" ? "输入框里还有没发送的内容" : "没能读到它的屏幕，无法确认输入框里有没有没发送的内容"}，重连会丢掉这些内容。处理后可点「重连刷新标题」。`,
-            level: "warning",
-            timeout: 4500,
-          });
-          return;
-        }
-        setRestartLockMirror(shared, setShared, address, { token, mode: "resume", startedAt: Date.now(), expiresAt: Date.now() + 120000 });
-        const payload = {
-          address,
-          token,
-          mode: "resume",
-          machine: m,
-          agent: s.agent || "",
-          sessionId: exactId,
-          targetArgv: s.resume_command,
-          cwd: s.directory || "",
-          abortIfEscalatedFromIdle: true,
-          timings,
-        };
-        let res = await this.runRestartWorker("restart-shell-wrapped", payload, m ? 90000 : 45000);
-        // Verification failed while the terminal is safely back at its shell: retry once automatically
-        // instead of leaving the user stuck at a bare prompt (the exact symptom this path must prevent).
-        if (!res?.ok && res?.code !== "exit-id-missing" && res?.retryAvailable && res?.retrySpec) {
-          const retry = await this.runRestartWorker("retry-launch", {
-            ...res.retrySpec,
-            token: `${token}-retry`,
-            timings,
-          }, 20000);
-          if (retry?.ok && retry?.verified) res = retry;
-        }
-        if (res?.ok && res?.verified) {
-          const shown = title || s.title || "";
-          notify({
-            title: fromRename ? "已改标题并原位重启会话" : "会话已原位重启",
-            body: fromRename
-              ? `标题已同步到标签页与 CLI 底部栏${shown ? `：${shown}` : ""}`
-              : `CLI 底部标题与状态已刷新${shown ? `：${shown}` : ""}`,
-            level: "success",
-            timeout: 3000,
-          });
-        } else {
-          notify({
-            title: "会话重启未完成",
-            body: `${res?.reason || "未能确认会话恢复"}${res?.shellAlive ? "（终端已回到 Shell）" : ""}`,
-            level: "warning",
-            timeout: 4500,
-          });
-        }
-      } finally {
-        finish();
-        this.reconnectingKeys.delete(itemKey);
-        this.rebuildPrepared({ broadcast: true });
-        cx.notify();
+    try {
+      const typed = { exec, home: home(), appHome: appHome(), platform: app()?.platform, findNodeBin, findToolBin };
+      const unsent = await draftState(hc, address, (ms) => cx.sleep(ms), undefined, typed);
+      if (unsent) {
+        return stop(unsent, `${unsent === "draft" ? "输入框里还有没发送的内容" : "没能读到它的屏幕，无法确认输入框里有没有没发送的内容"}，重启会丢掉这些内容。处理后可在详情页点「↻ 重连刷新标题」。`);
       }
-    });
+      setRestartLockMirror(shared, setShared, address, { token, mode: "resume", startedAt: Date.now(), expiresAt: Date.now() + 120000 });
+      const payload = {
+        address,
+        token,
+        mode: "resume",
+        machine: m,
+        agent: s.agent || "",
+        sessionId: exactId,
+        targetArgv: s.resume_command,
+        cwd: s.directory || "",
+        abortIfEscalatedFromIdle: true,
+        timings,
+      };
+      let res = await this.runRestartWorker("restart-shell-wrapped", payload, m ? 90000 : 45000);
+      // Verification failed while the terminal is safely back at its shell: retry once automatically
+      // instead of leaving the user stuck at a bare prompt (the exact symptom this path must prevent).
+      if (!res?.ok && res?.code !== "exit-id-missing" && res?.retryAvailable && res?.retrySpec) {
+        const retry = await this.runRestartWorker("retry-launch", {
+          ...res.retrySpec,
+          token: `${token}-retry`,
+          timings,
+        }, 20000);
+        if (retry?.ok && retry?.verified) res = retry;
+      }
+      if (!res?.ok || !res?.verified) {
+        return stop(res?.code || "unverified", `${res?.reason || "未能确认会话恢复"}${res?.shellAlive ? "（终端已回到 Shell）" : ""}`, "重启未完成");
+      }
+      const shown = title || s.title || "";
+      notify({
+        title: fromRename ? "标题已改并保存，会话已原位重启" : "会话已原位重启",
+        body: `CLI 已重新读取标题${shown ? `：${shown}` : ""}`,
+        level: "success",
+        timeout: 3000,
+      });
+      if (!fromRename) this.noteRename(s, "reconnect", "ok");
+      return "ok";
+    } catch (e) {
+      return stop("error", String(e?.message ?? e), "重启未完成");
+    } finally {
+      setRestartLockMirror(shared, setShared, address, null, { matchToken: token });
+      this.reconnectingKeys.delete(itemKey);
+      this.rebuildPrepared({ broadcast: true });
+      cx.notify();
+    }
   }
 
   bumpSuspendRev() {
@@ -2110,22 +2102,46 @@ export default class SessionManager extends View {
     });
   }
 
+  /** Whether a restart can show a new title of `s`, which runs in `term`. */
+  canShowTitle(s, term) {
+    return Boolean(term && KEEPS_TITLE.has(s.agent) && (s._liveOnly ? Number(term.turn) > 0 : s.resume_command?.length > 0));
+  }
+
   startRename(s, cx) {
     this.activeMenuKey = null;
     this.renaming = s;
     const m = normalizeMachine(s?.machine);
     const lk = s ? liveSessionKey(m, s.id) : "";
     const term = lk ? (this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null)) : null;
-    const canAuto = Boolean(
-      term
-      && !isTerminalBusy(term)
-      && ((!s._liveOnly && Array.isArray(s.resume_command) && s.resume_command.length > 0)
-        || (s._liveOnly && Number(term.turn) > 0)),
-    );
-    this.renameAutoReconnect = canAuto;
+    this.renameAutoReconnect = Boolean(s && this.canShowTitle(s, term) && !isTerminalBusy(term));
     this.renameInput.set_value(s.title || "");
     this.renameInput.focus();
     cx.notify();
+  }
+
+  /** Reads the list of machine `m` again and gives the listed session that runs in the terminal at `address`, if one can be told. */
+  async findSessionOf(address, m, cx) {
+    if (m) {
+      await this.syncRemoteMachine(m, { force: true, sleepFn: (ms) => cx.sleep(ms) });
+    } else {
+      const node = await findNode();
+      if (!node) throw new Error("未找到 Node.js 运行时");
+      const args = [`${appHome()}/mods/session-manager/session-index.mjs`, cachePath(), "2000", "--force"];
+      if (this.includeHidden) args.push("--include-hidden");
+      const data = await readAfterChanges("", async () => {
+        const r = await exec(node, args, { timeout: 15000 });
+        if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n").pop() || `session-index exit ${r.code}`);
+        const text = await readFile(cachePath(), "utf8");
+        try { return JSON.parse(text); } catch { throw new Error("会话索引读不出来"); }
+      });
+      cacheState.byMachine.set("", (Array.isArray(data?.sessions) ? data.sessions : []).map((x) => ({ ...x, machine: "" })));
+      setTrashed("", data?.trashed);
+      cacheState.ts = Number(data?.ts) || Date.now();
+    }
+    this.sessions = mergeMachineCaches();
+    this.rebuildPrepared({ broadcast: true });
+    const lk = cacheState.pinnedTermLinks.get(address);
+    return (lk && this.prepared.find((x) => !x._liveOnly && liveSessionKey(x.machine, x.id) === lk)) || null;
   }
 
   commitRename(cx) {
@@ -2135,145 +2151,90 @@ export default class SessionManager extends View {
     const autoReconnect = Boolean(this.renameAutoReconnect);
     this.renaming = null;
     this.renameAutoReconnect = false;
-    const raw = this.findRawSession(s);
-    const prevSnapshot = raw ? { db_title: raw.db_title, title: raw.title, _hasCustomTitle: raw._hasCustomTitle, is_empty: raw.is_empty } : null;
     const restoredDefault = resolveSessionTitle({ ...s, db_title: "", title: s.original_title, original_title: s.original_title });
     const updatedTitle = next ? cleanSessionTitle(next, next) : restoredDefault;
 
-    // Sync open Herdr tab(s) immediately -> updates BOTH top tab bar (tabs-names) AND left Agents sidebar (mark-agents-unread)!
     const m = normalizeMachine(s.machine);
     const lk = liveSessionKey(m, s.id);
-    const liveTermBefore = this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null) || null;
-    const liveAddr = String(liveTermBefore?.address ?? liveTermBefore?.id ?? s._terminalAddr ?? "");
-    if (!s._liveOnly && liveAddr) {
-      cacheState.pinnedTermLinks.set(liveAddr, lk);
-    }
-    const tabIds = [...(this.tabIdBySessionId.get(lk) || (!m ? this.tabIdBySessionId.get(s.id) : null) || [])];
-    if (s._tabId && !tabIds.includes(s._tabId)) tabIds.push(s._tabId);
-    const prevTabNames = [];
-    const nowTs = Date.now();
-    if (tabIds.length) {
-      const tabById = new Map();
-      for (const sp of spaces() ?? []) {
-        for (const tb of sp?.tabs ?? []) if (tb?.id) tabById.set(tb.id, tb);
-      }
-      for (const tid of tabIds) {
-        const tb = tabById.get(tid);
-        if (tb) prevTabNames.push({ id: tid, name: tb.name || "" });
-        cacheState.optimisticTabTitles.set(tid, { name: updatedTitle, at: nowTs });
-        run("tab.rename", { id: tid, name: updatedTitle });
-      }
-    }
+    const liveTerm = this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null) || null;
+    const liveAddr = String(liveTerm?.address ?? liveTerm?.id ?? s._terminalAddr ?? "");
+    if (!s._liveOnly && liveAddr) cacheState.pinnedTermLinks.set(liveAddr, lk);
 
-    if (raw) {
-      raw.db_title = next ? updatedTitle : "";
-      raw.title = updatedTitle;
-      raw._hasCustomTitle = Boolean(next);
-      if (next) raw.is_empty = false;
+    // The tab shows the new title at once: in the tab bar, and in the Agents sidebar.
+    const tabIds = new Set(this.tabIdBySessionId.get(lk) || (!m ? this.tabIdBySessionId.get(s.id) : null) || []);
+    if (s._tabId) tabIds.add(s._tabId);
+    const labels = [];
+    for (const tb of (spaces() ?? []).flatMap((sp) => sp?.tabs ?? [])) {
+      if (!tabIds.has(tb?.id)) continue;
+      const was = tb.named ? tb.name : "", set = { name: updatedTitle, at: Date.now(), was };
+      labels.push({ id: tb.id, was, set });
+      cacheState.optimisticTabTitles.set(tb.id, set);
+      run("tab.rename", { id: tb.id, name: updatedTitle });
+    }
+    const undo = [];
+    const retitle = (session) => {
+      const raw = this.findRawSession(session);
+      if (!raw) return;
+      const { db_title, title, _hasCustomTitle, is_empty } = raw;
+      undo.push(() => Object.assign(raw, { db_title, title, _hasCustomTitle, is_empty }));
+      Object.assign(raw, { db_title: next ? updatedTitle : "", title: updatedTitle, _hasCustomTitle: Boolean(next) }, next ? { is_empty: false } : {});
+    };
+    const redraw = () => {
       cacheState.sessions = this.sessions;
-    }
-    this.rebuildPrepared({ broadcast: true });
-    cx.notify();
-
-    if (s._liveOnly) {
-      const hasTurns = Number(liveTermBefore?.turn) > 0;
-      if (!hasTurns || !liveAddr || m) {
-        notify({ title: "会话管理", body: `已同步更新标签与左侧栏标题：${updatedTitle}`, level: "success", timeout: 2400 });
-        return;
-      }
-      // _liveOnly with turn > 0 means the CLI already persisted to disk but cache.json hadn't indexed it yet:
-      // promote to real UUID via session-index.mjs, then persist native title + optional idle CLI reconnect!
-      cx.spawn(async (cx) => {
-        try {
-          const node = await findNode();
-          if (node) {
-            const outFile = cachePath();
-            const args = [`${appHome()}/mods/session-manager/session-index.mjs`, outFile, "2000", "--force"];
-            if (this.includeHidden) args.push("--include-hidden");
-            const r = await exec(node, args, { timeout: 15000 }).catch(() => ({ code: 1 }));
-            if (r.code === 0) {
-              try {
-                const data = JSON.parse(await readFile(outFile, "utf8"));
-                const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((x) => ({ ...x, machine: "" }));
-                cacheState.byMachine.set("", list);
-                cacheState.ts = Number(data?.ts) || Date.now();
-                this.sessions = mergeMachineCaches();
-                this.rebuildPrepared({ broadcast: true });
-              } catch {}
-            }
-          }
-          const promotedLk = cacheState.pinnedTermLinks.get(liveAddr);
-          const real = promotedLk
-            ? this.prepared.find((x) => !x._liveOnly && liveSessionKey(x.machine, x.id) === promotedLk)
-            : null;
-          if (!real) {
-            notify({ title: "会话管理", body: `已同步更新标签与左侧栏标题：${updatedTitle}`, level: "success", timeout: 2400 });
-            return;
-          }
-          const rawReal = this.findRawSession(real);
-          if (rawReal) {
-            rawReal.db_title = next ? updatedTitle : "";
-            rawReal.title = updatedTitle;
-            rawReal._hasCustomTitle = Boolean(next);
-            if (next) rawReal.is_empty = false;
-            cacheState.sessions = this.sessions;
-          }
-          if (this.detailKey === sessionItemKey(s)) this.detailKey = sessionItemKey(real);
-          this.rebuildPrepared({ broadcast: true });
-          cx.notify();
-          const { ok, res } = await this.runSessionOp("rename", {
-            items: [{ agent: real.agent, id: real.id, directory: real.directory, machine: normalizeMachine(real.machine) }],
-            title: next,
-          }, null, cx, { silent: true });
-          if (ok && autoReconnect && Array.isArray(real.resume_command) && real.resume_command.length > 0) {
-            this.reconnectLiveSession(real, cx, { fromRename: true, title: updatedTitle });
-            return;
-          }
-          if (ok) {
-            notify({
-              title: "会话管理",
-              body: res?.nativeLiveApi
-                ? `已同步更新标题（标签/左侧栏与 CLI 实时同步）：${updatedTitle}`
-                : `已更新标题并同步标签/左侧栏与 CLI 磁盘记录：${updatedTitle}`,
-              level: "success",
-              timeout: 3000,
-            });
-          }
-        } catch {}
-      });
-      return;
-    }
+      this.rebuildPrepared({ broadcast: true });
+      cx.notify();
+    };
+    retitle(s);
+    redraw();
 
     cx.spawn(async (cx) => {
-      const { ok, res } = await this.runSessionOp("rename", { items: [{ agent: s.agent, id: s.id, directory: s.directory, machine: m }], title: next }, null, cx, { silent: true });
-      if (ok) {
-        const isLiveSession = tabIds.length > 0 || this.liveCache.map.has(lk) || (!m && this.liveCache.map.has(s.id));
-        if (autoReconnect && isLiveSession && Array.isArray(s.resume_command) && s.resume_command.length > 0) {
-          this.reconnectLiveSession(s, cx, { fromRename: true, title: updatedTitle });
+      let real = s;
+      if (s._liveOnly) {
+        let why = "";
+        try { real = await this.findSessionOf(liveAddr, m, cx); } catch (e) { real = null; why = `（${e?.message ?? e}）`; }
+        if (!real) {
+          notify({ title: "只改了标签", body: `没能确认这个终端里是哪个会话${why}，所以标题没有存进会话记录，CLI 也没有重启。在里面发一条消息后可再改一次。`, level: "warning", timeout: 5000 });
+          this.noteRename(s, "label-only");
           return;
         }
-        const msg = isLiveSession
-          ? (res?.nativeLiveApi
-            ? `已同步更新标题（标签/左侧栏与 CLI 实时同步）：${updatedTitle}`
-            : `已更新标题并同步标签/左侧栏与 CLI 磁盘记录（可在详情页点击「↻ 重连刷新标题」立即刷新 CLI 底部栏）`)
-          : `已更新标题并写入 ${agentMeta(s.agent).label} 原生记录：${updatedTitle}`;
-        notify({ title: "会话管理", body: msg, level: "success", timeout: 3200 });
-      } else {
-        for (const prev of prevTabNames) {
-          cacheState.optimisticTabTitles.set(prev.id, { name: prev.name, at: Date.now() });
-          run("tab.rename", { id: prev.id, name: prev.name });
-        }
-        if (raw && prevSnapshot) {
-          raw.db_title = prevSnapshot.db_title;
-          raw.title = prevSnapshot.title;
-          raw._hasCustomTitle = prevSnapshot._hasCustomTitle;
-          raw.is_empty = prevSnapshot.is_empty;
-          cacheState.sessions = this.sessions;
-          this.rebuildPrepared({ broadcast: true });
-          cx.notify();
-        }
+        if (this.detailKey === sessionItemKey(s)) this.detailKey = sessionItemKey(real);
+        retitle(real);
+        redraw();
       }
+      const item = { agent: real.agent, id: real.id, directory: real.directory, machine: m };
+      const { ok, res } = await this.runSessionOp("rename", { items: [item], title: next }, null, cx, { silent: true })
+        .catch((e) => { notify({ title: "标题没有改成，已恢复原样", body: String(e?.message ?? e), level: "error" }); return { ok: false }; });
+      if (!ok) {
+        for (const { id, was, set } of labels) {
+          if (cacheState.optimisticTabTitles.get(id) !== set) continue; // renamed again since
+          cacheState.optimisticTabTitles.set(id, { name: was, at: Date.now() });
+          run("tab.rename", { id, name: was });
+        }
+        for (const back of undo.reverse()) back();
+        redraw();
+        this.noteRename(real, "save-failed");
+        return;
+      }
+      this.noteRename(real, "saved", await this.restartForTitle(real, cx, { autoReconnect, title: updatedTitle, synced: res.nativeSynced }));
     });
+  }
+
+  /** After the title of `s` was saved: restarts its agent if that shows the title and was asked for, else says why not. Resolves to a code. */
+  async restartForTitle(s, cx, { autoReconnect, title, synced }) {
+    const m = normalizeMachine(s.machine), label = agentMeta(s.agent).label;
+    const term = this.liveCache.map.get(liveSessionKey(m, s.id)) || (!m ? this.liveCache.map.get(s.id) : null);
+    if (!term) {
+      notify({ title: "标题已改并保存", body: synced ? `已写入 ${label} 自己的记录：${title}` : `只存在会话列表里，没有写进 ${label} 自己的记录：${title}`, level: "success", timeout: 3200 });
+      return "not-running";
+    }
+    const [code, why] = !KEEPS_TITLE.has(s.agent) ? ["agent-has-no-title", `${label} 没有可写的标题记录，重启也不会显示新标题`]
+      : !synced ? ["agent-store-not-written", `没能写进 ${label} 自己的记录，重启也不会显示新标题`]
+      : isTerminalBusy(term) ? ["busy", "它正在执行任务，重启会打断它。空闲后可在详情页点「↻ 重连刷新标题」"]
+      : !s.resume_command?.length ? ["no-resume-command", "它还没有可恢复的命令"]
+      : !autoReconnect ? ["not-chosen", "没有勾选重启，CLI 底部仍是旧标题。可在详情页点「↻ 重连刷新标题」"] : ["", ""];
+    if (!code) return this.reconnectLiveSession(s, cx, { fromRename: true, title });
+    notify({ title: "标题已改并保存，会话没有重启", body: `${why}。`, level: code === "not-chosen" ? "success" : "warning", timeout: 4500 });
+    return code;
   }
 
   exitStackedDetail(isThreePane = false) {
@@ -2733,7 +2694,7 @@ export default class SessionManager extends View {
               .tooltip(liveBusy
                 ? "CLI 正在执行任务，为防打断禁止重连，请等空闲后再试"
                 : "安全退出当前空闲 CLI 并在原标签页 --resume 重连，立即刷新底部 HUD 标题（完整保留上下文）")
-              .when(!liveBusy && !isReconnecting, (x) => x.on_click((_e, cx) => this.reconnectLiveSession(s, cx)))
+              .when(!liveBusy && !isReconnecting, (x) => x.on_click((_e, cx) => { cx.spawn((cx) => this.reconnectLiveSession(s, cx)); }))
               .child(isReconnecting ? "重连中…" : (liveBusy ? "任务中禁重连" : "↻ 重连刷新标题")))));
         })
         // Primary CTA & launch summary pinned at top of Space card so user never has to scroll past 19 Spaces
@@ -3282,11 +3243,7 @@ export default class SessionManager extends View {
         const guardOverlay = (cx) => { this.overlayClickGuardUntil = Date.now() + 240; cx.stop_propagation(); };
         const renMachine = normalizeMachine(this.renaming.machine);
         const renTerm = liveMap.get(liveSessionKey(renMachine, this.renaming.id)) || (!renMachine ? liveMap.get(this.renaming.id) : null);
-        const renCanOffer = Boolean(
-          renTerm
-          && ((!this.renaming._liveOnly && Array.isArray(this.renaming.resume_command) && this.renaming.resume_command.length > 0)
-            || (this.renaming._liveOnly && Number(renTerm.turn) > 0)),
-        );
+        const renCanOffer = this.canShowTitle(this.renaming, renTerm);
         const renBusy = renTerm ? isTerminalBusy(renTerm) : false;
         return e.child(div().id("sm-rename-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000028")
           .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.renaming = null; this.renameAutoReconnect = false; cx.notify(); })

@@ -426,7 +426,7 @@ test("NL6: restart, reconnect and compact do not throw away or send what is in t
       await cx2.idle();
       view.runRestartWorker = async (action) => { ran.push(action); return { ok: true, verified: true }; };
       view.sessions = [catalogSession("sess-0001", "/w")];
-      view.reconnectLiveSession(view.sessions[0], cx2);
+      cx2.spawn((cx) => view.reconnectLiveSession(view.sessions[0], cx));
       await cx2.idle();
       assert.deepEqual(ran, []);
       assert.match(S.notifies.at(-1).body, /没发送的内容/);
