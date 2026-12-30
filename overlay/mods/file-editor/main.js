@@ -1898,7 +1898,7 @@ export default class FileEditor extends View {
                   }
                 }
                 if (job.doc && !reloadApplyFailed) {
-                  job.doc.wvError = null;
+                  job.doc.wvError = res?.error || null;
                   this.takeWebViewLook(job.doc, res);
                 }
                 if (!(this.wvPendingSync && !this.wvPendingSync.visible)) {
@@ -1906,7 +1906,8 @@ export default class FileEditor extends View {
                   this.wvVisibleTabId = stepOp.tabId;
                   this.wvLastHeartbeatAt = Date.now();
                   this._webPanelLiveAt = this.wvLastHeartbeatAt;
-                  setWebPanelLive("file-editor", stepOp.tabId, setShared, this.wvLastHeartbeatAt);
+                  if (res?.failed) clearWebPanelLive("file-editor", stepOp.tabId, shared, setShared);
+                  else setWebPanelLive("file-editor", stepOp.tabId, setShared, this.wvLastHeartbeatAt);
                   // While something else is open over the page, as the palette of Herdr, the picture stays.
                   if (res?.panelVisible !== false && !this._wvPrewarmed && this.forgetWebViewPicture()) cx.notify();
                 } else {
@@ -1951,11 +1952,13 @@ export default class FileEditor extends View {
 
   // How the page is shown, as the host says. True when that is news.
   takeWebViewLook(d, res) {
-    const was = `${d.wvZoom} ${d.wvWidth} ${d.wvDark}`;
+    const was = `${d.wvZoom} ${d.wvWidth} ${d.wvDark} ${d.wvError ?? ""}`;
     if (Number(res?.zoom) > 0) d.wvZoom = Number(res.zoom);
     if (typeof res?.width === "string") d.wvWidth = res.width;
+    if (typeof res?.failed === "boolean") d.wvFailed = res.failed;
+    if (typeof res?.error === "string") d.wvError = res.error || null;
     if (typeof res?.dark === "boolean") d.wvDark = res.dark;
-    return was !== `${d.wvZoom} ${d.wvWidth} ${d.wvDark}`;
+    return was !== `${d.wvZoom} ${d.wvWidth} ${d.wvDark} ${d.wvError ?? ""}`;
   }
 
   // Periodic 1.2s heartbeat (`GET /state?tabId=...`) keeps `herdr-webview.swift`'s 8.0s failsafe
@@ -1971,7 +1974,7 @@ export default class FileEditor extends View {
     );
     const now = Date.now();
     // Refresh web.panelLive every 5s while reading a static HTML page so the 15s TTL never expires.
-    if (active && this.wvVisibleTabId === tid && now - (this._webPanelLiveAt ?? 0) >= 5000) {
+    if (active && !curDoc.wvFailed && this.wvVisibleTabId === tid && now - (this._webPanelLiveAt ?? 0) >= 5000) {
       this._webPanelLiveAt = now;
       setWebPanelLive("file-editor", tid, setShared, now);
     }
@@ -1992,7 +1995,7 @@ export default class FileEditor extends View {
           if (curDoc && curDoc.wvTabId === tid) curDoc.wvOpened = false;
           this.wvLastSig = "";
           this.scheduleEmbeddedWebViewSync(cx, true);
-        } else if (res && (res.desiredVisible === false || res.panelVisible === false || (typeof res.activeTabId === "string" && res.activeTabId !== tid))) {
+        } else if (res && (res.desiredVisible === false || (res.panelVisible === false && !res.failed) || Boolean(res.failed) !== Boolean(curDoc?.wvFailed) || (typeof res.activeTabId === "string" && res.activeTabId !== tid))) {
           this.wvLastSig = "";
           this.scheduleEmbeddedWebViewSync(cx, false);
         } else {
@@ -4376,6 +4379,7 @@ export default class FileEditor extends View {
               setShared("web.starts", null);
               this.scheduleEmbeddedWebViewSync(cx, true);
             }))
+            .child(this.button(t, `fe-wv-ext-${k}`, "↗ 外部浏览器打开", `用系统默认软件打开 ${d.name}`, (cx) => this.openExternalFile(d, cx)))
           : d.wvBackdropRel
             ? (() => {
                 const z = Number(settings()?.zoom) || 1;

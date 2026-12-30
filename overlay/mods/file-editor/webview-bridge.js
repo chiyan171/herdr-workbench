@@ -8,7 +8,7 @@ import { askHost, countHostStart, tellHost } from "./host-files.js";
 import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
 
 // As in web-viewer/main.js.
-const HOST_VERSION = 18;
+const HOST_VERSION = 19;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;

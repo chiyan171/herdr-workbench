@@ -253,6 +253,7 @@ export function shouldResyncFromDaemonState({
   if (daemonState.exists === false) return true;
   if (typeof daemonState.activeTabId === "string" && daemonState.activeTabId !== ownTabId) return true;
   if (daemonState.desiredVisible === false) return true;
-  if (daemonState.panelVisible === false) return true;
+  // One that failed to load is not shown: the tab says why in its place.
+  if (daemonState.panelVisible === false && !daemonState.failed) return true;
   return false;
 }
