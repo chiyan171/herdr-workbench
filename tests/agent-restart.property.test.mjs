@@ -96,6 +96,27 @@ test("RS3: whatever stands at the prompt, a restart, a retry and a reset of the 
   });
 });
 
+test("RS3b: an agent that leaves at the first ctrl+c does not take its shell along, and comes back in the conversation on screen", async () => {
+  await cases(60, 20272010, async (seed, d) => {
+    const agent = d.pick(NAMES), id = d.uuid(), started = d.pick([[], AGENTS[agent].resume(d.uuid())]), desk = makeDesk();
+    const t = desk.add({ address: where(d), agent, id, argv: [AGENTS[agent].bin, ...started], eager: true, lag: d.pick([0, 1, 3]) }), shell = t.pid;
+    const res = await restart(desk, t, agent), told = `seed ${seed}: ${agent} on ${t.address}`;
+    assert.equal(t.pid, shell, `${told}: the shell is still the one it was`);
+    assert.deepEqual([res.ok, res.sessionId], [true, id], `${told}: ${res.reason}`);
+  });
+});
+
+test("RS3c: when the shell went down with the agent, no empty session is started in place of the conversation", async () => {
+  await cases(40, 20272020, async (seed, d) => {
+    const agent = d.pick(NAMES), id = d.uuid(), desk = makeDesk(), record = agent === "claude", t = desk.add({ address: `box/t${seed}`, agent, id, argv: [AGENTS[agent].bin], record });
+    const { hcExec } = desk.runner;
+    desk.runner.hcExec = async (args, ms) => { const had = t.fg, r = await hcExec(args, ms); if (args[0] === "keys" && had && !t.fg) { t.pid = 9999; t.screen = [t.prompt]; } return r; };
+    const res = await restart(desk, t, agent), told = `seed ${seed}: ${agent}`;
+    if (record) assert.deepEqual([res.ok, res.sessionId], [true, id], `${told}: ${res.reason}`);
+    else assert.deepEqual([res.code, t.sent], ["exit-id-missing", []], told);
+  });
+});
+
 test("RS4: an agent that hears no key is ended by its own pid; Claude comes back by its record, and for the others nothing is started", async () => {
   await cases(48, 20272050, async (seed, d) => {
     const agent = d.pick(NAMES), id = d.uuid(), old = d.chance(0.5) ? d.uuid() : "", { argv } = launch(d, agent, old), desk = makeDesk();

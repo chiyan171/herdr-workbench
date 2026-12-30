@@ -134,7 +134,7 @@ const t = JSON.parse(fs.readFileSync(f, "utf8")), save = () => fs.writeFileSync(
 fs.appendFileSync(${JSON.stringify(path.join(dir, "log"))}, a.join(" ") + "\\n");
 if (a[0] === "get") console.log(JSON.stringify(t));
 else if (a[0] === "read") console.log(fs.readFileSync(${JSON.stringify(path.join(dir, "screen.txt"))}, "utf8"));
-else if (a[0] === "keys" && a[3] === "ctrl+c") { t.foreground = { name: "zsh", pid: t.pid, argv: ["/bin/zsh", "-l"] }; t.status = null; save(); }
+else if (a[0] === "keys") { t.pressed = (t.pressed || 0) + a.filter((k) => k === "ctrl+c").length; if (t.pressed > 1) { t.foreground = { name: "zsh", pid: t.pid, argv: ["/bin/zsh", "-l"] }; t.status = null; } save(); }
 else if (a[0] === "send") { t.foreground = { name: "claude", pid: 9, argv: ["claude", "--resume", "sess-0001"] }; save(); }
 `, { mode: 0o755 });
   return { mockBinDir: dir, term: () => JSON.parse(fs.readFileSync(state, "utf8")), log: () => fs.existsSync(path.join(dir, "log")) ? fs.readFileSync(path.join(dir, "log"), "utf8") : "" };
@@ -982,7 +982,7 @@ test("SL21: /bin/sh -c resumed agents use exec directly and legacy sh-wrapped ag
     assert.equal(res.agent, "antigravity");
     assert.equal(res.id, "9538c90e-0483-480a-a430-cf4816b0cea8");
     assert.equal(res.closePane, true);
-    assert.match(hc.log(), /^keys t156 ctrl\+c ctrl\+c$/m);
+    assert.deepEqual(hc.log().match(/^keys .*$/gm), ["keys t156 ctrl+c", "keys t156 ctrl+c"]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1101,9 +1101,10 @@ const fs = require("fs"), a = process.argv.slice(2), f = ${JSON.stringify(stateF
 const db = JSON.parse(fs.readFileSync(f, "utf8"));
 if (a[0] === "get") console.log(JSON.stringify(db[a[1]] || { state: "missing" }));
 else if (a[0] === "read") console.log(a[1] !== "t-draft" ? "❯ " : db[a[1]].status ? "❯ unsent draft text" : "claude --resume ${id2}\\n% ");
-else if (a[0] === "keys" && a[3] === "ctrl+c") {
+else if (a[0] === "keys") {
   const t = db[a[1]];
-  if (t) { t.foreground = { name: "zsh", pid: t.pid, argv: ["/bin/zsh", "-l"] }; t.status = null; fs.writeFileSync(f, JSON.stringify(db)); }
+  if (t) t.pressed = (t.pressed || 0) + a.filter((k) => k === "ctrl+c").length, fs.writeFileSync(f, JSON.stringify(db));
+  if (t?.pressed > 1) { t.foreground = { name: "zsh", pid: t.pid, argv: ["/bin/zsh", "-l"] }; t.status = null; fs.writeFileSync(f, JSON.stringify(db)); }
 }
 `, { mode: 0o755 });
 

@@ -272,7 +272,9 @@ if (args[0] === "get") {
   process.exit(0);
 }
 if (args[0] === "keys") {
-  if (args[2] === "ctrl+c" && args[3] === "ctrl+c") {
+  st.pressed = (st.pressed || 0) + args.slice(2).filter((k) => k === "ctrl+c").length;
+  fs.writeFileSync(statePath, JSON.stringify(st));
+  if (st.pressed >= 2 && !st.launched) {
     st.term.status = null;
     st.term.foreground = { pid: 100, name: "zsh", argv: ["/bin/zsh", "-il"], cwd: "/srv/app" };
     fs.writeFileSync(statePath, JSON.stringify(st));
@@ -834,7 +836,7 @@ test("SR11: Codex never force-injects --no-daemon, normalizes vendor path, resta
   assert.equal(detectCodexSessionLockedScreen(wrappedCodexScreen), false);
 });
 
-test("SR12: SSH remote restart uses single-RPC double-ctrl+c, remote POSIX signal escalation, pre-send line flush, delayed zsh-init settle, and skips redundant preflight PID exec", { skip: process.platform === "win32" && "POSIX #!/bin/sh mock hc test" }, async () => {
+test("SR12: SSH remote restart presses ctrl+c until the agent has left, remote POSIX signal escalation, pre-send line flush, delayed zsh-init settle, and skips redundant preflight PID exec", { skip: process.platform === "win32" && "POSIX #!/bin/sh mock hc test" }, async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sr12-"));
   const lockPath = path.join(tmpDir, "restarting.json");
   const statePath = path.join(tmpDir, "mock-state.json");
@@ -874,8 +876,10 @@ if (args[0] === "get") {
   process.exit(0);
 }
 if (args[0] === "keys") {
-  // Single-RPC double ctrl+c exits in "double-ctrlc" scenario; stubborn scenario ignores all keys!
-  if (st.scenario === "double-ctrlc" && args[2] === "ctrl+c" && args[3] === "ctrl+c") {
+  // The second ctrl+c exits in "double-ctrlc" scenario; stubborn scenario ignores all keys!
+  st.pressed = (st.pressed || 0) + args.slice(2).filter((k) => k === "ctrl+c").length;
+  fs.writeFileSync(statePath, JSON.stringify(st));
+  if (st.scenario === "double-ctrlc" && st.pressed >= 2 && st.term.foreground.name === "claude") {
     st.exiting = true;
     st.term.foreground = { pid: 15092, name: "zsh", argv: ["/bin/zsh", "-ilc", "wrapper"], cwd: "/srv/demo" };
     st.term.status = null;
@@ -937,7 +941,7 @@ process.exit(0);
     const preLogs = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
     assert.equal(preLogs.some((a) => a[0] === "exec"), false, "Preflight MUST skip remote hc exec when argv already has --resume <uuid>!");
 
-    // 2) Remote double-ctrl+c single-RPC + 1 transient SSH jitter + delayed 6-poll zsh init settle + pre-send ctrl+c flush + `clear; ` launch!
+    // 2) Remote double-ctrl+c + 1 transient SSH jitter + delayed 6-poll zsh init settle + pre-send ctrl+c flush + `clear; ` launch!
     fs.writeFileSync(statePath, JSON.stringify({ scenario: "double-ctrlc", jitterOnce: true, settleDelay: 6, term: structuredClone(baseTerm) }));
     fs.writeFileSync(logPath, "");
     const res1 = await runShellWrappedRestart({
@@ -960,7 +964,7 @@ process.exit(0);
     assert.equal(res1.verified, true);
     assert.equal(res1.newFgPid, 66001);
     const logs1 = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
-    assert.ok(logs1.some((a) => a[0] === "keys" && a[1] === "ssh-box/t9" && a[2] === "ctrl+c" && a[3] === "ctrl+c"), "Remote exit MUST send double ctrl+c in ONE RPC!");
+    assert.deepEqual(logs1.find((a) => a[0] === "keys"), ["keys", "ssh-box/t9", "ctrl+c"], "the first one goes alone: an agent that leaves at it must not take its shell along");
     assert.equal(logs1.some((a) => a[0] === "keys" && a.includes("ctrl+d")), false, "ctrl+d can close the shell");
     // Pre-send line flush (`keys ssh-box/t9 ctrl+c`) MUST appear immediately before `send`!
     const sendIdx1 = logs1.findIndex((a) => a[0] === "send");
