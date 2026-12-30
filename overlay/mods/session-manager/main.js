@@ -1601,6 +1601,7 @@ export default class SessionManager extends View {
         sessionId: exactId,
         targetArgv: s.resume_command,
         cwd: s.directory || "",
+        expectedFgPid: term.foreground?.pid ?? null,
         abortIfEscalatedFromIdle: true,
         timings,
       };

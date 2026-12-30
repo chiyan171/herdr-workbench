@@ -229,6 +229,16 @@ test("RN7: a restart that fails is not called done: the title is kept, and what 
   });
 });
 
+test("RN7b: a Claude over SSH that ignores its keys and has to be killed comes back in its own session", async () => {
+  await noTime(async () => {
+    const w = await office({ agent: "claude", on: "box", bare: true, tab: { name: OLD, named: true } });
+    w.t.fg.deaf = w.t.record = true;
+    await w.rename();
+    again(w);
+    assert.match(w.told().join(), /^success\|.*重启/);
+  });
+});
+
 test("RN8: a store without the session does not count as saved in it, so no restart is made for a title it would not show", async () => {
   await noTime(async () => {
     const w = await office({ agent: "opencode" });
